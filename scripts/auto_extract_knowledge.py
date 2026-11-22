@@ -809,6 +809,7 @@ async def _synthesize_full_book_candidates(
     candidate_units,
     source_paragraphs,
     *,
+    knowledge_model=None,
     tokenizer,
     input_token_limit,
     message_overhead_tokens,
@@ -826,6 +827,9 @@ async def _synthesize_full_book_candidates(
     synthesis_rounds = []
     synthesis_call_count = 0
     round_index = 0
+    knowledge_model = (
+        knowledge_model or Config.KNOWLEDGE_MODEL or Config.PROOFREAD_MODEL
+    )
 
     while len(current_units) > 1:
         remaining_calls = max_provider_calls - provider_calls_used - synthesis_call_count
@@ -868,8 +872,10 @@ async def _synthesize_full_book_candidates(
                 for paragraph in batch["paragraphs"]
             ]
             response = await client.chat.completions.create(
-                model=(get_primary_provider_route(Config.PROOFREAD_MODEL).request_model
-                       or Config.PROOFREAD_MODEL),
+                model=(
+                    get_primary_provider_route(knowledge_model).request_model
+                    or knowledge_model
+                ),
                 messages=[
                     {
                         "role": "system",
@@ -1119,7 +1125,8 @@ async def extract_knowledge(
         )
 
     print("Starting experimental knowledge extraction...")
-    provider_route = get_primary_provider_route(Config.PROOFREAD_MODEL)
+    knowledge_model = Config.KNOWLEDGE_MODEL or Config.PROOFREAD_MODEL
+    provider_route = get_primary_provider_route(knowledge_model)
     provider_base_url = provider_route.base_url
     provider_api_key = get_api_key(provider_route.api_key_env)
     provider_id = provider_route.provider_id
@@ -1399,7 +1406,7 @@ async def extract_knowledge(
         batch_records = []
         for batch_index, batch in enumerate(batches, start=1):
             response = await client.chat.completions.create(
-                model=(provider_route.request_model or Config.PROOFREAD_MODEL),
+                model=(provider_route.request_model or knowledge_model),
                 messages=[
                     {"role": "system", "content": _FULL_BOOK_SYSTEM_PROMPT},
                     {"role": "user", "content": batch["user_text"]},
@@ -1483,6 +1490,7 @@ async def extract_knowledge(
                         client,
                         batch_candidates,
                         source_paragraphs,
+                        knowledge_model=knowledge_model,
                         tokenizer=tokenizer,
                         input_token_limit=input_token_limit,
                         message_overhead_tokens=message_overhead_tokens,
@@ -1549,7 +1557,7 @@ async def extract_knowledge(
     else:
         print("Calling LLM for analysis...")
         response = await client.chat.completions.create(
-            model=(provider_route.request_model or Config.PROOFREAD_MODEL),
+            model=(provider_route.request_model or knowledge_model),
             messages=[
                 {"role": "system", "content": "你是一个专业的日文轻小说设定提取器。"},
                 {"role": "user", "content": prompt}
@@ -1567,7 +1575,7 @@ async def extract_knowledge(
         chapter_inputs,
         sample_text,
         glossary_entries,
-        provider_route.request_model or Config.PROOFREAD_MODEL,
+        provider_route.request_model or knowledge_model,
         provider_id,
         reading_scope=(
             "all_configured_chapters"
@@ -1666,12 +1674,12 @@ def main():
         )
         parser.add_argument(
             "--tokenizer-json",
-            help="Local tokenizer.json matching Config.PROOFREAD_MODEL.",
+            help="Local tokenizer.json matching Config.KNOWLEDGE_MODEL or legacy PROOFREAD_MODEL.",
         )
         parser.add_argument(
             "--context-window-tokens",
             type=int,
-            help="Verified context window for Config.PROOFREAD_MODEL.",
+            help="Verified context window for Config.KNOWLEDGE_MODEL or legacy PROOFREAD_MODEL.",
         )
         parser.add_argument(
             "--max-output-tokens",

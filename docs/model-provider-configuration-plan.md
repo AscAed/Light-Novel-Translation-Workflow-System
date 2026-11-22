@@ -1,16 +1,26 @@
 # 模型与 API 配置方案
 
+## 2026-11-22 独立职责路由实施
+
+`部分实现` API 池 profile schema v4 已把原有三条生成路由拆为六个可独立分配的职责：`ANNOTATION_MODEL`、`KNOWLEDGE_MODEL`、`INITIAL_MODEL`、`PROOFREAD_MODEL`、`REFLECTION_MODEL`、`STYLE_MODEL`；可选 `FINAL_REVIEW_MODEL` 保留。翻译流水线分别使用标注、初译、校对、反思和润色路由，知识抽取脚本使用知识路由。显式 AI 返工仍使用 `PROOFREAD_MODEL`，AI 终审仍使用 `FINAL_REVIEW_MODEL`；元数据生成仍按单次命令给定的 `--model-id` 路由，没有持久 metadata role。
+
+v4 的职责授权矩阵为：标注、知识抽取、初译需要 `source_text` 和 `book_knowledge`；校对、反思、润色、终审需要 `source_text`、`translation_text` 和 `book_knowledge`。知识候选抽取当前主请求发送原文；较宽授权同时覆盖带书籍知识的后续路径。相同端点被多项职责复用时，profile 校验按职责取并集；备用端点仍需三类全集。反思只有在 `STRICT_REFLECTION_MODE` 启用时才预检/调用。用户对 AI 履职所需数据的授权不替代运行时按实际 Provider 配置 allowlist。
+
+v1–v3 profile 的结构和授权校验继续按原三职责解释，不会在加载时静默改变路由。Windows 向导可在操作者确认后把旧路由预填到新职责：标注/知识沿用旧校对路由，反思沿用旧初译路由；允许逐项改派。新增数据类别逐 Provider 单独确认；保存前创建不含 Key 的原 profile 备份，沿用已保存凭据引用，不要求重新输入 Key。显式 JSON/环境变量调用的兼容回退为 `ANNOTATION_MODEL -> PROOFREAD_MODEL`、`KNOWLEDGE_MODEL -> PROOFREAD_MODEL`、`REFLECTION_MODEL -> INITIAL_MODEL`。拒绝升级会继续加载旧 profile。
+
+`已验证` 本次基线为分支 `codex/translation-workflow-audit-20261117`、HEAD `352d1e5cea3280ac60641f08590e2ef3acda07c1` 加未提交工作区修改。定向回归 `tests.test_api_pool` 31 项、`tests.test_pipeline_contracts` 150 项及 `tests.test_knowledge_extraction_unit` 41 项通过；完整回归及 mock E2E 结果见[本次开发记录](development.md#2026-11-22-api-池职责拆分-v4)。未读取本机 profile、Credential Manager 或 Key，未连接 Provider；合成测试不证明真实 endpoint、模型质量或费用。
+
 ## 2026-11-20 API 池配置
 
 `部分实现` `scripts/configure_api_pool.py` 在运行现有 Kakuyomu 编排器前交互登记多个 OpenAI-compatible 生成端点、模型 ID 和 Key，为初译、校对/知识抽取、润色分配端点，并可选择一个独立备用端点。可选配置 `FINAL_REVIEW_MODEL`，要求其规范化端点与实际模型 ID 均不同于初译和校对/返工路由；`scripts/review_translation_candidate.py` 可显式执行绑定策略的双次评估，`scripts/run_ai_translation_workflow.py` 可显式执行有限的 finding 定向返工、复审及通过后发布。返工复用 `PROOFREAD_MODEL`，授权 `source_text` 与 `translation_text`；终审模型需获准接收三类翻译数据。该路径只经合成测试，不证明模型质量、语义独立或实际修订效果。现可另行选择 Gemini 或 OpenAI-compatible embedding endpoint/model/Key，并在读取 Key 前单独确认该 Provider 接收 `source_text`。各职责说明能力需求，不声称模型性能已验证。缺少端点、模型、Key 或所需授权时无法执行相关远端调用。
 
 使用 `python scripts/configure_api_pool.py -- <run_kakuyomu_workflow.py 的参数>`；知识候选抽取可使用 `python scripts/configure_api_pool.py --knowledge -- <auto_extract_knowledge.py 的参数>`。其余参数及计划/知识/发布门禁仍由既有入口处理。无参数可配置并选择保存，但不会启动翻译。
 
-当前三个流水线生成绑定按代码实际映射为：`INITIAL_MODEL` 负责初译及反思重译；`PROOFREAD_MODEL` 负责上下文标注、校对和全书/单话知识抽取；`STYLE_MODEL` 负责润色。`FINAL_REVIEW_MODEL` 经静态预检后可由终审 CLI 调用；两次评估走相同 route，不构成独立身份或语义正确性证明。终审预检要求接收方获得 `source_text`、`translation_text`、`book_knowledge` 全类别授权；当前审阅 prompt 实际发送 source、translation 和策略定义，不发送 book knowledge。向导会在读取 Key 前显示并确认接收类别。向导只为已分配职责索取端点 Key，不保存未分配端点；激活 API 池时清除旧池 Key 和未配置的 `FINAL_REVIEW_MODEL` 环境变量。
+本段是职责拆分前的 2026-11-20 路由快照；当前角色与 schema v4 见本页顶部。该快照中的 `INITIAL_MODEL`/`PROOFREAD_MODEL`/`STYLE_MODEL` 默认映射、终审数据授权和用户界面描述只用于解释迁移来源，不作为当前职责状态。
 
 `未实现` 元数据翻译没有独立 Provider role 或 `INITIAL_MODEL` 自动映射。`scripts/import_metadata_translation_candidate.py` 只导入已准备好的完整双语候选；其 `provider_export` provenance 是输入方声明，不触发或认证 Provider 请求。元数据在线生成必须另行显式定义调用角色，并在请求前核验当前 route、allowlist、匹配 tokenizer 与费用/调用预算；不可将章节初译配置默认解释为 metadata role。
 
-`部分实现` 用户选择保存时，生成池和可选 embedding 配置写入当前用户 `%LOCALAPPDATA%\TranslatorAI\api-pool.json`；Key 保存在当前用户 Windows Credential Manager 中，profile 只存凭据引用及授权。凭据绑定整份配置摘要，配置变更导致绑定不符时拒绝加载；运行期间 Key 进入当前进程环境，可能被子进程继承。配置保存失败时只回收本次已成功写入的新凭据引用，不触碰旧配置/凭据；若清理本身失败，会报告需检查 `TranslatorAI/API` 或 `TranslatorAI/Embedding` 项。schema v1/v2 可加载；确认迁移的 v1 仍迁到 v2。新配置无终审槽时保存为 v2，配置终审槽时保存为 v3；两版 embedding 字段保持兼容。新旧凭据引用均不自动删除。存储依赖 Windows 用户账户及凭据服务，换账户或设备需重新配置；同一账户内运行的程序仍可能访问其凭据。真实端点诊断和真实服务验收仍为计划。不要把真实 Key 放入命令行或聊天。
+`部分实现` 用户选择保存时，生成池和可选 embedding 配置写入当前用户 `%LOCALAPPDATA%\TranslatorAI\api-pool.json`；Key 保存在当前用户 Windows Credential Manager 中，profile 只存凭据引用及授权。凭据绑定整份配置摘要，配置变更导致绑定不符时拒绝加载；运行期间 Key 进入当前进程环境，可能被子进程继承。配置保存失败时只回收本次已成功写入的新凭据引用，不触碰旧配置/凭据；若清理本身失败，会报告需检查 `TranslatorAI/API` 或 `TranslatorAI/Embedding` 项。schema v1–v4 可加载；确认迁移的 v1 仍可迁到 v2，确认职责拆分的 v1–v3 可迁到 v4。新配置使用旧职责映射时保存为 v2/v3，完整独立职责配置保存为 v4；embedding 字段保持兼容。角色升级备份保留原凭据引用，不在升级时删除凭据。存储依赖 Windows 用户账户及凭据服务，换账户或设备需重新配置；同一账户内运行的程序仍可能访问其凭据。真实端点诊断和真实服务验收仍为计划。不要把真实 Key 放入命令行或聊天。
 
 配置时逐端点明示并确认本次职责所需 `source_text`、`translation_text` 和 `book_knowledge` 类别；备用端点同样须授权。备用仅对连接错误、408/429 和 5xx 尝试一次；内容拦截和认证错误不触发，可能重复计费。当前备用仅覆盖 `UnifiedAgent` 翻译调用，不覆盖独立知识抽取脚本；后者沿用校对模型的主端点。Key、端点、模型兼容性和真实质量未作线上验证。
 
@@ -23,7 +33,7 @@
 ### 当前能力与限制
 
 - `部分实现` `scripts/configure_api_pool.py` 是现有 API 配置入口，可登记多个 OpenAI-compatible 生成端点、手工输入模型 ID、分配当前生成职责、选择备用端点，并可单独配置 Gemini 或 OpenAI-compatible embedding。API Key 通过隐藏输入；保存能力和平台限制见上方 API 池状态。保存配置不等于端点、模型或服务已经验证。
-- `部分实现` `api_pool_store.py` 当前保存 API 池 schema v2/v3；生成池条目以 `base_url`、`model` 和凭据引用为核心，没有通用生成协议字段。embedding 绑定已有自己的协议字段；这不等于生成协议选择已实现。
+- `部分实现` 截至本节调查基线 `006b1c5c`，`api_pool_store.py` 保存 API 池 schema v2/v3；profile 没有通用生成协议字段。当前 v4 职责拆分已在本页顶部记录；生成协议选择仍未实现。embedding 绑定已有独立协议字段。
 - `部分实现` `pipeline.py::UnifiedAgent` 的主生成请求使用 OpenAI SDK Chat Completions；Gemini 生成使用单独 Google SDK 路径。`UnifiedAgent.call(enable_thinking=...)` 目前没有把该参数传到模型请求；源码中没有通用的 Responses、Anthropic Messages 或按模型/协议配置 reasoning effort 的适配层。
 - `已验证` 当前项目 `.venv` 为 Python 3.14.7；可发现 `openai`、`google`，未发现 `anthropic`、`prompt_toolkit`、Textual、Rich 或 Questionary。`requirements.txt` 含 `aiohttp`、`google-genai`、`numpy`、`openai`、`tokenizers`，不含 Anthropic SDK。CI 在 Ubuntu/Windows Python 3.14 安装 requirements 并运行本地/loopback 测试；不验证真实 Provider。
 - `计划` 统一常驻 CLI/TUI 尚未实现。API 模型目录功能先接入现有配置向导，后续再由统一入口复用；不得因此并行创建第二套 Provider 配置、凭据存储或授权逻辑。
@@ -70,7 +80,7 @@
 
 推理能力记录粒度为 `endpoint × protocol × model`，至少包含 `supports_reasoning`、原厂接受值与顺序、Provider 默认值、实际 API 字段、来源/核对日期及验证级别。`unknown` 与“不支持”必须区分。Provider 原生 `auto` 只有在对应模型与协议的公开资料或端点验证支持时才能使用。
 
-内部意图先采用 `light`、`balanced`、`deep`，再由适配器映射成模型实际接受的值。基于现有职责的首轮候选策略为：`INITIAL_MODEL` 采用 balanced；`PROOFREAD_MODEL`（当前涵盖上下文标注、校对和知识抽取）采用 deep；`STYLE_MODEL` 采用 balanced；可选 `FINAL_REVIEW_MODEL` 采用 deep。它们是需经本项目获准样本校准的计划默认，不代表质量最优或所有模型都应设置同一 effort。若职责后续拆分，再独立校准相应 profile。
+内部意图先采用 `light`、`balanced`、`deep`，再由适配器映射成模型实际接受的值。职责 profile 尚未实施。职责拆分后的候选校准应分别覆盖 `ANNOTATION_MODEL`、`KNOWLEDGE_MODEL`、`INITIAL_MODEL`、`PROOFREAD_MODEL`、`REFLECTION_MODEL`、`STYLE_MODEL` 和可选 `FINAL_REVIEW_MODEL`；历史的三角色等级建议不能直接复制为 v4 默认，也不能代表质量最优或所有模型应使用相同 effort。
 
 - 模型支持列表已确认时，选择最接近职责意图且该协议明确接受的等级；记录最终发出的原厂参数和值。
 - 支持 Native `auto` 且职责策略选择自动时，使用已证实的 Provider `auto`；不可把某 Provider 的 `auto` 语义搬到另一家。
@@ -84,7 +94,7 @@
 2. 动态目录只在用户主动刷新时请求；不在应用启动或保存 profile 时静默联网。端点目录使用配置给定 endpoint 和其凭据；官方文档来源通过随版本发布的静态元数据，不把用户 API Key 转发给官网。
 3. 动态目录缓存单独保存在 `%LOCALAPPDATA%\TranslatorAI\model-catalog-cache.json`，不写入 API profile digest；默认缓存有效期 24 小时。过期或离线时显示最后成功更新时间并允许查看/手动输入。刷新结果缺少旧 ID 时标记“未在最新列表发现”，不自动删除、替换或重路由既有配置。
 4. 目录响应严格做 schema/大小/分页/重复 ID 校验；保留 `official_catalog`、`configured_endpoint`、`curated_static`、`manual_unverified` 来源标签。调用前可做明确触发的无书籍内容验证，目录可见不能替代生成请求测试。
-5. 增加 profile schema v4 保存生成协议、目录来源/所选 ID 引用及 reasoning policy；目录缓存与 profile 分离。迁移 v1/v2/v3 时保留现有 endpoint、model ID、职责、授权、回退、embedding、终审和 Credential Manager 引用。迁移先写非秘密备份及临时 profile，通过结构/摘要检查后原子替换；失败保留旧 profile 和旧凭据，不在本功能中自动删除凭据。
+5. 增加 profile schema v5 保存生成协议、目录来源/所选 ID 引用及 reasoning policy；目录缓存与 profile 分离。迁移 v1–v4 时保留现有 endpoint、model ID、职责、授权、回退、embedding、终审和 Credential Manager 引用，并保留 v4 独立职责。迁移先写非秘密备份及临时 profile，通过结构/摘要检查后原子替换；失败保留旧 profile 和旧凭据，不在本功能中自动删除凭据。
 6. 现有 Windows Credential Manager 仍是 Windows 凭据后端；Linux 可运行与 Linux 凭据持久化不是同一承诺，后者未实现/未验证时须明确报告。不得将 Key 写入模型缓存、profile 明文、请求日志、异常或 shell 命令。
 
 ### 分阶段实施与验收
@@ -95,20 +105,20 @@
 | P1 目录适配与缓存 | 依赖：P0。交付 OpenAI、Anthropic、Gemini、DeepSeek、百炼动态目录适配；GLM 静态资料与用户 endpoint-list/manual fallback；带分页/时间/来源的缓存。 | 合成测试覆盖成功、分页、缺项、重复/非法 ID、网络中断、401/403、429、字段未知、缓存过期和 last-good 保留；密钥只发给用户指定 endpoint。 | 不同 API/渠道目录字段不同；适配器各自解析成共同元数据，保留原始来源摘要，失败时保留旧目录并明确过期。 |
 | P2 协议适配 | 依赖：P0 及 P1 的协议能力字段。交付 Chat 兼容路径、Responses、Anthropic Messages、Gemini Interactions 适配器；保留 Gemini generateContent。 | 各协议有 request/response contract tests、结构化输出、工具/内容块/事件解析和错误归类；不支持的 endpoint/model/protocol 组合在发送内容前拒绝。 | SDK 在 Python 3.14 或目标 OS 不兼容；Anthropic 回退到隔离 `aiohttp` REST adapter；单协议适配器故障时原 Chat 路由继续可用。 |
 | P3 推理等级策略 | 依赖：P1 元数据、P2 请求适配器。交付逐模型协议能力映射、职责 profile 和诊断结果。 | 对多个支持等级/仅默认/未知/不支持的合成模型验证实际出参；没有公开/端点证据时不发送该字段；未知时提供默认值状态。 | 供应商参数语义不同；只通过 adapter 映射，不作跨厂商数值等价假设；按获准样本校准 profile。 |
-| P4 API 向导及迁移 | 依赖：P1–P3。交付现有向导内的刷新、选择、协议、职责和 reasoning 配置，以及 schema v4 迁移。 | 新建/编辑/重启加载流程完整；v1/v2/v3 → v4 的授权/路由/embedding/reviewer 不丢失；模拟失败时旧 profile 与凭据引用可继续使用；敏感值不出日志。 | 迁移错误会影响现有配置；先复制非秘密备份与临时写入，单独校验后切换，保留旧版本恢复路径。 |
+| P4 API 向导及迁移 | 依赖：P1–P3。交付现有向导内的刷新、选择、协议和 reasoning 配置，以及 schema v5 迁移；职责选择与 v4 profile 已局部实现。 | 新建/编辑/重启加载流程完整；v1–v4 → v5 的授权/路由/embedding/reviewer 不丢失；模拟失败时旧 profile 与凭据引用可继续使用；敏感值不出日志。 | 迁移错误会影响现有配置；先复制非秘密备份与临时写入，单独校验后切换，保留旧版本恢复路径。 |
 | P5 跨平台和受控端点验收 | 依赖：P4；真实验收另需用户可用账户、端点、预算及授权。交付 CI 合成回归和单独的端点验证记录。 | Windows/Ubuntu Python 3.14 CI 覆盖目录漂移、协议组合、参数映射、错误与脱敏；用户触发的无书籍 smoke test 记录真实协议/模型是否可用。真实翻译质量、政策拦截和费用各自独立验收。 | Mock 不能证明中转站兼容或翻译质量；无法取得真实端点时只关闭真实验收项，不阻塞 schema 和 fixture 工作。 |
 
 这些工作是项目路线图阶段 3 的细化计划；统一常驻 CLI/TUI 仍属阶段 5 计划。所有阶段均不设虚构工期。P4 后的配置能力先由现有 API 向导承载；统一入口实现后复用同一配置服务，不另起数据或密钥体系。
 
 ## 2026-11-20 职责细分与统一嵌入规划
 
-本节是**后续实施计划**，不是已上线能力，也不是另一份总路线图；工作包对应下方 M1–M6 和[项目路线图](roadmap.md)阶段 0–3。复核基准为分支 `codex/translation-workflow-audit-20261117` 的 HEAD `9374fa7` 及当时未提交工作树。本轮未读取私有配置、Key 或书籍正文，也未调用外部服务。
+本节是**基于 2026-11-20 基线的后续实施计划快照**，不是当前角色状态，也不是另一份总路线图；工作包对应下方 M1–M6 和[项目路线图](roadmap.md)阶段 0–3。复核基准为分支 `codex/translation-workflow-audit-20261117` 的 HEAD `9374fa7` 及当时未提交工作树。本轮未读取私有配置、Key 或书籍正文，也未调用外部服务。职责路由现状已由本页顶部的 2026-11-22 增量更新。
 
 本节记录的是 Provider 配置与职责拆分工作包。K4 双次终审和显式 AI 返工/复审 CLI 已在后续增量落地，当前事实以[翻译流程](translation-workflow.md#ai-终审与发布)、[项目现状](project-status.md#2026-11-20-k4-自动返工与复审)和[最新开发记录](development.md#2026-11-20-k4-ai-返工续审工作流)为准；本文的 M/R 计划不代表 K4 整体验收完成。
 
 ### 现状、证据与边界
 
-- `部分实现` 当前向导有三个生成绑定，现已按调用映射显示：上下文标注、校对、知识抽取及定向返工使用 `PROOFREAD_MODEL`，初译和反思重译使用 `INITIAL_MODEL`，润色使用 `STYLE_MODEL`。此处仍是三个共享绑定，不代表各职责已有独立 Agent。AI reviewer/返工 CLI 已实现，但不在初译中自动触发。分别见[向导](../scripts/configure_api_pool.py)、[流水线](../pipeline.py)、[知识抽取](../scripts/auto_extract_knowledge.py)与[翻译流程](translation-workflow.md#ai-终审与发布)。
+- `部分实现` 截至 2026-11-20 基线，向导使用三个生成绑定：上下文标注、校对、知识抽取及定向返工共用 `PROOFREAD_MODEL`，初译和反思重译共用 `INITIAL_MODEL`，润色使用 `STYLE_MODEL`。2026-11-22 已增加 v4 独立职责路由，当前实现以本页顶部增量和源码为准。路由职责不表示彼此隔离的 Agent。AI reviewer/返工 CLI 不在初译中自动触发。
 - `部分实现` [向导](../scripts/configure_api_pool.py)的 `activate` 用池内授权替换当前进程 `PROVIDER_DATA_POLICY`；池条目包含 OpenAI 兼容生成模型及可选的独立 Gemini/OpenAI-compatible embedding 绑定。RAG 与[章节对齐](../scripts/align_chapters.py)共用 [embedding 适配器](../embedding_provider.py)，TM 新向量带有 schema、Provider、协议、模型、task type 和维度身份；OpenAI-compatible 身份还绑定 endpoint 摘要。检索及章节语义回退忽略无身份或身份不匹配的旧向量；旧 TM 尚未重嵌入。查询 embedding 失败会阻止章节处理，TM 更新失败会整体中止；旧向量造成的空结果是隔离状态，不是语义检索成功的证明。
 - `部分实现` [API 池存储](../api_pool_store.py)按配置内容保存 schema v2 或 v3：v2 支持三个既有生成职责和可选 embedding Provider；可选终审角色进入 v3。v1/v2 均可加载，只有操作者明确确认后才备份并把 v1 迁移到 v2。配置摘要与 Windows Credential Manager 凭据绑定；直接修改保存的 JSON 会使凭据绑定校验失败。旧环境变量、显式 JSON 和池入口并存，不能假定自动共享会话授权。
 - `已验证` 本轮只读环境检查显示 Windows、项目 `.venv` 的 Python 3.14.7，且可定位 `openai`、`google.genai`、`numpy`；这只说明模块可发现，不证明依赖完整、服务部署、网络、API Key、协议或模型可用。用户报告已通过向导配置 `jojo_code` 供测试；本轮未检查该私有配置，不推断实际值或连通性。
@@ -137,7 +147,7 @@
 
 ### 统一配置与兼容方案
 
-1. `计划` 在同一配置流程中管理 Provider、生成模型、嵌入模型、职责绑定、备用策略、凭据引用及每个接收方的数据类别；生成与嵌入可共享或分别使用端点和 Key，但不得把 embedding 模型作为生成模型。展示模型、协议、端点与实际接收方；自定义 URL 验证沿用 HTTPS/loopback 规则。
+1. `计划` 在同一配置流程中管理 Provider、生成模型、嵌入模型、职责绑定、备用策略、凭据引用及每个接收方的数据类别；生成与嵌入可共享或分别使用端点和 Key，但不得把 embedding 模型作为生成模型。展示模型、协议、端点与实际接收方；自定义 URL 接受 HTTP(S)，并明确提示 HTTP 不加密传输风险。
 2. `计划` 先定义 Gemini SDK 适配边界并验证现有模型路径，再以合成服务验证候选 OpenAI 兼容 embeddings 接口；模型 ID、批次、向量维度与返回格式以对应渠道契约和实测为准，不假定所有“兼容”接口相同。Provider 不支持目标协议时明确报错。
 3. `计划` 将各已启用职责和备用调用需要的数据类别按 Provider 合并；保留已有授权并预检本次请求，不能因启用嵌入覆盖生成授权，也不能静默授予无关用途。内容拦截不触发回退；连接、超时、408/429、5xx 的有限回退与重复计费风险继续单独呈现。
 4. `计划` 定义版本化配置迁移：只读验证 v1、准备非秘密备份，读取现有凭据引用并为新配置重新绑定摘要，完整写入和验证后原子切换；任一步失败保留旧配置、旧凭据和可恢复入口，不自动删除凭据或要求用户重输既有 Key。仅新添嵌入 Provider 缺少凭据时由用户在安全入口提供。测试须覆盖中断、缺失凭据、绑定不符和重启回滚。
@@ -150,7 +160,7 @@
 | --- | --- | --- |
 | R1 职责和契约，对应 M1 | 盘点调用点、可用数据与职责状态；确定独立生成/嵌入绑定、授权并集、v1 兼容与向量身份契约。交付调用矩阵和版本化契约；不依赖真实服务。 | 每个现有调用可映射到职责、输入类别及协议；尚未实现的审核职责标为计划。风险是角色拆分与质量门禁混淆，以契约测试约束。 |
 | R2 统一存储和迁移，对应 M2 | `部分实现`；v2 profile 保存、Windows 凭据摘要绑定、操作者确认迁移、无 Key 备份和失败恢复已实现。后续补自动回退入口与 profile 无秘密诊断。 | 合成 v1 迁移保持职责/授权等价；模拟替换失败后 v1 文件和旧引用仍有效。尚未在本机实际 profile 上迁移；中断后可能遗留新凭据孤儿项但不影响旧 profile。 |
-| R3 细分现有生成职责，对应 M3 | 依赖 R1–R2；逐步拆分标注、全书/单话抽取、初译、校对、反思和润色绑定。旧配置按原行为映射；独立审核 Agent 仍依赖知识/质量工作包。 | 合成测试证明每个请求使用所选 Provider/真实模型 ID、授权类别正确，旧配置与既有调用兼容；失败关闭、不因内容拦截回退。风险为跨职责误路由和费用增加。 |
+| R3 细分现有生成职责，对应 M3 | `部分实现`；schema v4、六项职责绑定、显式旧 profile 升级、调用点路由和向导授权确认已实现。依赖 R1–R2 的调用矩阵；独立质量审核 Agent 仍依赖知识/质量工作包。 | 当前合成测试验证 profile 兼容、逐职责授权、预检及选定模型 ID 路由；仍需完整回归、跨平台 CI 和受控样本质量验收。风险为迁移误配、跨职责误路由和费用增加；旧 profile 备份/拒绝升级用于恢复。 |
 | R4 统一嵌入和向量治理，对应 M2–M3 | `部分实现`；RAG/TM/对齐共用 Gemini 与 OpenAI-compatible 适配器；校验授权、超时、批次响应和向量身份。`scripts/rebuild_tm_embeddings.py` 对来源与译文审计通过的选定章节生成 create-only 候选，且重验 TM/manifest/input 后才发布；不修改源 TM。使用现有逐对人工回执发布 reviewed snapshot，操作者显式切换 `TM_REVIEWED_PATH`。 | 合成测试覆盖不同响应数量/索引/维度、不同身份、缺授权、输入漂移和候选不覆盖；SDK 对本机 loopback `/v1/embeddings` fixture 通过，但不代表真实 Provider 兼容。本机真实 TM 重建、人工审批、切换和真实 Provider 未验证。 |
 | R5 向导和受控验收，对应 M5–M6 | `部分实现`；CLI 可选配置 embedding endpoint/model/Key 与单独 `source_text` 授权；支持池向导运行 TM 候选重建；尚无连接诊断、用量面板或真实样本验收。 | 新旧 profile 的合成加载/迁移和 TM 候选生成通过；真实端点兼容、内容拦截、忠实度、术语、费用和失败率仍待具备服务条件后显式触发。 |
 
@@ -165,7 +175,7 @@
 - `公开事实`：截至资料访问日可由供应商公开资料核验的模型标识、公开用途、API 协议和配额规则。公开描述不是本项目样本上的质量证明。
 - `建议`：依据当前流水线和用户报价提出的暂定配置，须经后续契约测试和翻译样本验收后才能成为默认。
 - `未知/待验证`：账户配额、渠道实际路由/协议、响应 schema、服务可用性、质量、时延和实际账单，需在获批账户/端点中确认。
-- 当前代码以环境变量/JSON 和 `pipeline.py` 配置为主；`TranslationPipeline` 在单一 Python 进程中顺序执行上下文标注、初译、校对、润色。RAG 与章节对齐共用可配置 Gemini/OpenAI-compatible embedding 适配器，并以向量身份拒绝混用未知/不同空间；API 池 profile schema v2/v3 可保存独立 embedding 配置，v3 可选包含终审路由。K4 审核/返工 runtime 由显式 CLI 驱动，尚未成为通用多 Agent 调度或翻译入口中的自动阶段。事实依据见[开发验证](development.md#2026-11-20-api-池可选终审角色)、[架构与边界](architecture.md)及[翻译流程](translation-workflow.md)。
+- 当前代码以环境变量/JSON 和 `pipeline.py` 配置为主；`TranslationPipeline` 在单一 Python 进程中顺序执行上下文标注、初译、校对、润色和按配置启用的反思。API 池 profile schema v4 支持独立生成职责路由，并保留可选 embedding 配置；schema v3 是旧终审角色快照。RAG 与章节对齐共用可配置 Gemini/OpenAI-compatible embedding 适配器，并以向量身份拒绝混用未知/不同空间。K4 审核/返工 runtime 仍由显式 CLI 驱动，不是通用多 Agent 调度或翻译入口中的自动阶段。事实依据见[职责拆分验证](development.md#2026-11-22-api-池职责拆分-v4)、[架构与边界](architecture.md)及[翻译流程](translation-workflow.md)。
 
 ## 试点渠道与数据边界
 
@@ -276,7 +286,7 @@
 ### 安全、校验与故障语义
 
 - Windows 首选 Windows Credential Manager；如未来支持其他 OS，使用对应系统密钥库。禁止将 API Key 明文写入项目 JSON、`.env.example`、日志、命令历史或错误消息；`.env` 仅作为当前兼容开发方式，安全约束见[本地凭据风险记录](security-notes.md)。
-- URL 校验要求 scheme、host、端口、路径格式合法；公网 Provider 默认要求 HTTPS。允许 HTTP 仅限显式批准的 loopback 本地服务，并阻止无提示的明文远端请求。当前 OpenAI-compatible 客户端关闭自动重定向，要求配置规范 URL；若后续需要重定向支持，须确保不同 origin 时不携带认证头并增加回归测试。
+- URL 校验要求 scheme、host、端口、路径格式合法；默认只允许 HTTPS 与 loopback HTTP。统一配置向导支持用户对单个公网 HTTP endpoint 输入精确 `yes` 后，在当前进程中放行；profile 不保存同意位，后续运行重新确认。HTTP 不加密传输，API Key 和请求/响应内容可能被读取或修改；显式选择仅表示风险接受，不代表安全传输。当前 OpenAI-compatible 客户端关闭自动重定向，要求配置规范 URL；若后续需要重定向支持，须确保不同 origin 时不携带认证头并增加回归测试。
 - 配置校验包含：必需字段、Provider 协议、凭据可用性、model ID、模型能力、生成/嵌入/决策协议匹配、超时与重试范围、主备模型组合和数据授权约束。
 - 错误分类至少区分本地配置错误、网络/DNS/TLS、401/403 鉴权/权限、404 模型/路径、400 请求/schema、429 限流/配额、余额/计费限制、5xx 服务端、超时及内容拦截。错误提示提供可操作修复线索，不回显密钥或完整请求头。
 - 回退策略需显式配置、有限重试并记录模型切换原因。可对暂时网络错误、429 和部分 5xx 执行受限重试；鉴权失败、错误模型 ID、协议/schema 错误和内容拦截不应盲目重试。跨供应商回退可能重复计费、改变模型行为和发送数据给另一服务商，执行前需逐 Provider 授权。内容拦截仍遵循当前项目终止边界，不通过切换模型规避。
@@ -292,7 +302,7 @@
 以下保留已有路由和历史验证边界；2026-11-20 新增的 API 池见上节，不改变这些旧路由的默认行为。
 
 - `pipeline.py::get_primary_provider_route` 集中依据模型名把 `sakura`/`sakura-`/`qwen3.6-plus` 路由到 `SAKURA_BASE_URL` 与 `SAKURA_API_KEY`，把 `gpt-6-luna*` 路由到 JOJO，把精确的 `deepseek-v4.1-flash` 路由到 JYQF，其余 `deepseek-` 路由到 DeepSeek；空白、首尾带空格和不受支持的名称会在章节扫描/客户端创建前拒绝。调用请求与启动 Key 检查共用此映射。该防误路由校验不构成通用 Provider/模型目录或阶段能力配置。
-- OpenAI-compatible base URL 在流水线预检和客户端创建处校验：只接受有主机名和有效端口语法的 HTTP(S) URL；公网必须 HTTPS，HTTP 仅限 loopback；拒绝 URL 内认证信息、查询和片段。API Key 继续通过 Provider 专属配置读取。SDK 自动重定向关闭，端点必须提供规范 URL。
+- OpenAI-compatible base URL 在流水线预检和客户端创建处校验：只接受有主机名和有效端口语法的 HTTP(S) URL，拒绝 URL 内认证信息、查询和片段。公网 HTTP 默认拒绝；统一配置向导仅在用户针对该 endpoint 输入精确 `yes` 后，于当前进程内允许该路由，保存的 profile 不保存同意位，后续运行需重新确认。显式选择不提供 TLS 机密性或完整性，API Key 和请求/响应内容仍可能被网络中间方读取或修改。API Key 继续通过 Provider 专属配置读取。SDK 自动重定向关闭，端点必须提供规范 URL。
 - 已修复 `get_base_url` 曾在通用 `CODING_PLAN_BASE_URL` 配置为 loopback 地址或带显式端口 URL 时覆盖上述已选择端点的问题。仓库声明的默认 DashScope URL 没有显式端口；回归测试使用带显式端口的配置复现旧覆盖行为。当前仅测试环境显式设置 `MOCK_SERVER_PORT` 时覆盖为本地 mock URL。
 - 当前显式 Gemini 回退仅允许 SDK 连接/超时异常及 HTTP 408/429/5xx；鉴权、请求/schema 错误和内容拦截不触发回退。该本地错误边界由单测和 mock E2E 验证，不构成 Provider 配置、逐阶段绑定、逐数据类别授权或真实服务兼容性验收。
 - JOJO→JYQF 回退由 `ENABLE_JYQF_FALLBACK` 显式启用，默认关闭，只覆盖 JOJO 主路由；使用 `deepseek-v4.1-flash`，复用同一请求提示词与响应 schema，备用客户端设置 `max_retries=0`，避免 SDK 在单次回退调用内自动重试。阶段启动预检会校验 JYQF URL、数据类别授权和远端 Key；`UnifiedAgent` 创建 JYQF 客户端前再次检查类别，本地 loopback 按本地端点规则处理。回退失败会直接传播，不级联 Gemini。仅有合成契约测试证据，mock E2E 不覆盖该回退路径；真实中转站兼容性、费用与模型表现未验证。
@@ -328,7 +338,7 @@
 ### 当前翻译对象及状态
 
 - `部分实现` 当前 `pipeline.py` 仍以章节正文为核心；作品 catalog 可保存标题、作者、宣传语、概要、详细介绍、类型、Tag、连载状态等字段，但未发现字段级元数据翻译、审核与正式发布闭环。章节/话标题随来源目录采集，不代表已有对应中文译文。
-- `部分实现` 现有调用绑定仍是 `INITIAL_MODEL`（初译/反思）、`PROOFREAD_MODEL`（上下文标注/校对/知识抽取/定向返工）、`STYLE_MODEL`（润色）及可选 `FINAL_REVIEW_MODEL`；这些是路由职责，不等于彼此隔离的专门 Agent。Embedding 为独立配置。具体事实见本文前述 2026-11-20 角色表和项目代码链接。
+- `部分实现` 当前 profile v4 可独立绑定 `ANNOTATION_MODEL`、`KNOWLEDGE_MODEL`、`INITIAL_MODEL`、`PROOFREAD_MODEL`、`REFLECTION_MODEL`、`STYLE_MODEL` 及可选 `FINAL_REVIEW_MODEL`；显式 AI 返工仍复用 `PROOFREAD_MODEL`。这些是路由职责，不等于彼此隔离的专门 Agent。Embedding 和 metadata 单次调用 model ID 仍分别配置。具体事实见本文顶部角色增量及[项目代码](../api_pool_store.py)。
 - `计划` 对作品标题、宣传语、概要、详细介绍、类型/Tag 的读者可见文本以及章节/话标题提供日文原值与中文译值并列记录；来源 ID、URL、日期、计数、状态等结构值不翻译。字段级译文绑定来源版本、配置/提示词、审核结果和更新时间；元数据与正文分别追踪，来源变更使依赖译文过期而不覆盖旧版。
 - `计划` 采用忠实原意、保留作品特色并优化中文阅读体验的本地化原则。先在正文自然表达专名、俚语、梗、致敬、双关和日本文化信息；只有自然表达不能保留关键信息且确有理解需要时，才添加最少量编号文末注。注释应带来源证据，不增添未经证实的设定。该呈现偏好已由用户确认，质量门槛和注释样本仍需校准。
 
@@ -379,11 +389,11 @@
 | M7 翻译对象与字段契约 | 依赖当前 source catalog、bundle 和翻译 run 版本；列出正文/作品字段/目录字段，界定翻译、保留、缺失及过期状态；定义双语元数据记录和必要注释引用。 | 每个来源读者可见字段映射到输出或明确 `missing/not_translatable/pending`；结构字段不被翻译；字段和来源哈希绑定；纯合成数据覆盖新增、空值、缺失、冲突、改版。 | schema 不完整会漏字段；先禁止静默丢弃并保存原值，旧版本只读回退。 |
 | M8 元数据翻译与审核闭环 | 依赖 M7 及已批准知识快照；将 metadata/标题作为字段级任务，独立保存候选、审核、批准版本和差异。 | 生成失败、审核拒绝、源字段变化均保留原值/旧译并显示未完成；只有绑定当前 source、知识和审核版本的值进入正式导出；中日并列、注释引用、目录/EPUB 消费契约有合成回归。 | 字段分散增加调用和成本；可先只对标题/概要试点，但不假称全字段完成。 |
 | M9 本地化与读者版验证 | 依赖 M8 和现有格式 profile；制定文化项分类、正文优先/文末注判定、术语和人物声音检查；建立不包含未授权正文的合成用例及获准样本评测流程。 | 用例覆盖俚语、致敬、双关、日本文化、必要/不必要注释；检查注释与原文证据关联、无无据扩写、译文结构保真。获准样本再测语义和阅读效果。 | 模型自评可能系统性漏判；保存争议样本并收紧规则，不自动放宽“信”门槛。 |
-| M10 模型/协议/渠道资格矩阵 | 依赖现有模型目录、多协议计划；逐个验证 `endpoint × protocol × model ID × task`、TLS、认证、错误语义、内容政策可用信息和 usage 字段。 | 明文公网 HTTP 对书籍数据预检拒绝；不匹配的协议/模型在发书籍数据前失败；不支持或未知推理能力不发送猜测字段；凭据不进文档/日志。 | 用户表的反代名称与原厂目录可能不一致；不可验证的渠道保持禁用或仅用合成数据，保留 JOJO/JYQF 既有配置不受影响。 |
+| M10 模型/协议/渠道资格矩阵 | 依赖现有模型目录、多协议计划；逐个验证 `endpoint × protocol × model ID × task`、TLS、认证、错误语义、内容政策可用信息和 usage 字段。 | 公网 HTTP 默认拒绝；只有用户按 endpoint 显式同意后才可进入当前进程路由，且须在风险可接受的网络与数据范围内使用；不匹配的协议/模型在发书籍数据前失败；不支持或未知推理能力不发送猜测字段；凭据不进文档/日志。 | 显式 HTTP 选择不等于传输安全，也不认证 endpoint/上游身份；用户表的反代名称与原厂目录可能不一致；不可验证的渠道保持禁用或仅用合成数据。 |
 | M11 职责评测与候选默认 | 依赖 M7–M10、可用账户和既有授权；同一输入对照候选模型，按职责评估忠实/完整、术语、问题召回与误报、读者体验、拒答/拦截、延迟、用量/成本。 | 记录模型/渠道/协议/提示词/来源版本和全部失败样本；按预先定义的各职责质量底线与预算选择默认；不达标则保留当前人工配置，不宣称性价比胜出。 | 模型版本和渠道策略可变；每次运行固化所选 ID/版本/日期并允许回退至既有配置。 |
 | M12 端到端正式产物 | 依赖 M8–M11；整合作品元数据、正文、知识、逐阶段审核/返工及最终发布。 | 通过获准试点证明字段覆盖、源版本追踪、质量审核和正式输出门禁；源更新使译文过期；审核失败/预算耗尽不会静默发布。 | mock 不代表真实翻译验收；真实服务、账户或费用不具备时仅完成离线/合成部分并明确标记。 |
 
-**关键限制**：用户资料的 Work Buddy endpoint 是明文 HTTP；在书籍数据进入该渠道前必须先解决传输机密性并复核服务身份，不可把“用户授权模型职能”视为对明文网络传输风险的豁免。当前任务未检查私有 API profile、Key、endpoint 实际响应或任何小说正文；未调用模型、不验证审核拦截率。提供的渠道价目表没有 GLM/Qwen/GPT/Claude 的内容政策、质量或延迟数据，因而对“国内模型审核更严格”的比较只能作为需实测假设，不能作为推荐结论。
+**关键限制**：用户资料中的 Work Buddy endpoint 使用明文 HTTP。当前配置向导支持逐 endpoint、仅当前进程有效的显式 HTTP 选择；这只是接受风险的门槛，不解决传输机密性、完整性或服务身份问题。是否将特定端点用于书籍数据仍需由配置所有者按网络环境、端点身份和数据政策作出决定。本任务未检查私有 API profile、Key、endpoint 实际响应或任何小说正文；未调用模型、不验证审核拦截率。提供的渠道价目表没有 GLM/Qwen/GPT/Claude 的内容政策、质量或延迟数据，因而对“国内模型审核更严格”的比较只能作为需实测假设，不能作为推荐结论。
 
 ## 后续维护
 

@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from book_bundles import load_verified_ai_book_bundle
 from source_manifest import (
     StaleSourceVersionError,
     latest_artifacts_by_kind,
@@ -17,10 +18,20 @@ from source_manifest import (
     verify_manifest_artifact,
     verify_current_normalized_source_metadata,
 )
+from source_editions import DEFAULT_EDITION_MANIFEST
 from utils import open_regular_file, resolve_relative_path
 
 
 _SHA256_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
+_BOOK_BUNDLE_FIELDS = (
+    "source_snapshot_id",
+    "ai_bundle_id",
+    "bundle_set_relative_path",
+    "bundle_set_sha256",
+    "ai_bundle_relative_path",
+    "ai_bundle_sha256",
+    "episode_count",
+)
 
 
 def _finding(status: str, source: str, detail: str) -> dict[str, str]:
@@ -304,11 +315,71 @@ def _load_json_regular(path: str) -> dict:
         return json.load(stream, object_pairs_hook=_reject_duplicate_keys)
 
 
+def _verified_bundle_source_input_map(
+    provenance: dict,
+    *,
+    source_root: str,
+    catalog_relative_path: str,
+    checkpoint_relative_path: str,
+    bundle_set_relative_path: str,
+    human_root: str,
+    ai_root: str,
+    manifest_relative_path: str,
+    edition_manifest_relative_path: str,
+) -> dict[str, dict]:
+    declared_bundle = provenance.get("book_bundle")
+    if (
+        not isinstance(declared_bundle, dict)
+        or set(declared_bundle) != set(_BOOK_BUNDLE_FIELDS)
+    ):
+        raise ValueError(
+            "AI-edition knowledge provenance must contain a complete book_bundle identity."
+        )
+
+    verified_bundle = load_verified_ai_book_bundle(
+        source_root=source_root,
+        catalog_relative_path=catalog_relative_path,
+        checkpoint_relative_path=checkpoint_relative_path,
+        bundle_set_relative_path=bundle_set_relative_path,
+        human_root=human_root,
+        ai_root=ai_root,
+        manifest_relative_path=manifest_relative_path,
+        edition_manifest_relative_path=edition_manifest_relative_path,
+    )
+    current_bundle = {
+        field: verified_bundle[field]
+        for field in _BOOK_BUNDLE_FIELDS
+    }
+    if declared_bundle != current_bundle:
+        raise ValueError(
+            "Knowledge provenance does not match the current verified AI bundle."
+        )
+
+    episodes = verified_bundle.get("episodes_by_source_input_file")
+    if not isinstance(episodes, dict):
+        raise ValueError("Verified AI book bundle has no source input map.")
+    source_input_map = {}
+    for episode in episodes.values():
+        source_file = episode.get("source_file")
+        if not isinstance(source_file, str) or source_file in source_input_map:
+            raise ValueError("Verified AI book bundle has an invalid source map.")
+        source_input_map[source_file] = {
+            "source_version_id": episode.get("source_version_id"),
+            "source_input_file": episode.get("source_input_file"),
+            "source_sha256": episode.get("source_sha256"),
+        }
+    return source_input_map
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Read-only validation of knowledge-draft source freshness."
     )
-    parser.add_argument("--root", required=True, help="Root containing source files.")
+    parser.add_argument(
+        "--root",
+        required=True,
+        help="Source archive root containing the manifest.",
+    )
     parser.add_argument(
         "--manifest",
         required=True,
@@ -319,15 +390,76 @@ def main(argv: list[str] | None = None) -> int:
         required=True,
         help="Path to KNOWLEDGE_PROVENANCE_draft.json.",
     )
+    parser.add_argument(
+        "--catalog",
+        help="Current source catalog path relative to --root; required with bundle inputs.",
+    )
+    parser.add_argument(
+        "--checkpoint",
+        help="Current complete source checkpoint path relative to --root.",
+    )
+    parser.add_argument(
+        "--bundle-set",
+        help="Verified bundle-set path relative to --root.",
+    )
+    parser.add_argument("--human-root", help="Root containing the human edition.")
+    parser.add_argument("--ai-root", help="Root containing the AI edition.")
+    parser.add_argument(
+        "--edition-manifest",
+        default=DEFAULT_EDITION_MANIFEST,
+        help="Edition manifest path relative to --root.",
+    )
     args = parser.parse_args(argv)
 
     try:
         provenance = _load_json_regular(args.provenance)
-        findings = audit_knowledge_provenance(
-            provenance,
-            args.root,
-            args.manifest,
+        bundle_arguments = (
+            args.catalog,
+            args.checkpoint,
+            args.bundle_set,
+            args.human_root,
+            args.ai_root,
         )
+        if any(bundle_arguments) and not all(bundle_arguments):
+            parser.error(
+                "--catalog, --checkpoint, --bundle-set, --human-root, and "
+                "--ai-root must be supplied together."
+            )
+
+        source_files = _validate_provenance(provenance)
+        requires_bundle = (
+            "book_bundle" in provenance
+            or any("source_input_file" in source for source in source_files)
+        )
+        if all(bundle_arguments):
+            source_input_map = _verified_bundle_source_input_map(
+                provenance,
+                source_root=args.root,
+                catalog_relative_path=args.catalog,
+                checkpoint_relative_path=args.checkpoint,
+                bundle_set_relative_path=args.bundle_set,
+                human_root=args.human_root,
+                ai_root=args.ai_root,
+                manifest_relative_path=args.manifest,
+                edition_manifest_relative_path=args.edition_manifest,
+            )
+            findings = audit_knowledge_provenance(
+                provenance,
+                args.root,
+                args.manifest,
+                source_input_root=args.ai_root,
+                source_input_map=source_input_map,
+            )
+        elif requires_bundle:
+            raise ValueError(
+                "AI-edition knowledge provenance requires explicit verified bundle inputs."
+            )
+        else:
+            findings = audit_knowledge_provenance(
+                provenance,
+                args.root,
+                args.manifest,
+            )
     except (OSError, UnicodeError, ValueError, json.JSONDecodeError) as exc:
         print(
             f"ERROR: {_escape_nonprintable(str(exc))}",

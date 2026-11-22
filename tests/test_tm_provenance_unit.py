@@ -510,6 +510,123 @@ class TestTMProvenanceAudit(unittest.TestCase):
             },
         )
 
+    def test_explicit_cli_uses_verified_ai_index_without_loading_config(self):
+        tm_data = {"chapters": {}}
+        episode = {
+            "ai_archive_relative_path": "editions/ai/episode.md",
+            "ai_relative_path": "chapters/001/episodes/0001-episode.md",
+            "source_version_id": "source-v1",
+            "output_sha256": "a" * 64,
+        }
+        output = io.StringIO()
+        with (
+            patch(
+                "pipeline.Config.load_config",
+                side_effect=AssertionError("explicit mode loaded project config"),
+            ) as load_config,
+            patch(
+                "scripts.validate_tm_provenance._load_tm",
+                return_value=tm_data,
+            ),
+            patch(
+                "scripts.validate_tm_provenance.verify_ai_edition_index",
+                return_value={"episodes_by_id": {"episode-1": episode}},
+            ) as verify_index,
+            patch(
+                "scripts.validate_tm_provenance.audit_translation_memory",
+                return_value=[],
+            ) as audit,
+            redirect_stdout(output),
+        ):
+            exit_code = main(
+                [
+                    "--tm",
+                    "Knowledge/translation_memory.json",
+                    "--source-root",
+                    "SourceArchive",
+                    "--translation-root",
+                    "Translations",
+                    "--ai-root",
+                    "RAWs_AI",
+                    "--manifest",
+                    "source_manifest.json",
+                    "--edition-manifest",
+                    "source_editions_manifest.json",
+                    "--ai-index",
+                    "catalog.json",
+                ]
+            )
+
+        self.assertEqual(exit_code, 0)
+        load_config.assert_not_called()
+        verify_index.assert_called_once_with(
+            source_root="SourceArchive",
+            ai_root="RAWs_AI",
+            source_manifest_relative_path="source_manifest.json",
+            edition_manifest_relative_path="source_editions_manifest.json",
+            index_relative_path="catalog.json",
+        )
+        audit.assert_called_once_with(
+            tm_data,
+            "SourceArchive",
+            "Translations",
+            "source_manifest.json",
+            source_input_root="RAWs_AI",
+            source_input_map={
+                "editions/ai/episode.md": {
+                    "source_version_id": "source-v1",
+                    "source_input_file": "chapters/001/episodes/0001-episode.md",
+                    "source_sha256": "a" * 64,
+                }
+            },
+        )
+
+    def test_explicit_cli_requires_all_paths_without_loading_config(self):
+        with (
+            patch(
+                "pipeline.Config.load_config",
+                side_effect=AssertionError("explicit mode loaded project config"),
+            ) as load_config,
+        ):
+            with self.assertRaises(SystemExit) as exit_info:
+                main(["--tm", "translation_memory.json"])
+
+        self.assertEqual(exit_info.exception.code, 2)
+        load_config.assert_not_called()
+
+    def test_explicit_cli_rejects_mixed_project_and_paths(self):
+        error = io.StringIO()
+        with (
+            patch(
+                "pipeline.Config.load_config",
+                side_effect=AssertionError("mixed mode loaded project config"),
+            ) as load_config,
+            redirect_stderr(error),
+        ):
+            exit_code = main(
+                [
+                    "--project",
+                    "synthetic",
+                    "--tm",
+                    "translation_memory.json",
+                    "--source-root",
+                    "SourceArchive",
+                    "--translation-root",
+                    "Translations",
+                    "--ai-root",
+                    "RAWs_AI",
+                    "--manifest",
+                    "source_manifest.json",
+                ]
+            )
+
+        self.assertEqual(exit_code, 1)
+        load_config.assert_not_called()
+        self.assertIn(
+            "cannot be combined with --project or --config",
+            error.getvalue(),
+        )
+
     def test_source_schema_rejects_reused_paragraph_indices(self):
         provenance = self._source_provenance(
             "原文一\n\n原文二",

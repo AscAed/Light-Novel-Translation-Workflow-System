@@ -613,9 +613,63 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
             },
         )
 
-    def test_remote_http_and_invalid_provider_urls_are_rejected_before_client_creation(self):
-        invalid_urls = (
+    async def test_remote_http_provider_url_is_rejected_before_client_creation(self):
+        with patch.object(
+            Config,
+            "PROVIDER_DATA_POLICY",
+            {"test-provider": frozenset({"source_text"})},
+        ), patch("pipeline.AsyncOpenAI") as client_factory:
+            with self.assertRaisesRegex(
+                ValueError,
+                "Non-loopback provider URLs must use HTTPS",
+            ):
+                get_openai_client(
+                    "http://provider.example/v1",
+                    "test-key",
+                    provider_id="test-provider",
+                    data_categories={"source_text"},
+                )
+        client_factory.assert_not_called()
+
+    async def test_remote_http_provider_url_requires_and_honors_explicit_opt_in(self):
+        with patch.object(
+            Config,
+            "PROVIDER_DATA_POLICY",
+            {"test-provider": frozenset({"source_text"})},
+        ), patch("pipeline.AsyncOpenAI") as client_factory:
+            get_openai_client(
+                "http://provider.example/v1",
+                "test-key",
+                provider_id="test-provider",
+                data_categories={"source_text"},
+                allow_insecure_http=True,
+            )
+        self.assertEqual(
+            client_factory.call_args.kwargs["base_url"],
             "http://provider.example/v1",
+        )
+        await client_factory.call_args.kwargs["http_client"].aclose()
+
+    async def test_loopback_http_provider_url_remains_available_for_local_services(self):
+        with patch.object(
+            Config,
+            "PROVIDER_DATA_POLICY",
+            {"test-provider": frozenset({"source_text"})},
+        ), patch("pipeline.AsyncOpenAI") as client_factory:
+            get_openai_client(
+                "http://127.0.0.1:8080/v1",
+                "test-key",
+                provider_id="test-provider",
+                data_categories={"source_text"},
+            )
+        self.assertEqual(
+            client_factory.call_args.kwargs["base_url"],
+            "http://127.0.0.1:8080/v1",
+        )
+        await client_factory.call_args.kwargs["http_client"].aclose()
+
+    def test_invalid_provider_urls_are_rejected_before_client_creation(self):
+        invalid_urls = (
             "ftp://provider.example/v1",
             "https:///missing-host/v1",
             "https://provider.example:invalid/v1",
@@ -631,19 +685,6 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
                         get_openai_client(base_url, "test-key")
 
         client_factory.assert_not_called()
-
-    async def test_run_all_rejects_remote_http_endpoint_before_chapter_scan(self):
-        translation_pipeline = TranslationPipeline.__new__(TranslationPipeline)
-
-        with patch.dict(os.environ, {}, clear=True):
-            with patch.object(Config, "SAKURA_BASE_URL", "http://provider.example/v1"):
-                with patch("pipeline.get_chapter_specs") as chapter_scan:
-                    with self.assertRaisesRegex(
-                        ValueError, "Non-loopback provider URLs must use HTTPS"
-                    ):
-                        await translation_pipeline.run_all()
-
-        chapter_scan.assert_not_called()
 
     async def test_openai_client_uses_configured_request_timeout_without_following_redirects(self):
         with patch.object(Config, "API_TIMEOUT", 3.5):
@@ -841,6 +882,7 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
             "deepseek": full_translation,
         }
         with (
+            patch.object(Config, "ANNOTATION_MODEL", "gpt-6-luna"),
             patch.object(Config, "INITIAL_MODEL", "gpt-6-luna"),
             patch.object(Config, "PROOFREAD_MODEL", "deepseek-v4.1-flash"),
             patch.object(Config, "STYLE_MODEL", "deepseek-v4-flash"),
@@ -870,6 +912,7 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
             patch.object(Config, "INITIAL_MODEL", "gpt-6-luna"),
             patch.object(Config, "PROOFREAD_MODEL", "deepseek-v4.1-flash"),
             patch.object(Config, "STYLE_MODEL", "deepseek-v4-flash"),
+            patch.object(Config, "REFLECTION_MODEL", "gpt-6-luna"),
             patch.object(Config, "STRICT_REFLECTION_MODE", True),
             patch.object(Config, "PROVIDER_DATA_POLICY", policy),
             patch.object(Config, "GEMINI_FALLBACK_ENABLED", False),
@@ -2558,7 +2601,14 @@ class TestTestWorkspaceConfiguration(unittest.TestCase):
     def test_stage_models_can_be_overridden_from_environment(self):
         original_models = {
             name: getattr(Config, name)
-            for name in ("INITIAL_MODEL", "PROOFREAD_MODEL", "STYLE_MODEL")
+            for name in (
+                "INITIAL_MODEL",
+                "PROOFREAD_MODEL",
+                "STYLE_MODEL",
+                "ANNOTATION_MODEL",
+                "KNOWLEDGE_MODEL",
+                "REFLECTION_MODEL",
+            )
         }
         for name, value in original_models.items():
             self.addCleanup(setattr, Config, name, value)
@@ -2571,6 +2621,9 @@ class TestTestWorkspaceConfiguration(unittest.TestCase):
                         "INITIAL_MODEL": "json-initial",
                         "PROOFREAD_MODEL": "json-proofread",
                         "STYLE_MODEL": "json-style",
+                        "ANNOTATION_MODEL": "json-annotation",
+                        "KNOWLEDGE_MODEL": "json-knowledge",
+                        "REFLECTION_MODEL": "json-reflection",
                     }
                 ),
                 encoding="utf-8",
@@ -2582,6 +2635,9 @@ class TestTestWorkspaceConfiguration(unittest.TestCase):
                     "INITIAL_MODEL": "gpt-6-Luna",
                     "PROOFREAD_MODEL": "gpt-6-Luna",
                     "STYLE_MODEL": "gpt-6-Luna",
+                    "ANNOTATION_MODEL": "pool:annotator",
+                    "KNOWLEDGE_MODEL": "pool:knowledge",
+                    "REFLECTION_MODEL": "pool:reflector",
                 },
                 clear=True,
             ):
@@ -2591,6 +2647,9 @@ class TestTestWorkspaceConfiguration(unittest.TestCase):
         self.assertEqual(Config.INITIAL_MODEL, "gpt-6-Luna")
         self.assertEqual(Config.PROOFREAD_MODEL, "gpt-6-Luna")
         self.assertEqual(Config.STYLE_MODEL, "gpt-6-Luna")
+        self.assertEqual(Config.ANNOTATION_MODEL, "pool:annotator")
+        self.assertEqual(Config.KNOWLEDGE_MODEL, "pool:knowledge")
+        self.assertEqual(Config.REFLECTION_MODEL, "pool:reflector")
 
     def test_provider_data_policy_uses_json_config_unless_environment_overrides(self):
         self.addCleanup(setattr, Config, "PROVIDER_DATA_POLICY", {})
@@ -3767,6 +3826,7 @@ class TestParagraphContracts(unittest.IsolatedAsyncioTestCase):
 
         with (
             patch.object(Config, "REQUIRE_REVIEWED_PUBLICATION", False),
+            patch.object(Config, "REFLECTION_MODEL", "pool:reflector"),
             patch.object(Config, "STRICT_REFLECTION_MODE", True),
             patch(
                 "pipeline.UnifiedAgent",
@@ -3776,7 +3836,7 @@ class TestParagraphContracts(unittest.IsolatedAsyncioTestCase):
                     proofreader_second,
                     polisher,
                 ],
-            ),
+            ) as agent_factory,
         ):
             result = await pipeline._run_refinement_loop(
                 "SYNTHETIC_SOURCE",
@@ -3786,6 +3846,10 @@ class TestParagraphContracts(unittest.IsolatedAsyncioTestCase):
             )
 
         self.assertEqual(result, ["SYNTHETIC_POLISHED"])
+        self.assertEqual(
+            agent_factory.call_args_list[1].args[0],
+            "pool:reflector",
+        )
         trace = pipeline._stage_trace
         self.assertEqual(
             [item["status"] for item in trace["proofreading"]],
@@ -4733,10 +4797,14 @@ class TestParagraphContracts(unittest.IsolatedAsyncioTestCase):
         agent = Mock()
         agent.call = AsyncMock(return_value={"annotated_paragraphs": [annotation]})
 
-        with patch("pipeline.UnifiedAgent", return_value=agent) as agent_factory:
+        with (
+            patch.object(Config, "ANNOTATION_MODEL", "pool:annotator"),
+            patch("pipeline.UnifiedAgent", return_value=agent) as agent_factory,
+        ):
             result = await pipeline._run_context_annotation("source paragraph", "")
 
         self.assertEqual(result, [annotation])
+        self.assertEqual(agent_factory.call_args.args[0], "pool:annotator")
         self.assertEqual(
             agent_factory.call_args.kwargs["data_categories"],
             ("source_text", "book_knowledge"),

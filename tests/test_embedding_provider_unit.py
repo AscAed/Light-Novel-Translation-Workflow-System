@@ -78,6 +78,59 @@ class EmbeddingProviderTests(unittest.TestCase):
             },
         )
 
+    def test_remote_http_embedding_requires_explicit_opt_in(self):
+        config = {
+            **self.config,
+            "base_url": "http://embedding.example.test/v1",
+            "allow_insecure_http": True,
+        }
+        client = MagicMock()
+        client.embeddings.create.return_value = SimpleNamespace(
+            data=[SimpleNamespace(index=0, embedding=[0.25, 0.75])]
+        )
+        with patch.dict(
+            os.environ,
+            {
+                **self.environment,
+                "TRANSLATORAI_EMBEDDING_CONFIG": json.dumps(config),
+                "MOCK_SERVER_PORT": "",
+            },
+        ), patch("openai.OpenAI", return_value=client) as openai_client:
+            vectors, identity = generate_embeddings(
+                ["synthetic source"],
+                provider_data_policy=self.policy,
+            )
+
+        self.assertEqual(vectors, [[0.25, 0.75]])
+        self.assertEqual(identity["provider"], "embed_primary")
+        self.assertEqual(
+            openai_client.call_args.kwargs["base_url"],
+            config["base_url"],
+        )
+
+    def test_remote_http_embedding_is_rejected_without_opt_in(self):
+        config = {
+            **self.config,
+            "base_url": "http://embedding.example.test/v1",
+        }
+        with patch.dict(
+            os.environ,
+            {
+                **self.environment,
+                "TRANSLATORAI_EMBEDDING_CONFIG": json.dumps(config),
+                "MOCK_SERVER_PORT": "",
+            },
+        ), patch("openai.OpenAI") as openai_client:
+            with self.assertRaisesRegex(
+                ValueError,
+                "Non-loopback provider URLs must use HTTPS",
+            ):
+                generate_embeddings(
+                    ["synthetic source"],
+                    provider_data_policy=self.policy,
+                )
+        openai_client.assert_not_called()
+
     def test_openai_compatible_sdk_uses_loopback_embedding_route(self):
         captured = []
 

@@ -300,6 +300,29 @@ def _run_episode(run: dict, episode_id: str) -> dict:
     return matches[0]
 
 
+def resolve_translation_publication_target(
+    run_directory: str | Path,
+    episode_id: str,
+) -> dict:
+    """Resolve the mapped output path for a CLI confirmation summary."""
+    _, run, _ = _load_run(run_directory)
+    episode = _run_episode(run, episode_id)
+    output_root = Path(run["translation_root"]).resolve(strict=True)
+    if not output_root.is_dir():
+        raise ValueError("Translation output root must be a directory.")
+    output_target = resolve_relative_path(
+        str(output_root),
+        episode["translation_file"],
+        allow_missing=True,
+    )
+    return {
+        "episode_id": episode["episode_id"],
+        "translation_file": episode["translation_file"],
+        "output_path": str(output_target),
+        "output_exists": output_target.exists(),
+    }
+
+
 def _load_current_ai_index(run: dict):
     source_root = Path(run["source_root"]).resolve(strict=True)
     ai_root = Path(run["ai_root"]).resolve(strict=True)
@@ -860,6 +883,126 @@ def prepare_translation_review(
     else:
         report["draft_sha256"] = review_digest
     return report
+
+
+def finalize_translation_review(
+    run_directory: str | Path,
+    episode_id: str,
+    *,
+    reviewer_id: str,
+    reviewed_at_utc: str,
+    independence_confirmed: bool,
+    checks: dict,
+) -> dict:
+    """Create an immutable approval receipt for a fully passed review checklist."""
+    run_root, run, _ = _load_run(run_directory)
+    episode = _run_episode(run, episode_id)
+    _verify_current_inputs(run, episode)
+    reviews_root = run_root / "Reviews"
+    if reviews_root.is_symlink() or not reviews_root.is_dir():
+        raise ValueError(
+            "Prepare the current translation review checklist before approval."
+        )
+    template_path = resolve_child_path(
+        str(reviews_root),
+        f"{episode_id}.json",
+    )
+    if not template_path.is_file():
+        raise ValueError(
+            "Prepare the current translation review checklist before approval."
+        )
+
+    prepared = prepare_translation_review(run_root, episode_id)
+    if prepared["created"]:
+        raise ValueError(
+            "Translation review checklist changed during approval."
+        )
+    review, _ = _read_json(
+        template_path,
+        _MAX_REVIEW_BYTES,
+        "Translation review checklist",
+    )
+    if review.get("schema_version") not in {2, 3}:
+        raise ValueError(
+            "Prepare the checklist after the final candidate decision."
+        )
+    if not isinstance(checks, dict) or set(checks) != set(_REVIEW_CHECKS):
+        raise ValueError("Review checks must include every publication check.")
+    if any(
+        not isinstance(value, str)
+        or value not in {"pass", "fail", "inconclusive"}
+        for value in checks.values()
+    ):
+        raise ValueError("Review checks contain an unsupported verdict.")
+    if any(value != "pass" for value in checks.values()):
+        raise ValueError(
+            "Every publication check must pass before an approval receipt is created."
+        )
+    if independence_confirmed is not True:
+        raise ValueError("An independent human review confirmation is required.")
+    _require_text(reviewer_id, "reviewer_id", maximum=200)
+    _require_text(reviewed_at_utc, "reviewed_at_utc", maximum=64)
+    try:
+        reviewed_at = datetime.fromisoformat(
+            reviewed_at_utc.replace("Z", "+00:00")
+        )
+    except ValueError as exc:
+        raise ValueError("Review timestamp is invalid.") from exc
+    if reviewed_at.tzinfo is None or reviewed_at.utcoffset() != timezone.utc.utcoffset(
+        reviewed_at
+    ):
+        raise ValueError("Review timestamp must be UTC.")
+
+    approved_review = {
+        **review,
+        "reviewer_id": reviewer_id,
+        "independence_confirmed": True,
+        "reviewed_at_utc": reviewed_at_utc,
+        "decision": "approved",
+        "checks": dict(checks),
+        "issues": [],
+        "notes": "",
+    }
+    content = _canonical_json(approved_review).encode("utf-8")
+    approval_root = resolve_relative_path(
+        str(run_root),
+        "ReviewApprovals",
+        allow_missing=True,
+    )
+    if approval_root.is_symlink():
+        raise ValueError("Review approval directory must not be a symbolic link.")
+    approval_root.mkdir(exist_ok=True)
+    approval_relative_path = (
+        f"ReviewApprovals/{hashlib.sha256(episode_id.encode('utf-8')).hexdigest()}.json"
+    )
+    approval_path = resolve_relative_path(
+        str(run_root),
+        approval_relative_path,
+        allow_missing=True,
+    )
+    if approval_path.is_symlink():
+        raise ValueError("Review approval file must not be a symbolic link.")
+    created = _create_new_bytes_atomically(
+        str(run_root),
+        approval_relative_path,
+        content,
+    )
+    if not created:
+        with open_regular_file(approval_path, binary=True) as stream:
+            existing = stream.read(_MAX_REVIEW_BYTES + 1)
+        if existing != content:
+            raise FileExistsError(
+                "An approval receipt already exists with different contents."
+            )
+    return {
+        "status": "review_approved",
+        "episode_id": episode_id,
+        "review_path": str(approval_path),
+        "candidate_sha256": (
+            review.get("candidate_sha256") or review["draft_sha256"]
+        ),
+        "created": created,
+    }
 
 
 def _load_review_candidate(

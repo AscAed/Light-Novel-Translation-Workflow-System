@@ -11,6 +11,12 @@
 - `未验证` 当前没有与该 bundle 身份绑定的 reviewed 全书知识、translation run 或真实译文；没有调用真实 Provider。当前进程/User/Machine 中已检查的 Provider 环境变量均未设置；仓库根 `.env` 会由 `Config.load_config()` 读取，但本轮未读取内容。`api_pool_store.default_profile_path()` 使用 `%LOCALAPPDATA%\TranslatorAI\api-pool.json`；截至本轮该路径存在，但未读取其内容；`%APPDATA%\TranslatorAI\api-pool.json` 不存在。Credential Manager 未检查。因此活动 route、allowlist、目标模型和 tokenizer/context/template 匹配仍未知，不能从历史授权决定推断本机配置已启用。真实端点、预算、知识候选语义、译文质量和最终目录呈现仍待验收。
 - `计划` 下一步按依赖推进：先由配置所有者给出非秘密 model ID、可验证匹配 tokenizer 路径、context/output/message/safety/call 上限和费用预算；针对当前 bundle 运行无网络知识抽取预检。预检通过后，在本机确认活动 route 和 `source_text`/`book_knowledge` allowlist，再显式生成有逐段证据的全书候选；AI 审核覆盖、矛盾、证据和未决项，仅把无法可靠判定的问题升级。通过现有 create-only 发布器生成 reviewed 知识后，受控执行第 1 话，记录按职责的翻译/审核结果、返工、费用、故障恢复和目标目录产物。无可用真实服务时仅完成合成子项，不把它视为端到端试点通过。
 
+## 2026-11-22 模型职责绑定增量
+
+- `部分实现` API 池 schema v4 支持独立标注、知识抽取、初译、校对、反思重译和润色绑定，保留可选终审。`pipeline.py` 使用独立标注与反思 role；知识抽取入口使用独立知识 role；缺少新环境变量时分别回退旧校对/初译绑定。显式 AI 定向返工仍使用 `PROOFREAD_MODEL`。
+- `已验证` v1–v3 profile 仍按旧角色/授权校验；只有操作者明确升级时才创建非秘密旧 profile 备份并写 v4，新增接收类别按 Provider 逐项确认。合成路由和兼容性测试详见[开发记录](development.md#2026-11-22-api-池职责拆分-v4)。
+- `未实现` 角色分开只提供模型路由配置，不代表已形成相互隔离的 Agent、独立质量审核或自动调度；metadata 仍无持久专属 role。模型目录、多协议与 reasoning 选择尚为计划。真实端点、试点质量和费用也未由本次实现验证。
+
 ## 2026-11-18 实施进度
 
 - `部分实现` 2026-11-20 用户已确认自动化方向：AI 审核后可自动发布；默认返工 2 次且可配置；耗尽时可选择人工放行当前版本或增加预算从断点继续。人工仲裁与预算续接回执、候选版本绑定发布门禁、可选内容寻址策略登记表、双次 AI 终审及有限 AI 返工循环均已实现；通过后调用既有 create-only 发布器。决策 schema v4 绑定策略和最终门，旧 v1/v2/v3 决策保持读取兼容；人工放行仍需八项 checklist，原始失败 verdict 保留。返工由 `PROOFREAD_MODEL` 按 findings 只改目标段落，候选和报告绑定原摘要并可恢复；此结构不证明语义修复有效。当前只用 `none`/`low` 作为定性收敛代理，没有实际边际收益计算、动态阈值、默认 taxonomy 或跨话目豁免；真实质量/Provider 验收仍未完成。验证见[AI 返工续审工作流](development.md#2026-11-20-k4-ai-返工续审工作流)、[AI 终审执行器](development.md#2026-11-20-k4-ai-终审执行器)、[策略文件绑定](development.md#2026-11-20-k4-策略文件绑定)、[结构化 issue code](development.md#2026-11-20-k4-结构化-issue-code)及[人工仲裁记录](development.md#2026-11-20-k4-人工仲裁与返工预算)。

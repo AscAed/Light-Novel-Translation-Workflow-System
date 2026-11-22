@@ -4,6 +4,8 @@
 
 - 当前产品范围是日语轻小说译成中文；多语言、多文本类型仍是长期目标。
 - 当前交付形态是本地 Python CLI，试点工作流包含来源版本管理、AI/人读版本、计划与知识审核、逐话翻译审校及受控发布。模块状态与证据见[项目现状](docs/project-status.md)和[架构与边界](docs/architecture.md)。
+- 统一交互入口现为`部分实现`：可从 `run_translator.py` 进入 API 向导、设置仅当前会话有效的项目路径，执行来源/版本、计划审批材料、逐话审核表准备、人工结论记录、八项清单批准回执及受审核译文单话发布，也提供知识预算和知识/TM provenance 检查。清单只有八项全部 pass 并确认审核独立性才产生批准回执；reviewer 声明未经身份认证。知识候选生成、Provider 驱动的正式知识审核/翻译、AI reviewer/rework、批量译文审核发布及 EPUB 尚未接入。发布器仍重新校验 run、来源、候选和审核并 create-only 写入。详见[统一 CLI 计划](docs/unified-interactive-cli-plan.md)。
+- API 池 schema v4 已支持独立标注、知识、初译、校对、反思与润色绑定；旧 profile 保持兼容并需显式升级。保存路由不验证真实 endpoint、费用或模型质量，详见[模型与 API 配置方案](docs/model-provider-configuration-plan.md)。
 - 当前 88 话的结构映射、来源 lineage 与双版本机器审阅已有匹配回执；2026-11-22 K5.1 来源、bundle 与计划复核仍为 88/88。K5.2 起尚不能继续：缺少可验证匹配的 tokenizer/model/context/预算和当前 route/allowlist 核验；因此没有 bundle-bound reviewed 全书知识或正式翻译 run。具体输入要求见[项目现状](docs/project-status.md#2026-11-22-k5-输入复核与当前阻塞)和[当前续接交接](docs/handoffs/2026-11-15-translation-workflow.md)。元数据 M0 来源盘点、M1 候选导入/预算预检和受控执行器、M2 版本化人工语义检查、M3 create-only 本地批准 artifact，以及 M4 EPUB 标题消费和逐字段 freshness 门禁均有合成验证；M1 未运行真实试点生成，费用估算不是服务商硬上限。M2 rubric 仍是未认证人工声明，不等于 AI 审核或获准样本质量验收；M3 未生成真实试点 artifact。字段级 freshness 目前仅供 EPUB 消费，M1/M2/M3 写入仍要求完整计划 freshness；Notion/UI 消费未实现。真实 Provider 单话试译、真实 EPUB 和质量验收仍待完成。结构回执不证明逐段语义质量或阅读器视觉效果。最新验证结果和限制集中记录在[开发与验证](docs/development.md)；本地测试不代表真实服务、语义质量或部署已通过。
 - GitHub Actions 已配置 Ubuntu/Windows Python 3.14 回归；以具体 commit 的 hosted check 为准，首次执行及依赖锁定状态见[开发与验证](docs/development.md#持续集成)。
 - 通用阶段、角色职责和质量门禁见[翻译流程](docs/translation-workflow.md)；阶段依赖与验收标准见[路线图](docs/roadmap.md)。
@@ -22,8 +24,9 @@
 | [开发与验证](docs/development.md) | 环境、配置、命令、测试事实和限制 |
 | [路线图](docs/roadmap.md) | 分阶段目标、依赖、交付物与验收条件 |
 | [统一交互 CLI/TUI 开发计划](docs/unified-interactive-cli-plan.md) | 统一本地入口、菜单/命令路由、脚本接入策略与分阶段验收 |
+| [统一 CLI 检查点](docs/handoffs/2026-11-22-unified-cli.md) | 入口/API 向导、来源/知识/TM 检查、计划与逐话审核/发布链、验证结果和续接事项 |
 | [试点映射人工审阅](docs/handoffs/2026-11-16-pilot-plan-review.md) | 88 话计划摘要、人工核对项及尚未批准的边界 |
-| [模型与 API 配置方案](docs/model-provider-configuration-plan.md) | 模型候选、职责分配、配置交互、安全边界与实施计划（计划，未经实测） |
+| [模型与 API 配置方案](docs/model-provider-configuration-plan.md) | 当前 API 池职责/profile 状态、模型目录规划、配置交互与安全边界（真实服务未经实测） |
 | [原文采集与成果归档方案](docs/source-ingestion-and-publication-plan.md) | 来源许可、原文版本、翻译衔接、EPUB 与 Notion 工作包（部分原型，其余为计划） |
 | [当前续接交接](docs/handoffs/2026-11-15-translation-workflow.md) | 最近的阶段状态、验证结果、合并记录及可直接执行的后续步骤 |
 | [历史续接交接](docs/handoffs/2026-11-14-translation-workflow.md) | 历次实现与验证的历史快照；现状以项目现状和路线图为准 |

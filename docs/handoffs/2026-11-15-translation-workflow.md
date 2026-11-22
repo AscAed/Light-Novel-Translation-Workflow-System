@@ -867,3 +867,10 @@ I5 补充：合成输入可以验证 builder 和 Pandoc 调用；用户原文目
 - 用户报告的人类版与 AI 版部分单话及大合集抽样结果已记入[开发记录](../development.md#2026-11-21-用户报告的原文抽样核实)和[项目现状](../project-status.md)。这是局部抽样报告；实际检查日期、样本清单和标准未知，Codex 未独立读取书籍正文，不提升为 88 话验收。
 - K5 仍待有权限的人类完成 88 话映射、AI 版/人读版审核和匹配计划审批，审核当前 bundle 绑定的全书知识；其后由凭据所有者核验 Provider endpoint/model/tokenizer/预算，并按授权执行单话试译及质量验收。没有真实 Provider 或部署验收证据。
 - 工作区检查仅见受保护的未跟踪 `downstream_freshness_ai_index_refreshed_2026-11-17.json`；未读取、暂存或修改。后续变更须继续避免纳入该文件，并以当前 checkout 重新验证，不沿用本交接中的旧测试计数。
+
+## 2026-11-22 API 职责路由续接
+
+- 当前生产代码 HEAD 为 `352d1e5cea3280ac60641f08590e2ef3acda07c1`；翻译工作流工作树有未提交 CLI/API/文档增量。受保护 freshness JSON 继续未读、未改、未暂存。
+- API 池 profile v4 已将标注、知识抽取、初译、校对、反思、润色拆为独立绑定；可选终审保留。v1–v3 加载不变，用户显式确认后才升级并创建非秘密备份。此项改变的是 route/profile 契约，不增加独立 Agent、metadata role 或语义质量证明。
+- `pipeline.py` 使用新标注/反思绑定；`scripts/auto_extract_knowledge.py` 使用知识绑定。没配新环境变量时分别回退旧校对/初译模型。AI 定向返工沿用校对模型。完整合成回归为 878 项运行、5 项 Windows 能力跳过；loopback mock E2E 7 项通过。准确命令见[开发与验证](../development.md#2026-11-22-api-池职责拆分-v4)。
+- 真实 route、allowlist、tokenizer 与费用预算仍须配置所有者在本机核实；不要读取/复制 Key。当前 K5 仍缺 bundle-bound reviewed 全书知识及正式 run。确认 HTTP 明文传输策略前不向该类 endpoint 发送书籍数据。

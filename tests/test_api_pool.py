@@ -18,12 +18,21 @@ from pipeline import (
     validate_provider_configuration,
 )
 from scripts.configure_api_pool import (
+    ROLES,
     _configure_embedding,
     activate,
     configure,
     main as configure_api_pool_main,
 )
-from api_pool_store import load_profile, migrate_v1_profile, save_profile
+from api_pool_store import (
+    clear_profile,
+    clear_profile_api,
+    get_profile_http_consent_targets,
+    load_profile,
+    migrate_v1_profile,
+    save_profile,
+    upgrade_profile_roles,
+)
 from pipeline import validate_provider_base_url
 from windows_credentials import CredentialStoreError, delete_secret, read_secret, write_secret
 
@@ -64,11 +73,278 @@ def _write_v1_profile(path, vault):
 
 
 class PoolTests(unittest.IsolatedAsyncioTestCase):
+    def test_api_wizard_requires_http_consent_before_reading_key(self):
+        answers = [
+            "main",
+            "http://provider.test/v1",
+            "yes",
+            "model-a",
+            "",
+            *("main" for _ in ROLES),
+            "",
+            "",
+            "yes",
+            "no",
+        ]
+        with patch(
+            "builtins.input",
+            side_effect=answers,
+        ), patch(
+            "getpass.getpass",
+            return_value="synthetic-key",
+        ) as get_key:
+            settings = configure()
+
+        self.assertTrue(settings[0]["main"]["allow_insecure_http"])
+        get_key.assert_called_once()
+
+    def test_api_wizard_http_decline_does_not_read_key(self):
+        with patch(
+            "builtins.input",
+            side_effect=["main", "http://provider.test/v1", "no"],
+        ), patch("getpass.getpass") as get_key:
+            with self.assertRaisesRegex(PermissionError, "未授权公网 HTTP"):
+                configure()
+        get_key.assert_not_called()
+
+    def test_clear_all_removes_profile_and_referenced_credentials(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "api-pool.json"
+            refs = [
+                "TranslatorAI/API/" + uuid.uuid4().hex,
+                "TranslatorAI/Embedding/" + uuid.uuid4().hex,
+            ]
+            path.write_text(json.dumps({
+                "pool": {"main": {"credential_ref": refs[0]}},
+                "embedding": {"credential_ref": refs[1]},
+            }), encoding="utf-8")
+            with patch("api_pool_store.delete_secret") as delete:
+                self.assertTrue(clear_profile(path=path))
+            self.assertFalse(path.exists())
+            self.assertEqual([call.args[0] for call in delete.call_args_list], refs)
+            self.assertFalse(clear_profile(path=path))
+
+    def test_clear_single_unused_api_keeps_remaining_profile_loadable(self):
+        vault = {}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "api-pool.json"
+            pool = {
+                "main": {"base_url": "https://main.test/v1", "model": "main-model"},
+                "spare": {"base_url": "https://spare.test/v1", "model": "spare-model"},
+            }
+            assignments = {
+                role: "main"
+                for role in ("INITIAL_MODEL", "PROOFREAD_MODEL", "STYLE_MODEL")
+            }
+            grants = {"pool-main": ["source_text", "translation_text", "book_knowledge"]}
+            with patch("api_pool_store.write_secret",
+                       side_effect=lambda ref, value: vault.update({ref: value})), \
+                 patch("api_pool_store.read_secret", side_effect=lambda ref: vault[ref]), \
+                 patch("api_pool_store.delete_secret", side_effect=lambda ref: vault.pop(ref, None)):
+                save_profile(
+                    pool, assignments, "", grants,
+                    {"main": "main-key", "spare": "spare-key"},
+                    validate_provider_base_url, path=path,
+                )
+                clear_profile_api(
+                    "spare", "", set(),
+                    validate_url=validate_provider_base_url, path=path,
+                )
+                loaded = load_profile(validate_provider_base_url, path=path)
+            self.assertEqual(set(loaded[0]), {"main"})
+            self.assertEqual(loaded[4], {"main": "main-key"})
+
     def test_rejects_missing_and_malformed_slots(self):
         with patch.dict(os.environ, {POOL_ENV: "{}"}, clear=True):
             for name in ("pool:missing", "pool:../bad", "pool:"):
                 with self.subTest(name=name), self.assertRaises(ValueError):
                     resolve_pool_route(name)
+
+    def test_api_slot_with_dot_is_valid_at_runtime(self):
+        slot = "GPT-6.Luna.JojoCode_GPT_Pro" + "x" * 37
+        self.assertEqual(len(slot), 64)
+        pool = {slot: {"base_url": "https://example.test/v1", "model": "gpt-6-luna"}}
+        with patch.dict(os.environ, {POOL_ENV: json.dumps(pool)}, clear=True):
+            route = resolve_pool_route(f"pool:{slot}")
+        self.assertEqual(route["provider_id"], f"pool-{slot}")
+        self.assertEqual(route["model"], "gpt-6-luna")
+        self.assertEqual(route["key_env"], f"TRANSLATORAI_POOL_KEY_{slot.upper()}")
+
+    def test_api_slot_over_64_characters_is_rejected(self):
+        slot = "A" + "x" * 64
+        with patch.dict(os.environ, {POOL_ENV: json.dumps({slot: {}})}, clear=True):
+            with self.assertRaisesRegex(ValueError, "Invalid API pool slot"):
+                resolve_pool_route(f"pool:{slot}")
+
+    def test_pool_route_carries_only_explicit_http_authorization(self):
+        entries = {
+            "default": {
+                "base_url": "https://secure.test/v1",
+                "model": "secure-model",
+            },
+            "opted-in": {
+                "base_url": "http://provider.test/v1",
+                "model": "http-model",
+                "allow_insecure_http": True,
+            },
+        }
+        with patch.dict(os.environ, {POOL_ENV: json.dumps(entries)}, clear=True):
+            secure = resolve_pool_route("pool:default")
+            opted_in = resolve_pool_route("pool:opted-in")
+            route = get_primary_provider_route("pool:opted-in")
+
+        self.assertNotIn("allow_insecure_http", secure)
+        self.assertTrue(opted_in["allow_insecure_http"])
+        self.assertTrue(route.allow_insecure_http)
+
+    def test_saved_http_profile_requires_fresh_per_run_consent(self):
+        pool = {
+            "main": {
+                "base_url": "http://provider.test/v1",
+                "model": "model-a",
+                "allow_insecure_http": True,
+            }
+        }
+        assignments = {
+            role: "main"
+            for role in ("INITIAL_MODEL", "PROOFREAD_MODEL", "STYLE_MODEL")
+        }
+        grants = {"pool-main": ["source_text", "translation_text", "book_knowledge"]}
+        embedding = {
+            "provider": "embedding",
+            "protocol": "openai-compatible",
+            "base_url": "http://embedding.test/v1",
+            "model": "embedding-model",
+            "grants": ["source_text"],
+            "api_key": "synthetic-embedding-key",
+            "allow_insecure_http": True,
+        }
+        vault = {}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "api-pool.json"
+            with patch(
+                "api_pool_store.write_secret",
+                side_effect=lambda ref, value: vault.update({ref: value}),
+            ), patch(
+                "api_pool_store.read_secret",
+                side_effect=lambda ref: vault[ref],
+            ):
+                save_profile(
+                    pool,
+                    assignments,
+                    "",
+                    grants,
+                    {"main": "synthetic-key"},
+                    validate_provider_base_url,
+                    embedding=embedding,
+                    path=path,
+                )
+                serialized = json.loads(path.read_text(encoding="utf-8"))
+                self.assertNotIn(
+                    "allow_insecure_http",
+                    serialized["pool"]["main"],
+                )
+                self.assertNotIn(
+                    "allow_insecure_http",
+                    serialized["embedding"],
+                )
+                self.assertEqual(
+                    get_profile_http_consent_targets(path=path),
+                    (("main",), True),
+                )
+                with self.assertRaisesRegex(
+                    ValueError,
+                    "Non-loopback provider URLs must use HTTPS",
+                ):
+                    load_profile(validate_provider_base_url, path=path)
+                with self.assertRaisesRegex(
+                    ValueError,
+                    "Non-loopback provider URLs must use HTTPS",
+                ):
+                    load_profile(
+                        validate_provider_base_url,
+                        path=path,
+                        allow_insecure_http_slots={"main"},
+                    )
+
+                settings = load_profile(
+                    validate_provider_base_url,
+                    path=path,
+                    allow_insecure_http_slots={"main"},
+                    allow_insecure_http_embedding=True,
+                )
+
+        self.assertTrue(settings[0]["main"]["allow_insecure_http"])
+        self.assertEqual(settings[4], {"main": "synthetic-key"})
+        self.assertTrue(settings[5]["allow_insecure_http"])
+        self.assertEqual(settings[5]["api_key"], "synthetic-embedding-key")
+
+    def test_saved_http_profile_requires_per_run_consent_before_loading_keys(self):
+        pool = {
+            "main": {
+                "base_url": "http://provider.test/v1",
+                "model": "model-a",
+                "allow_insecure_http": True,
+            }
+        }
+        assignments = {
+            role: "main"
+            for role in ("INITIAL_MODEL", "PROOFREAD_MODEL", "STYLE_MODEL")
+        }
+        grants = {"pool-main": ["source_text", "translation_text", "book_knowledge"]}
+        vault = {}
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "api-pool.json"
+            with patch(
+                "api_pool_store.write_secret",
+                side_effect=lambda ref, value: vault.update({ref: value}),
+            ):
+                save_profile(
+                    pool,
+                    assignments,
+                    "",
+                    grants,
+                    {"main": "synthetic-key"},
+                    validate_provider_base_url,
+                    path=path,
+                )
+
+            with patch(
+                "api_pool_store.read_secret",
+                side_effect=lambda ref: vault[ref],
+            ), patch(
+                "scripts.configure_api_pool._persistent_profile_path",
+                return_value=path,
+            ), patch(
+                "scripts.configure_api_pool.activate",
+            ) as activate_pool, patch(
+                "builtins.input",
+                side_effect=["yes", "yes", "no"],
+            ), patch.dict(os.environ, {}, clear=True):
+                result = configure_api_pool_main([])
+
+            self.assertEqual(result, 0)
+            self.assertTrue(
+                activate_pool.call_args.args[0]["main"]["allow_insecure_http"]
+            )
+
+            with patch(
+                "api_pool_store.read_secret",
+                side_effect=AssertionError("credentials must not be read"),
+            ), patch(
+                "scripts.configure_api_pool._persistent_profile_path",
+                return_value=path,
+            ), patch(
+                "scripts.configure_api_pool.activate",
+            ) as activate_pool, patch(
+                "builtins.input",
+                side_effect=["yes", "no"],
+            ), patch.dict(os.environ, {}, clear=True):
+                result = configure_api_pool_main([])
+
+            self.assertEqual(result, 1)
+            activate_pool.assert_not_called()
 
     async def test_request_sends_real_model_id(self):
         pool = {"primary": {"base_url": "https://example.test/v1", "model": "vendor-model"}}
@@ -137,6 +413,7 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
             "EXPECTED_BOOK_BUNDLE", "REQUIRE_REVIEWED_CHAPTER_KNOWLEDGE",
             "REQUIRE_REVIEWED_GLOSSARY", "ALLOW_UNREVIEWED_TM",
             "INITIAL_MODEL", "PROOFREAD_MODEL", "STYLE_MODEL",
+            "ANNOTATION_MODEL", "KNOWLEDGE_MODEL", "REFLECTION_MODEL",
             "FINAL_REVIEW_MODEL",
             "JYQF_FALLBACK_ENABLED", "GEMINI_FALLBACK_ENABLED",
             "API_TIMEOUT", "PROVIDER_DATA_POLICY",
@@ -151,13 +428,17 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
             "main", "https://main.test/v1", "model-a",
             "backup", "https://backup.test/v1", "model-b",
             "unused", "https://unused.test/v1", "model-unused", "",
-            "main", "main", "main", "", "backup", "yes", "yes",
+            "main", "main", "main", "main", "main", "main",
+            "", "backup", "yes", "yes",
             "no",
         ])
         with tempfile.TemporaryDirectory() as directory, \
              patch.dict(os.environ, {
                  "TEST_WORKSPACE_DIR": directory,
                  "TRANSLATORAI_POOL_KEY_UNUSED": "stale",
+                 "ANNOTATION_MODEL": "pool:stale",
+                 "KNOWLEDGE_MODEL": "pool:stale",
+                 "REFLECTION_MODEL": "pool:stale",
                  "FINAL_REVIEW_MODEL": "pool:stale",
              }, clear=True), \
              patch("builtins.input", side_effect=lambda _: next(answers)), \
@@ -169,6 +450,9 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(Config.INITIAL_MODEL, "pool:main")
             self.assertEqual(Config.PROOFREAD_MODEL, "pool:main")
             self.assertEqual(Config.STYLE_MODEL, "pool:main")
+            self.assertEqual(Config.ANNOTATION_MODEL, "pool:main")
+            self.assertEqual(Config.KNOWLEDGE_MODEL, "pool:main")
+            self.assertEqual(Config.REFLECTION_MODEL, "pool:main")
             self.assertIsNone(Config.FINAL_REVIEW_MODEL)
             self.assertNotIn("FINAL_REVIEW_MODEL", os.environ)
             self.assertEqual(get_primary_provider_route("pool:main").request_model, "model-a")
@@ -182,7 +466,7 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
         answers = iter([
             "main", "https://main.test/v1", "translation-model",
             "review", "https://review.test/v1", "review-model", "",
-            "main", "main", "main", "review", "",
+            "main", "main", "main", "main", "main", "main", "review", "",
             "yes", "yes", "no",
         ])
         with patch("builtins.input", side_effect=lambda _: next(answers)), \
@@ -198,11 +482,74 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(keys), {"main", "review"})
         self.assertIsNone(embedding)
 
+    def test_wizard_assigns_minimum_data_categories_per_role(self):
+        slots = (
+            "annotator",
+            "knowledge",
+            "translator",
+            "proofreader",
+            "reflector",
+            "stylist",
+        )
+        answers = []
+        for index, slot in enumerate(slots):
+            answers.extend(
+                [slot, f"https://{slot}.test/v1", f"model-{index}"]
+            )
+        answers.extend(["", *slots, "", "", *("yes" for _ in slots), "no"])
+        answer_iter = iter(answers)
+        with patch(
+            "builtins.input",
+            side_effect=lambda _: next(answer_iter),
+        ), patch(
+            "getpass.getpass",
+            side_effect=[f"synthetic-{slot}-key" for slot in slots],
+        ):
+            _, assignments, fallback, grants, keys, embedding = configure()
+
+        self.assertEqual(
+            assignments,
+            {
+                "ANNOTATION_MODEL": "annotator",
+                "KNOWLEDGE_MODEL": "knowledge",
+                "INITIAL_MODEL": "translator",
+                "PROOFREAD_MODEL": "proofreader",
+                "REFLECTION_MODEL": "reflector",
+                "STYLE_MODEL": "stylist",
+            },
+        )
+        self.assertEqual(fallback, "")
+        self.assertEqual(
+            grants,
+            {
+                "pool-annotator": ["book_knowledge", "source_text"],
+                "pool-knowledge": ["book_knowledge", "source_text"],
+                "pool-translator": ["book_knowledge", "source_text"],
+                "pool-proofreader": [
+                    "book_knowledge",
+                    "source_text",
+                    "translation_text",
+                ],
+                "pool-reflector": [
+                    "book_knowledge",
+                    "source_text",
+                    "translation_text",
+                ],
+                "pool-stylist": [
+                    "book_knowledge",
+                    "source_text",
+                    "translation_text",
+                ],
+            },
+        )
+        self.assertEqual(set(keys), set(slots))
+        self.assertIsNone(embedding)
+
     def test_wizard_rejects_reviewer_route_shared_with_rework_model(self):
         answers = iter([
             "main", "https://main.test/v1", "translation-model",
             "writer", "https://writer.test/v1", "writer-model", "",
-            "main", "writer", "main", "writer",
+            "main", "main", "main", "writer", "main", "main", "writer",
         ])
         with patch("builtins.input", side_effect=lambda _: next(answers)):
             with self.assertRaisesRegex(ValueError, "校对/返工模型"):
@@ -300,6 +647,293 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(Config, "INITIAL_MODEL", "pool:reviewer"), \
                  self.assertRaisesRegex(ValueError, "different endpoint"):
                 validate_final_review_provider_configuration()
+
+    def test_v4_role_upgrade_keeps_backup_credentials_and_clears_them(self):
+        pool = {
+            "translator": {
+                "base_url": "https://translation.test/v1",
+                "model": "translation-model",
+            },
+            "writer": {
+                "base_url": "https://writer.test/v1",
+                "model": "writer-model",
+            },
+            "stylist": {
+                "base_url": "https://style.test/v1",
+                "model": "style-model",
+            },
+            "reviewer": {
+                "base_url": "https://review.test/v1",
+                "model": "review-model",
+            },
+        }
+        legacy_assignments = {
+            "INITIAL_MODEL": "translator",
+            "PROOFREAD_MODEL": "writer",
+            "STYLE_MODEL": "stylist",
+            "FINAL_REVIEW_MODEL": "reviewer",
+        }
+        legacy_grants = {
+            "pool-translator": ["source_text", "book_knowledge"],
+            "pool-writer": [
+                "source_text",
+                "translation_text",
+                "book_knowledge",
+            ],
+            "pool-stylist": [
+                "source_text",
+                "translation_text",
+                "book_knowledge",
+            ],
+            "pool-reviewer": [
+                "source_text",
+                "translation_text",
+                "book_knowledge",
+            ],
+        }
+        assignments = {
+            "ANNOTATION_MODEL": "writer",
+            "KNOWLEDGE_MODEL": "writer",
+            "INITIAL_MODEL": "translator",
+            "PROOFREAD_MODEL": "writer",
+            "REFLECTION_MODEL": "translator",
+            "STYLE_MODEL": "stylist",
+            "FINAL_REVIEW_MODEL": "reviewer",
+        }
+        keys = {
+            "translator": "synthetic-translation-key",
+            "writer": "synthetic-writer-key",
+            "stylist": "synthetic-style-key",
+            "reviewer": "synthetic-review-key",
+        }
+        vault = {}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "api-pool.json"
+            with patch(
+                "api_pool_store.write_secret",
+                side_effect=lambda ref, value: vault.update({ref: value}),
+            ), patch(
+                "api_pool_store.read_secret",
+                side_effect=lambda ref: vault[ref],
+            ), patch(
+                "api_pool_store.delete_secret",
+                side_effect=lambda ref: vault.pop(ref, None),
+            ):
+                save_profile(
+                    pool,
+                    legacy_assignments,
+                    "",
+                    legacy_grants,
+                    keys,
+                    validate_provider_base_url,
+                    path=path,
+                )
+                old_profile = json.loads(path.read_text(encoding="utf-8"))
+                authorizations = []
+
+                def authorize(provider, categories):
+                    authorizations.append((provider, categories))
+                    return True
+
+                settings, backup_path = upgrade_profile_roles(
+                    assignments,
+                    authorize,
+                    validate_provider_base_url,
+                    path=path,
+                )
+
+                upgraded = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(upgraded["version"], 4)
+                self.assertEqual(settings[1], assignments)
+                self.assertEqual(
+                    settings[3]["pool-translator"],
+                    ["book_knowledge", "source_text", "translation_text"],
+                )
+                self.assertEqual(
+                    authorizations,
+                    [("pool-translator", ["translation_text"])],
+                )
+                self.assertEqual(json.loads(backup_path.read_text()), old_profile)
+                self.assertEqual(
+                    load_profile(
+                        validate_provider_base_url,
+                        path=backup_path,
+                    )[1],
+                    legacy_assignments,
+                )
+                self.assertEqual(len(vault), 8)
+
+                with patch.dict(os.environ, {}, clear=True):
+                    activate(*settings)
+                    self.assertEqual(
+                        os.environ["ANNOTATION_MODEL"],
+                        "pool:writer",
+                    )
+                    self.assertEqual(
+                        os.environ["KNOWLEDGE_MODEL"],
+                        "pool:writer",
+                    )
+                    self.assertEqual(
+                        os.environ["REFLECTION_MODEL"],
+                        "pool:translator",
+                    )
+
+                self.assertTrue(clear_profile(path=path))
+                self.assertFalse(path.exists())
+                self.assertFalse(backup_path.exists())
+                self.assertEqual(vault, {})
+
+    def test_v4_role_upgrade_requires_new_data_authorization_before_backup(self):
+        pool = {
+            "translator": {
+                "base_url": "https://translation.test/v1",
+                "model": "translation-model",
+            },
+            "writer": {
+                "base_url": "https://writer.test/v1",
+                "model": "writer-model",
+            },
+        }
+        legacy_assignments = {
+            "INITIAL_MODEL": "translator",
+            "PROOFREAD_MODEL": "writer",
+            "STYLE_MODEL": "writer",
+        }
+        grants = {
+            "pool-translator": ["source_text", "book_knowledge"],
+            "pool-writer": [
+                "source_text",
+                "translation_text",
+                "book_knowledge",
+            ],
+        }
+        assignments = {
+            "ANNOTATION_MODEL": "writer",
+            "KNOWLEDGE_MODEL": "writer",
+            "INITIAL_MODEL": "translator",
+            "PROOFREAD_MODEL": "writer",
+            "REFLECTION_MODEL": "translator",
+            "STYLE_MODEL": "writer",
+        }
+        vault = {}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "api-pool.json"
+            with patch(
+                "api_pool_store.write_secret",
+                side_effect=lambda ref, value: vault.update({ref: value}),
+            ), patch(
+                "api_pool_store.read_secret",
+                side_effect=lambda ref: vault[ref],
+            ), patch(
+                "api_pool_store.delete_secret",
+                side_effect=lambda ref: vault.pop(ref, None),
+            ):
+                save_profile(
+                    pool,
+                    legacy_assignments,
+                    "",
+                    grants,
+                    {"translator": "synthetic-translation-key", "writer": "synthetic-writer-key"},
+                    validate_provider_base_url,
+                    path=path,
+                )
+                old_bytes = path.read_bytes()
+                with self.assertRaisesRegex(PermissionError, "未获明确授权"):
+                    upgrade_profile_roles(
+                        assignments,
+                        lambda provider, categories: False,
+                        validate_provider_base_url,
+                        path=path,
+                    )
+
+                self.assertEqual(path.read_bytes(), old_bytes)
+                self.assertEqual(list(Path(directory).glob("*.backup.json")), [])
+                self.assertEqual(len(vault), 2)
+
+    def test_saved_profile_wizard_offers_explicit_v4_role_upgrade(self):
+        pool = {
+            "main": {
+                "base_url": "https://main.test/v1",
+                "model": "main-model",
+            },
+            "reviewer": {
+                "base_url": "https://review.test/v1",
+                "model": "review-model",
+            },
+        }
+        assignments = {
+            "INITIAL_MODEL": "main",
+            "PROOFREAD_MODEL": "main",
+            "STYLE_MODEL": "main",
+            "FINAL_REVIEW_MODEL": "reviewer",
+        }
+        grants = {
+            "pool-main": [
+                "book_knowledge",
+                "source_text",
+                "translation_text",
+            ],
+            "pool-reviewer": [
+                "book_knowledge",
+                "source_text",
+                "translation_text",
+            ],
+        }
+        vault = {}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "api-pool.json"
+            with patch(
+                "api_pool_store.write_secret",
+                side_effect=lambda ref, value: vault.update({ref: value}),
+            ), patch(
+                "api_pool_store.read_secret",
+                side_effect=lambda ref: vault[ref],
+            ), patch(
+                "api_pool_store.delete_secret",
+                side_effect=lambda ref: vault.pop(ref, None),
+            ):
+                save_profile(
+                    pool,
+                    assignments,
+                    "",
+                    grants,
+                    {"main": "synthetic-main-key", "reviewer": "synthetic-review-key"},
+                    validate_provider_base_url,
+                    path=path,
+                )
+                answer_iter = iter(
+                    ["yes", "yes", "", "", "", "", "", "", "", "yes"]
+                )
+                with patch(
+                    "scripts.configure_api_pool._persistent_profile_path",
+                    return_value=path,
+                ), patch(
+                    "builtins.input",
+                    side_effect=lambda _: next(answer_iter),
+                ), patch(
+                    "getpass.getpass",
+                ) as get_key, patch.dict(os.environ, {}, clear=True):
+                    result = configure_api_pool_main([])
+
+                self.assertEqual(result, 0)
+                get_key.assert_not_called()
+                upgraded = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(upgraded["version"], 4)
+                self.assertEqual(upgraded["assignments"]["ANNOTATION_MODEL"], "main")
+                self.assertEqual(upgraded["assignments"]["KNOWLEDGE_MODEL"], "main")
+                self.assertEqual(upgraded["assignments"]["REFLECTION_MODEL"], "main")
+                self.assertEqual(
+                    upgraded["assignments"]["FINAL_REVIEW_MODEL"],
+                    "reviewer",
+                )
+                backup = next(Path(directory).glob("api-pool.v3-roles-*.backup.json"))
+                self.assertEqual(
+                    load_profile(
+                        validate_provider_base_url,
+                        path=backup,
+                    )[1],
+                    assignments,
+                )
 
     def test_v3_profile_rejects_same_translator_and_reviewer_route(self):
         pool = {
@@ -641,6 +1275,40 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
             },
         )
         get_key.assert_called_once()
+
+    def test_embedding_wizard_requires_per_run_http_consent_before_key(self):
+        with patch(
+            "builtins.input",
+            side_effect=[
+                "yes",
+                "2",
+                "embed_primary",
+                "http://embed.test/v1",
+                "yes",
+                "embed-model",
+                "yes",
+            ],
+        ), patch("getpass.getpass", return_value="synthetic-embedding-key") as get_key:
+            embedding = _configure_embedding()
+
+        self.assertTrue(embedding["allow_insecure_http"])
+        self.assertEqual(embedding["base_url"], "http://embed.test/v1")
+        get_key.assert_called_once()
+
+    def test_embedding_wizard_http_decline_does_not_read_key(self):
+        with patch(
+            "builtins.input",
+            side_effect=[
+                "yes",
+                "2",
+                "embed_primary",
+                "http://embed.test/v1",
+                "no",
+            ],
+        ), patch("getpass.getpass") as get_key:
+            with self.assertRaisesRegex(PermissionError, "未授权公网 HTTP"):
+                _configure_embedding()
+        get_key.assert_not_called()
 
     def test_embedding_wizard_does_not_read_key_without_authorization(self):
         with patch(

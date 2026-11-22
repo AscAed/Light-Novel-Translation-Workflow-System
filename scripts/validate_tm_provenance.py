@@ -16,6 +16,7 @@ from source_manifest import (
     verify_manifest_artifact,
     verify_current_normalized_source_metadata,
 )
+from source_editions import DEFAULT_EDITION_MANIFEST, verify_ai_edition_index
 from utils import (
     open_regular_file,
     read_relative_text,
@@ -379,43 +380,128 @@ def _load_tm(path: str) -> dict:
         return json.load(stream)
 
 
+def _source_input_map_from_ai_index(
+    *,
+    source_root: str,
+    ai_root: str,
+    manifest_relative_path: str,
+    edition_manifest_relative_path: str,
+    index_relative_path: str,
+) -> dict[str, dict]:
+    verified = verify_ai_edition_index(
+        source_root=source_root,
+        ai_root=ai_root,
+        source_manifest_relative_path=manifest_relative_path,
+        edition_manifest_relative_path=edition_manifest_relative_path,
+        index_relative_path=index_relative_path,
+    )
+    source_input_map = {}
+    for episode in verified["episodes_by_id"].values():
+        raw_file = episode.get("ai_archive_relative_path")
+        source_input_file = episode.get("ai_relative_path")
+        if (
+            not isinstance(raw_file, str)
+            or not isinstance(source_input_file, str)
+            or raw_file in source_input_map
+        ):
+            raise ValueError("Verified AI edition index has an invalid source map.")
+        source_input_map[raw_file] = {
+            "source_version_id": episode.get("source_version_id"),
+            "source_input_file": source_input_file,
+            "source_sha256": episode.get("output_sha256"),
+        }
+    return source_input_map
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Read-only validation of translation-memory source provenance."
     )
     parser.add_argument("--project", "-p", type=str)
     parser.add_argument("--config", "-c", type=str)
+    parser.add_argument("--tm", help="Explicit translation-memory JSON path.")
+    parser.add_argument("--source-root", help="Explicit source archive root.")
+    parser.add_argument("--translation-root", help="Explicit translation output root.")
+    parser.add_argument("--ai-root", help="Explicit RAWs_AI root.")
+    parser.add_argument("--manifest", help="Source manifest path relative to --source-root.")
+    parser.add_argument(
+        "--edition-manifest",
+        default=DEFAULT_EDITION_MANIFEST,
+        help="Edition manifest path relative to --source-root.",
+    )
+    parser.add_argument(
+        "--ai-index",
+        default="catalog.json",
+        help="AI edition index path relative to --ai-root.",
+    )
     args, _ = parser.parse_known_args(argv)
 
     try:
-        from pipeline import Config
-
-        if (
-            "TEST_WORKSPACE_DIR" in os.environ
-            and not os.environ["TEST_WORKSPACE_DIR"].strip()
-        ):
-            raise ValueError("TEST_WORKSPACE_DIR must be a non-empty path.")
-        Config.load_config(project=args.project, config_file=args.config)
-        tm_data = _load_tm(Config.TM_PATH)
-        source_input_map = {
-            item["raw_file"]: {
-                "source_version_id": item.get("source_version_id"),
-                "source_input_file": item.get("source_input_file"),
-                "source_sha256": item.get("source_sha256"),
-            }
-            for item in (Config.CHAPTER_MAP or [])
-            if isinstance(item, dict)
-            and isinstance(item.get("raw_file"), str)
-            and isinstance(item.get("source_input_file"), str)
-        }
-        findings = audit_translation_memory(
-            tm_data,
-            Config.RAW_DIR,
-            Config.OUTPUT_DIR,
-            Config.SOURCE_MANIFEST_PATH,
-            source_input_root=Config.AI_EDITION_ROOT if source_input_map else None,
-            source_input_map=source_input_map,
+        explicit_values = (
+            args.tm,
+            args.source_root,
+            args.translation_root,
+            args.ai_root,
+            args.manifest,
         )
+        explicit_mode = any(value is not None for value in explicit_values)
+        if explicit_mode:
+            if args.project or args.config:
+                raise ValueError(
+                    "Explicit TM paths cannot be combined with --project or --config."
+                )
+            if not all(explicit_values):
+                parser.error(
+                    "--tm, --source-root, --translation-root, --ai-root, and "
+                    "--manifest are required together."
+                )
+            tm_data = _load_tm(args.tm)
+            source_input_map = _source_input_map_from_ai_index(
+                source_root=args.source_root,
+                ai_root=args.ai_root,
+                manifest_relative_path=args.manifest,
+                edition_manifest_relative_path=args.edition_manifest,
+                index_relative_path=args.ai_index,
+            )
+            findings = audit_translation_memory(
+                tm_data,
+                args.source_root,
+                args.translation_root,
+                args.manifest,
+                source_input_root=args.ai_root,
+                source_input_map=source_input_map,
+            )
+        else:
+            from pipeline import Config
+
+            if (
+                "TEST_WORKSPACE_DIR" in os.environ
+                and not os.environ["TEST_WORKSPACE_DIR"].strip()
+            ):
+                raise ValueError("TEST_WORKSPACE_DIR must be a non-empty path.")
+            Config.load_config(project=args.project, config_file=args.config)
+            tm_data = _load_tm(Config.TM_PATH)
+            source_input_map = {
+                item["raw_file"]: {
+                    "source_version_id": item.get("source_version_id"),
+                    "source_input_file": item.get("source_input_file"),
+                    "source_sha256": item.get("source_sha256"),
+                }
+                for item in (Config.CHAPTER_MAP or [])
+                if isinstance(item, dict)
+                and isinstance(item.get("raw_file"), str)
+                and isinstance(item.get("source_input_file"), str)
+            }
+            findings = audit_translation_memory(
+                tm_data,
+                Config.RAW_DIR,
+                Config.OUTPUT_DIR,
+                Config.SOURCE_MANIFEST_PATH,
+                source_input_root=(
+                    Config.AI_EDITION_ROOT if source_input_map else None
+                ),
+                source_input_map=source_input_map,
+            )
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(f"ERROR: {_escape_nonprintable(str(exc))}", file=sys.stderr)
         return 1

@@ -1,7 +1,8 @@
 """Persist non-secret pool settings and Windows credential references."""
 
-import json
 import hashlib
+import ipaddress
+import json
 import os
 import re
 import tempfile
@@ -11,15 +12,51 @@ from urllib.parse import urlsplit
 
 from windows_credentials import CredentialStoreError, delete_secret, read_secret, write_secret
 
-_SLOT = re.compile(r"[a-z][a-z0-9_]{0,31}\Z")
+_SLOT = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,63}\Z")
 _PROVIDER = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
 _API_TARGET = re.compile(r"TranslatorAI/API/[0-9a-f]{32}\Z")
 _EMBEDDING_TARGET = re.compile(r"TranslatorAI/Embedding/[0-9a-f]{32}\Z")
-_ROLES = {"INITIAL_MODEL", "PROOFREAD_MODEL", "STYLE_MODEL"}
+_LEGACY_ROLES = {"INITIAL_MODEL", "PROOFREAD_MODEL", "STYLE_MODEL"}
 _FINAL_REVIEW_ROLE = "FINAL_REVIEW_MODEL"
+_V4_ROLES = {
+    "ANNOTATION_MODEL",
+    "KNOWLEDGE_MODEL",
+    "INITIAL_MODEL",
+    "PROOFREAD_MODEL",
+    "REFLECTION_MODEL",
+    "STYLE_MODEL",
+}
 _CATEGORIES = {"source_text", "translation_text", "book_knowledge"}
 _V1_FIELDS = {"version", "pool", "assignments", "fallback", "grants"}
 _V2_FIELDS = _V1_FIELDS | {"embedding"}
+_LEGACY_ROLE_CATEGORIES = {
+    "INITIAL_MODEL": frozenset({"source_text", "book_knowledge"}),
+    "PROOFREAD_MODEL": frozenset(_CATEGORIES),
+    "STYLE_MODEL": frozenset(_CATEGORIES),
+    _FINAL_REVIEW_ROLE: frozenset(_CATEGORIES),
+}
+_V4_ROLE_CATEGORIES = {
+    "ANNOTATION_MODEL": frozenset({"source_text", "book_knowledge"}),
+    "KNOWLEDGE_MODEL": frozenset({"source_text", "book_knowledge"}),
+    "INITIAL_MODEL": frozenset({"source_text", "book_knowledge"}),
+    "PROOFREAD_MODEL": frozenset(_CATEGORIES),
+    "REFLECTION_MODEL": frozenset(_CATEGORIES),
+    "STYLE_MODEL": frozenset(_CATEGORIES),
+    _FINAL_REVIEW_ROLE: frozenset(_CATEGORIES),
+}
+
+
+def required_categories_for_role(role, *, version=4):
+    if version in (1, 2, 3):
+        role_categories = _LEGACY_ROLE_CATEGORIES
+    elif version == 4:
+        role_categories = _V4_ROLE_CATEGORIES
+    else:
+        raise ValueError("不支持的 API 池版本。")
+    try:
+        return set(role_categories[role])
+    except KeyError as exc:
+        raise ValueError(f"未知的生成职责：{role}") from exc
 
 
 def provider_model_identity(entry):
@@ -54,7 +91,34 @@ def _profile_digest(profile):
     ).hexdigest()
 
 
-def _validate_embedding(embedding, validate_url):
+def _requires_http_consent(url):
+    try:
+        parsed = urlsplit(url)
+        hostname = parsed.hostname
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Provider base URL is invalid.") from exc
+    if parsed.scheme.lower() != "http" or not hostname:
+        return False
+    if hostname.lower() == "localhost":
+        return False
+    try:
+        return not ipaddress.ip_address(hostname).is_loopback
+    except ValueError:
+        return True
+
+
+def _validate_provider_url(validate_url, url, *, allow_insecure_http=False):
+    if allow_insecure_http:
+        return validate_url(url, allow_insecure_http=True)
+    return validate_url(url)
+
+
+def _validate_embedding(
+    embedding,
+    validate_url,
+    *,
+    allow_insecure_http=False,
+):
     if embedding is None:
         return
     if not isinstance(embedding, dict):
@@ -81,7 +145,13 @@ def _validate_embedding(embedding, validate_url):
             or provider.lower().startswith("pool-")
         ):
             raise ValueError("OpenAI-compatible 嵌入 Provider ID 无效。")
-        validate_url(embedding.get("base_url"))
+        if not isinstance(allow_insecure_http, bool):
+            raise ValueError("嵌入 HTTP 授权必须为布尔值。")
+        _validate_provider_url(
+            validate_url,
+            embedding.get("base_url"),
+            allow_insecure_http=allow_insecure_http,
+        )
     else:
         raise ValueError("嵌入协议不受支持。")
     if set(embedding) != required:
@@ -98,39 +168,88 @@ def _validate_embedding(embedding, validate_url):
         raise ValueError("嵌入 Provider 必须且只能授权 source_text。")
 
 
-def _validate(profile, validate_url):
+def _validate(
+    profile,
+    validate_url,
+    *,
+    allow_insecure_http_slots=(),
+    allow_insecure_http_embedding=False,
+):
     if not isinstance(profile, dict):
         raise ValueError("API 池配置结构无效。")
     version = profile.get("version")
     if (
         isinstance(version, bool)
-        or version not in (1, 2, 3)
+        or version not in (1, 2, 3, 4)
         or set(profile) != (_V1_FIELDS if version == 1 else _V2_FIELDS)
     ):
         raise ValueError("API 池版本或配置结构无效。")
     pool, assignments, fallback, grants = (profile[k] for k in ("pool", "assignments", "fallback", "grants"))
     if not isinstance(pool, dict) or not pool:
         raise ValueError("API 池版本或列表无效。")
+    if not isinstance(allow_insecure_http_slots, (set, frozenset, tuple, list)):
+        raise ValueError("API HTTP 授权列表无效。")
+    allow_insecure_http_slots = set(allow_insecure_http_slots)
+    if any(not isinstance(slot, str) for slot in allow_insecure_http_slots):
+        raise ValueError("API HTTP 授权列表无效。")
+    if not allow_insecure_http_slots <= set(pool):
+        raise ValueError("HTTP 授权引用了不存在的 API。")
+    if not isinstance(allow_insecure_http_embedding, bool):
+        raise ValueError("嵌入 HTTP 授权必须为布尔值。")
+    if (
+        allow_insecure_http_embedding
+        and not isinstance(profile.get("embedding"), dict)
+    ):
+        raise ValueError("HTTP embedding 授权没有对应配置。")
+    normalized_slots = [slot.casefold() for slot in pool if isinstance(slot, str)]
+    if len(normalized_slots) != len(set(normalized_slots)):
+        raise ValueError("API 池标识不能仅大小写不同。")
     for slot, entry in pool.items():
         if not isinstance(slot, str) or not _SLOT.fullmatch(slot) or not isinstance(entry, dict):
             raise ValueError("API 池标识无效。")
         if set(entry) != {"base_url", "model", "credential_ref"}:
             raise ValueError("API 池条目无效。")
-        validate_url(entry["base_url"])
+        allow_insecure_http = slot in allow_insecure_http_slots
+        if allow_insecure_http and not _requires_http_consent(entry["base_url"]):
+            raise ValueError("仅非 loopback HTTP endpoint 需要显式授权。")
+        _validate_provider_url(
+            validate_url,
+            entry["base_url"],
+            allow_insecure_http=allow_insecure_http,
+        )
         model, ref = entry["model"], entry["credential_ref"]
         if not isinstance(model, str) or not model or model != model.strip():
             raise ValueError("模型 ID 无效。")
         if not isinstance(ref, str) or not _API_TARGET.fullmatch(ref):
             raise ValueError("凭据引用无效。")
-    expected_roles = _ROLES | ({_FINAL_REVIEW_ROLE} if version == 3 else set())
-    if not isinstance(assignments, dict) or set(assignments) != expected_roles:
+    if version in (1, 2):
+        valid_role_sets = (_LEGACY_ROLES,)
+    elif version == 3:
+        valid_role_sets = (_LEGACY_ROLES | {_FINAL_REVIEW_ROLE},)
+    else:
+        valid_role_sets = (
+            _V4_ROLES,
+            _V4_ROLES | {_FINAL_REVIEW_ROLE},
+        )
+    if not isinstance(assignments, dict) or set(assignments) not in valid_role_sets:
         raise ValueError("职责分配无效。")
     if any(not isinstance(v, str) or v not in pool for v in assignments.values()):
         raise ValueError("职责引用了不存在的 API。")
-    if version == 3 and provider_model_identity(
-        pool[assignments[_FINAL_REVIEW_ROLE]]
-    ) == provider_model_identity(pool[assignments["INITIAL_MODEL"]]):
-        raise ValueError("终审模型必须与初译模型使用不同的端点和模型。")
+    if version in (3, 4) and _FINAL_REVIEW_ROLE in assignments:
+        reviewer_identity = provider_model_identity(
+            pool[assignments[_FINAL_REVIEW_ROLE]]
+        )
+        translator_identities = {
+            provider_model_identity(pool[assignments["INITIAL_MODEL"]])
+        }
+        if version == 4:
+            translator_identities.add(
+                provider_model_identity(pool[assignments["PROOFREAD_MODEL"]])
+            )
+        if reviewer_identity in translator_identities:
+            raise ValueError(
+                "终审模型必须与初译模型使用不同的端点和模型。"
+            )
     if not isinstance(fallback, str) or (fallback and (fallback not in pool or fallback in assignments.values())):
         raise ValueError("备用 API 无效。")
     if not isinstance(grants, dict):
@@ -142,20 +261,25 @@ def _validate(profile, validate_url):
         categories = grants[f"pool-{slot}"]
         if not isinstance(categories, list) or any(not isinstance(c, str) for c in categories):
             raise ValueError("API 授权类别无效。")
-        required = ({"source_text", "book_knowledge"} if assignments["INITIAL_MODEL"] == slot else set())
-        if slot == fallback or any(
-            assignments.get(role) == slot
-            for role in (
-                "PROOFREAD_MODEL",
-                "STYLE_MODEL",
-                _FINAL_REVIEW_ROLE,
-            )
-        ):
+        required = set()
+        for role, assigned in assignments.items():
+            if assigned == slot:
+                required |= required_categories_for_role(role, version=version)
+        if slot == fallback:
             required |= _CATEGORIES
         if not required <= set(categories) or not set(categories) <= _CATEGORIES:
             raise ValueError("API 授权类别不足或包含未支持类别。")
-    if version in (2, 3):
-        _validate_embedding(profile["embedding"], validate_url)
+    if version in (2, 3, 4):
+        if (
+            allow_insecure_http_embedding
+            and profile["embedding"].get("protocol") != "openai-compatible"
+        ):
+            raise ValueError("仅 OpenAI-compatible embedding 支持 HTTP 授权。")
+        _validate_embedding(
+            profile["embedding"],
+            validate_url,
+            allow_insecure_http=allow_insecure_http_embedding,
+        )
 
 
 def save_profile(
@@ -172,10 +296,23 @@ def save_profile(
     path = Path(path) if path is not None else default_profile_path()
     if set(keys) != set(pool) or any(not isinstance(v, str) or not v for v in keys.values()):
         raise ValueError("API Key 缺失。")
-    entries = {
-        slot: {**entry, "credential_ref": f"TranslatorAI/API/{uuid.uuid4().hex}"}
-        for slot, entry in pool.items()
-    }
+    allowed_http_slots = set()
+    entries = {}
+    for slot, entry in pool.items():
+        allow_insecure_http = entry.get("allow_insecure_http", False)
+        if not isinstance(allow_insecure_http, bool):
+            raise ValueError("API HTTP 授权必须为布尔值。")
+        if allow_insecure_http:
+            allowed_http_slots.add(slot)
+        saved_entry = {
+            key: value
+            for key, value in entry.items()
+            if key != "allow_insecure_http"
+        }
+        saved_entry["credential_ref"] = (
+            f"TranslatorAI/API/{uuid.uuid4().hex}"
+        )
+        entries[slot] = saved_entry
     embedding_entry = None
     embedding_key = None
     if embedding is not None:
@@ -185,25 +322,43 @@ def save_profile(
         if not isinstance(embedding_key, str) or not embedding_key:
             raise ValueError("嵌入 API Key 缺失。")
         embedding_entry = {
-            key: value for key, value in embedding.items() if key != "api_key"
+            key: value
+            for key, value in embedding.items()
+            if key not in {"api_key", "allow_insecure_http"}
         }
         embedding_entry["credential_ref"] = (
             f"TranslatorAI/Embedding/{uuid.uuid4().hex}"
         )
+    assignment_roles = set(assignments) if isinstance(assignments, dict) else set()
+    if _V4_ROLES <= assignment_roles and assignment_roles <= (
+        _V4_ROLES | {_FINAL_REVIEW_ROLE}
+    ):
+        version = 4
+    elif assignment_roles == (_LEGACY_ROLES | {_FINAL_REVIEW_ROLE}):
+        version = 3
+    else:
+        version = 2
     profile = {
-        "version": (
-            3
-            if isinstance(assignments, dict)
-            and _FINAL_REVIEW_ROLE in assignments
-            else 2
-        ),
+        "version": version,
         "pool": entries,
         "assignments": assignments,
         "fallback": fallback,
         "grants": grants,
         "embedding": embedding_entry,
     }
-    _validate(profile, validate_url)
+    allow_insecure_http_embedding = (
+        embedding.get("allow_insecure_http", False)
+        if embedding is not None
+        else False
+    )
+    if not isinstance(allow_insecure_http_embedding, bool):
+        raise ValueError("嵌入 HTTP 授权必须为布尔值。")
+    _validate(
+        profile,
+        validate_url,
+        allow_insecure_http_slots=allowed_http_slots,
+        allow_insecure_http_embedding=allow_insecure_http_embedding,
+    )
     path.parent.mkdir(parents=True, exist_ok=True)
     digest = _profile_digest(profile)
     written_refs = []
@@ -249,11 +404,165 @@ def save_profile(
         raise
 
 
-def load_profile(validate_url, *, path=None):
+def clear_profile(*, path=None):
+    """Remove the saved API pool and credentials referenced by it."""
+    path = Path(path) if path is not None else default_profile_path()
+    if not path.exists():
+        return False
+    with path.open(encoding="utf-8") as stream:
+        profile = json.load(stream)
+    backup_pattern = re.compile(
+        rf"{re.escape(path.stem)}\.v[1-4]-(?:roles-)?[0-9a-f]{{32}}\.backup\.json\Z"
+    )
+    backups = sorted(
+        candidate
+        for candidate in path.parent.iterdir()
+        if candidate.is_file() and backup_pattern.fullmatch(candidate.name)
+    )
+    refs = _credential_refs(profile)
+    for backup in backups:
+        with backup.open(encoding="utf-8") as stream:
+            refs.extend(_credential_refs(json.load(stream)))
+    refs = list(dict.fromkeys(refs))
+
+    pending = path.with_name(f".{path.name}.clear-{uuid.uuid4().hex}")
+    os.replace(path, pending)
+    failures = []
+    for ref in refs:
+        try:
+            delete_secret(ref)
+        except Exception:
+            failures.append(ref)
+    if failures:
+        raise CredentialStoreError(
+            f"API 池配置已停用；凭据清理未完成，待处理记录为 {pending.name}。"
+        )
+    pending.unlink()
+    for backup in backups:
+        backup.unlink()
+    return True
+
+
+def _credential_refs(profile):
+    if not isinstance(profile, dict):
+        return []
+    refs = []
+    for entry in profile.get("pool", {}).values():
+        if isinstance(entry, dict):
+            ref = entry.get("credential_ref")
+            if isinstance(ref, str) and _API_TARGET.fullmatch(ref):
+                refs.append(ref)
+    embedding = profile.get("embedding")
+    if isinstance(embedding, dict):
+        ref = embedding.get("credential_ref")
+        if isinstance(ref, str) and _EMBEDDING_TARGET.fullmatch(ref):
+            refs.append(ref)
+    return refs
+
+
+def clear_profile_api(
+    slot,
+    replacement,
+    authorize_categories,
+    *,
+    validate_url,
+    path=None,
+    allow_insecure_http_slots=(),
+    allow_insecure_http_embedding=False,
+):
+    """Remove one provider, reassign its roles, and rotate remaining references."""
+    path = Path(path) if path is not None else default_profile_path()
+    settings = load_profile(
+        validate_url,
+        path=path,
+        allow_insecure_http_slots=allow_insecure_http_slots,
+        allow_insecure_http_embedding=allow_insecure_http_embedding,
+    )
+    pool, assignments, fallback, grants, keys, embedding = settings
+    if slot not in pool:
+        raise ValueError(f"API 标识不存在：{slot}")
+    remaining = {name: value for name, value in pool.items() if name != slot}
+    if not remaining:
+        raise ValueError("这是最后一个 API；请使用 --clear-all。")
+    affected = [role for role, assigned in assignments.items() if assigned == slot]
+    if affected and replacement not in remaining:
+        raise ValueError("必须将该 API 承担的职责改派到其他已配置 API。")
+    if not affected and replacement:
+        raise ValueError("该 API 未承担职责，不需要指定替代 API。")
+    new_assignments = dict(assignments)
+    for role in affected:
+        new_assignments[role] = replacement
+    new_fallback = "" if fallback == slot else fallback
+
+    profile = json.loads(path.read_text(encoding="utf-8"))
+    version = profile["version"]
+    new_grants = {name: list(values) for name, values in grants.items()}
+    new_grants.pop(f"pool-{slot}", None)
+    needed = {}
+    for role, assigned in new_assignments.items():
+        categories = required_categories_for_role(role, version=version)
+        needed.setdefault(assigned, set()).update(categories)
+    if new_fallback:
+        needed.setdefault(new_fallback, set()).update(_CATEGORIES)
+    for provider, categories in needed.items():
+        grant_name = f"pool-{provider}"
+        existing = set(new_grants.get(grant_name, []))
+        additions = categories - existing
+        if additions:
+            if callable(authorize_categories):
+                if not authorize_categories(provider, sorted(additions)):
+                    raise PermissionError("未获明确授权，API 配置未更改。")
+            elif provider not in authorize_categories:
+                raise PermissionError(
+                    f"{provider} 需要新增授权类别：{', '.join(sorted(additions))}"
+                )
+        new_grants[grant_name] = sorted(existing | categories)
+
+    remaining_keys = {name: value for name, value in keys.items() if name != slot}
+    old_refs = [
+        entry["credential_ref"]
+        for entry in profile["pool"].values()
+    ]
+    if profile.get("embedding") is not None:
+        old_refs.append(profile["embedding"]["credential_ref"])
+    save_profile(
+        remaining,
+        new_assignments,
+        new_fallback,
+        new_grants,
+        remaining_keys,
+        validate_url,
+        embedding=embedding,
+        path=path,
+    )
+    failures = []
+    for ref in old_refs:
+        try:
+            delete_secret(ref)
+        except Exception:
+            failures.append(ref)
+    if failures:
+        raise CredentialStoreError(
+            f"API {slot} 已移除并保存；部分旧凭据未能删除，共 {len(failures)} 项。"
+        )
+
+
+def load_profile(
+    validate_url,
+    *,
+    path=None,
+    allow_insecure_http_slots=(),
+    allow_insecure_http_embedding=False,
+):
     path = Path(path) if path is not None else default_profile_path()
     with path.open(encoding="utf-8") as stream:
         profile = json.load(stream)
-    _validate(profile, validate_url)
+    _validate(
+        profile,
+        validate_url,
+        allow_insecure_http_slots=allow_insecure_http_slots,
+        allow_insecure_http_embedding=allow_insecure_http_embedding,
+    )
     digest = _profile_digest(profile)
     keys = {}
     for slot, entry in profile["pool"].items():
@@ -267,7 +576,7 @@ def load_profile(validate_url, *, path=None):
             raise ValueError("已保存的 API Key 为空。")
         keys[slot] = stored["key"]
     embedding = None
-    if profile["version"] in (2, 3) and profile["embedding"] is not None:
+    if profile["version"] in (2, 3, 4) and profile["embedding"] is not None:
         entry = profile["embedding"]
         try:
             stored = json.loads(read_secret(entry["credential_ref"]))
@@ -278,9 +587,16 @@ def load_profile(validate_url, *, path=None):
         if not isinstance(stored.get("key"), str) or not stored["key"]:
             raise ValueError("已保存的嵌入 API Key 为空。")
         embedding = {key: value for key, value in entry.items() if key != "credential_ref"}
+        if allow_insecure_http_embedding:
+            embedding["allow_insecure_http"] = True
         embedding["api_key"] = stored["key"]
-    pool = {slot: {"base_url": entry["base_url"], "model": entry["model"]}
-            for slot, entry in profile["pool"].items()}
+    pool = {}
+    allowed_http_slots = set(allow_insecure_http_slots)
+    for slot, entry in profile["pool"].items():
+        pool_entry = {"base_url": entry["base_url"], "model": entry["model"]}
+        if slot in allowed_http_slots:
+            pool_entry["allow_insecure_http"] = True
+        pool[slot] = pool_entry
     return (
         pool,
         profile["assignments"],
@@ -299,25 +615,40 @@ def get_profile_version(*, path=None):
     return profile["version"]
 
 
-def migrate_v1_profile(validate_url, *, path=None):
-    """Upgrade a validated v1 profile while preserving its credentials and backup."""
+def get_profile_http_consent_targets(*, path=None):
+    """Return endpoint aliases needing per-run HTTP consent, never their URLs."""
     path = Path(path) if path is not None else default_profile_path()
     with path.open(encoding="utf-8") as stream:
         profile = json.load(stream)
-    _validate(profile, validate_url)
-    if profile["version"] != 1:
-        raise ValueError("只有 API 池 v1 配置需要迁移。")
+    if not isinstance(profile, dict) or not isinstance(profile.get("pool"), dict):
+        raise ValueError("API 池配置结构无效。")
+    slots = []
+    for slot, entry in profile["pool"].items():
+        if not isinstance(entry, dict):
+            raise ValueError("API 池条目无效。")
+        if _requires_http_consent(entry.get("base_url")):
+            slots.append(slot)
+    embedding = profile.get("embedding")
+    embedding_requires_consent = (
+        isinstance(embedding, dict)
+        and embedding.get("protocol") == "openai-compatible"
+        and _requires_http_consent(embedding.get("base_url"))
+    )
+    return tuple(sorted(slots)), embedding_requires_consent
 
-    settings = load_profile(validate_url, path=path)
+
+def _write_profile_backup(path, version, purpose=None):
+    path = Path(path)
+    suffix = f"-{purpose}" if purpose else ""
     backup_path = path.with_name(
-        f"{path.stem}.v1-{uuid.uuid4().hex}.backup.json"
+        f"{path.stem}.v{version}{suffix}-{uuid.uuid4().hex}.backup.json"
     )
     backup_temporary = None
     try:
         with tempfile.NamedTemporaryFile(
             mode="wb",
             dir=path.parent,
-            prefix=".api-pool-v1-backup-",
+            prefix=f".api-pool-v{version}{suffix}-backup-",
             delete=False,
         ) as stream:
             backup_temporary = Path(stream.name)
@@ -330,6 +661,128 @@ def migrate_v1_profile(validate_url, *, path=None):
         if backup_temporary is not None and backup_temporary.exists():
             backup_temporary.unlink()
         raise
+    return backup_path
+
+
+def upgrade_profile_roles(
+    assignments,
+    authorize_categories,
+    validate_url,
+    *,
+    path=None,
+    allow_insecure_http_slots=(),
+    allow_insecure_http_embedding=False,
+):
+    """Explicitly upgrade a legacy profile to independent v4 generation roles."""
+    path = Path(path) if path is not None else default_profile_path()
+    with path.open(encoding="utf-8") as stream:
+        profile = json.load(stream)
+    _validate(
+        profile,
+        validate_url,
+        allow_insecure_http_slots=allow_insecure_http_slots,
+        allow_insecure_http_embedding=allow_insecure_http_embedding,
+    )
+    if profile["version"] == 4:
+        raise ValueError("API 池职责已经是 v4，无需迁移。")
+    if not isinstance(assignments, dict) or set(assignments) not in (
+        _V4_ROLES,
+        _V4_ROLES | {_FINAL_REVIEW_ROLE},
+    ):
+        raise ValueError("v4 职责分配无效。")
+
+    pool, _, fallback, old_grants, keys, embedding = load_profile(
+        validate_url,
+        path=path,
+        allow_insecure_http_slots=allow_insecure_http_slots,
+        allow_insecure_http_embedding=allow_insecure_http_embedding,
+    )
+    if any(
+        not isinstance(slot, str) or slot not in pool
+        for slot in assignments.values()
+    ):
+        raise ValueError("职责引用了不存在的 API。")
+    if fallback and fallback in assignments.values():
+        raise ValueError("备用 API 不能同时承担主职责。")
+    if _FINAL_REVIEW_ROLE in assignments and provider_model_identity(
+        pool[assignments[_FINAL_REVIEW_ROLE]]
+    ) in {
+        provider_model_identity(pool[assignments["INITIAL_MODEL"]]),
+        provider_model_identity(pool[assignments["PROOFREAD_MODEL"]]),
+    }:
+        raise ValueError("终审模型必须与初译模型使用不同的端点和模型。")
+
+    needed = {}
+    for role, slot in assignments.items():
+        needed.setdefault(slot, set()).update(
+            required_categories_for_role(role)
+        )
+    if fallback:
+        needed.setdefault(fallback, set()).update(_CATEGORIES)
+
+    new_grants = {}
+    for slot, categories in needed.items():
+        provider = f"pool-{slot}"
+        existing = set(old_grants.get(provider, []))
+        additions = categories - existing
+        if additions:
+            if callable(authorize_categories):
+                authorized = authorize_categories(provider, sorted(additions))
+            else:
+                authorized = provider in authorize_categories
+            if not authorized:
+                raise PermissionError("未获明确授权，API 配置未更改。")
+        new_grants[provider] = sorted(categories)
+
+    backup_path = _write_profile_backup(path, profile["version"], "roles")
+    save_profile(
+        pool,
+        assignments,
+        fallback,
+        new_grants,
+        keys,
+        validate_url,
+        embedding=embedding,
+        path=path,
+    )
+    return (
+        load_profile(
+            validate_url,
+            path=path,
+            allow_insecure_http_slots=allow_insecure_http_slots,
+            allow_insecure_http_embedding=allow_insecure_http_embedding,
+        ),
+        backup_path,
+    )
+
+
+def migrate_v1_profile(
+    validate_url,
+    *,
+    path=None,
+    allow_insecure_http_slots=(),
+    allow_insecure_http_embedding=False,
+):
+    """Upgrade a validated v1 profile while preserving its credentials and backup."""
+    path = Path(path) if path is not None else default_profile_path()
+    with path.open(encoding="utf-8") as stream:
+        profile = json.load(stream)
+    _validate(
+        profile,
+        validate_url,
+        allow_insecure_http_slots=allow_insecure_http_slots,
+        allow_insecure_http_embedding=allow_insecure_http_embedding,
+    )
+    if profile["version"] != 1:
+        raise ValueError("只有 API 池 v1 配置需要迁移。")
+
+    settings = load_profile(
+        validate_url,
+        path=path,
+        allow_insecure_http_slots=allow_insecure_http_slots,
+        allow_insecure_http_embedding=allow_insecure_http_embedding,
+    )
+    backup_path = _write_profile_backup(path, 1)
 
     save_profile(
         *settings[:5],
@@ -337,4 +790,12 @@ def migrate_v1_profile(validate_url, *, path=None):
         embedding=None,
         path=path,
     )
-    return load_profile(validate_url, path=path), backup_path
+    return (
+        load_profile(
+            validate_url,
+            path=path,
+            allow_insecure_http_slots=allow_insecure_http_slots,
+            allow_insecure_http_embedding=allow_insecure_http_embedding,
+        ),
+        backup_path,
+    )

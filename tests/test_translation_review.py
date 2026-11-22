@@ -5,6 +5,7 @@ import json
 import multiprocessing
 import os
 import signal
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -17,6 +18,7 @@ import translation_review
 import ai_translation_review
 import ai_translation_rework
 import ai_translation_workflow
+import translator_cli
 import scripts.record_translation_review_decision as review_decision_cli
 import scripts.resolve_translation_review as review_resolution_cli
 from scripts.publish_reviewed_run import main as publish_reviewed_run_main
@@ -841,6 +843,21 @@ class TranslationReviewTests(unittest.TestCase):
             ).read_text(encoding="utf-8")
         )
         self.assertEqual(receipt["draft_sha256"], hashlib.sha256(self.draft_bytes).hexdigest())
+
+    def test_publication_target_preview_resolves_manifest_mapping_without_writing(self):
+        report = translation_review.resolve_translation_publication_target(
+            self.run_root,
+            self.episode_id,
+        )
+
+        self.assertEqual(report["episode_id"], self.episode_id)
+        self.assertEqual(report["translation_file"], "episode-0001.md")
+        self.assertEqual(
+            Path(report["output_path"]),
+            self.translation_root / "episode-0001.md",
+        )
+        self.assertFalse(report["output_exists"])
+        self.assertFalse((self.translation_root / "episode-0001.md").exists())
 
     def test_ai_review_publishes_only_after_two_passes_and_recovers_idempotently(self):
         policy_path = self._ai_review_policy()
@@ -3154,6 +3171,153 @@ class TranslationReviewTests(unittest.TestCase):
             receipt["candidate_relative_path"],
             "Drafts/episode-0001.md",
         )
+
+    def test_unified_cli_records_finalizes_and_publishes_synthetic_review(self):
+        policy_path = self._ai_review_policy()
+        candidate_sha256 = hashlib.sha256(self.draft_bytes).hexdigest()
+        context = {
+            "translation_run": str(self.run_root),
+            "review_policy": str(policy_path),
+        }
+
+        def run_child(argv, **kwargs):
+            kwargs["stdout"] = subprocess.PIPE
+            kwargs["stderr"] = subprocess.PIPE
+            kwargs["text"] = True
+            return subprocess.run(argv, **kwargs)
+
+        def dispatch(command, answers):
+            translator_cli.dispatch(
+                command,
+                process_runner=run_child,
+                input_fn=lambda _prompt: next(answers),
+                output=io.StringIO(),
+                project_context=context,
+            )
+
+        dispatch(
+            "translation-review-record",
+            iter(
+                (
+                    "",
+                    self.episode_id,
+                    "",
+                    candidate_sha256,
+                    "synthetic human reviewer",
+                    "2026-11-22T10:00:00Z",
+                    "",
+                    "0",
+                    "pass",
+                    "pass",
+                    "pass",
+                    "yes",
+                )
+            ),
+        )
+        decisions = translation_review.load_review_decision_chain(
+            self.run_root,
+            episode_id=self.episode_id,
+        )
+        self.assertEqual(decisions[-1]["transition"]["status"], "passed")
+
+        dispatch(
+            "translation-review-prepare",
+            iter(("", self.episode_id, "yes")),
+        )
+        pending_review_path = Path(context["draft_review"])
+        pending_review = json.loads(
+            pending_review_path.read_text(encoding="utf-8")
+        )
+        self.assertEqual(pending_review["schema_version"], 2)
+        self.assertEqual(pending_review["decision"], "pending")
+
+        checks = {name: "pass" for name in _REVIEW_CHECKS}
+        dispatch(
+            "translation-review-finalize",
+            iter(
+                (
+                    "",
+                    self.episode_id,
+                    "synthetic independent reviewer",
+                    "2026-11-22T10:01:00Z",
+                    "yes",
+                    *("pass" for _ in _REVIEW_CHECKS),
+                    "yes",
+                )
+            ),
+        )
+        approval_path = Path(context["draft_review"])
+        approved_review = json.loads(
+            approval_path.read_text(encoding="utf-8")
+        )
+        self.assertEqual(approved_review["decision"], "approved")
+        self.assertTrue(approved_review["independence_confirmed"])
+        self.assertEqual(approved_review["checks"], checks)
+        self.assertTrue(pending_review_path.exists())
+
+        repeated = translation_review.finalize_translation_review(
+            self.run_root,
+            self.episode_id,
+            reviewer_id="synthetic independent reviewer",
+            reviewed_at_utc="2026-11-22T10:01:00Z",
+            independence_confirmed=True,
+            checks=checks,
+        )
+        self.assertFalse(repeated["created"])
+
+        dispatch(
+            "translation-publish",
+            iter(("", self.episode_id, "", "yes")),
+        )
+        self.assertEqual(
+            (self.translation_root / "episode-0001.md").read_bytes(),
+            self.draft_bytes,
+        )
+        receipt = json.loads(
+            (
+                self.run_root
+                / "Published"
+                / f"{self.episode_id}.json"
+            ).read_text(encoding="utf-8")
+        )
+        self.assertEqual(receipt["status"], "published")
+        self.assertEqual(receipt["candidate_sha256"], candidate_sha256)
+
+    def test_review_finalize_rejects_failed_check_without_approval_file(self):
+        policy_path = self._ai_review_policy()
+        record_translation_review_decision(
+            self.run_root,
+            self.episode_id,
+            stage_verdicts={
+                "fidelity": ["pass"],
+                "fluency": ["pass"],
+                "style": ["pass"],
+            },
+            reviewer_id="synthetic reviewer",
+            reviewed_at_utc="2026-11-22T10:00:00Z",
+            review_policy_file=policy_path,
+            reviewed_candidate_sha256=hashlib.sha256(
+                self.draft_bytes
+            ).hexdigest(),
+        )
+        prepare_translation_review(self.run_root, self.episode_id)
+        checks = {name: "pass" for name in _REVIEW_CHECKS}
+        checks["format"] = "fail"
+
+        with self.assertRaisesRegex(
+            ValueError,
+            "Every publication check must pass",
+        ):
+            translation_review.finalize_translation_review(
+                self.run_root,
+                self.episode_id,
+                reviewer_id="synthetic reviewer",
+                reviewed_at_utc="2026-11-22T10:01:00Z",
+                independence_confirmed=True,
+                checks=checks,
+            )
+
+        self.assertFalse((self.run_root / "ReviewApprovals").exists())
 
     def test_human_override_requires_and_binds_final_checklist(self):
         failed = record_translation_review_decision(

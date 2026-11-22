@@ -2,6 +2,72 @@
 
 本页按当前状态优先记录；较早的日期条目是其记录时点的快照，不能覆盖本节。通用验证环境、命令及边界见[开发与验证](development.md)。
 
+## 2026-11-22 当前自检收尾
+
+- `已验证` 当前工作树全量非 E2E 940 项通过、6 项 Windows 能力跳过；loopback mock E2E 7 项通过；`compileall`、`pip check`、`git diff --check` 通过。负向 fixture 的 content-filter、段落错配、模拟磁盘满和 CLI 参数错误日志不代表失败。
+- `已实现` 公网 HTTP 默认拒绝；API/embedding 配置向导按 endpoint 要求当前进程内的显式 `yes`，profile 不记录同意位，下一次运行重新确认。HTTP 仍不提供 TLS 机密性或完整性。
+- `未验证` 当前私有 API profile/Credential Manager 内容、真实 endpoint/模型/tokenizer/context/费用、Provider 连通性、人工语义质量、Ubuntu TUI、窄终端视觉、部署和 PR CI。
+
+## 2026-11-22 单话审核记录与受控发布接入
+
+- `已实现` 统一 CLI 已接入 `/translation-review-record`、`/translation-review-prepare`、`/translation-review-finalize` 和 `/translation-publish`。记录动作收集当前 candidate SHA-256、review policy、reviewer 声明、时间、返工上限及逐项 fidelity/fluency/style 结论，既有状态机记录 `passed`、`rework` 或 `needs_human`；`fail` 须提供 policy 允许的问题代码。只有记录完成后重新准备、绑定最终候选的 checklist，才可进行 finalize。
+- `已实现` `/translation-review-finalize` 要求八项发布检查全部明确为 pass，确认审核者未参与候选生成/返工，并填写 reviewer 声明与 UTC 时间；工具复验 run/source/decision/checklist 后，在 `ReviewApprovals/` create-only 生成不可变审核回执，不改写原 pending checklist。未决或失败检查不会产生批准回执。reviewer 身份仍未经认证，CLI 不推断质量结论。
+- `已实现` `/translation-publish` 先从 `run.json` 显示该话的映射发布目标，取得显式确认后调用既有 publisher；底层重新校验当前来源、候选、审核和策略，并以 create-only 语义发布。相同已发布字节可按底层规则复用；冲突、陈旧输入或未通过门禁会失败关闭。reviewer 身份是调用者声明，不认证实际审核者。
+- `已验证` 统一 CLI `/status` 在本机确认 API profile 文件存在；实现只调用 `default_profile_path().is_file()`，未读取 profile 内容或凭据。该事实不验证 profile schema/version、职责路由、allowlist、端点连通性、模型兼容性或 Provider 质量。
+- `已验证` `tests.test_translator_cli tests.test_translation_review` 当前增量为 131 项运行、2 项 Windows 能力跳过；合成 run 串接记录、准备、批准回执与发布，42×16 虚拟终端测试菜单滚动和退出选择。完整测试结果见[开发与验证](development.md#2026-11-22-单话审核结论与受控发布-cli-接入)。
+- `部分实现` 本次没有对真实 run 写入人工决定或发布真实译文；尚未接入 AI reviewer、自动返工、批量审核发布或真实 Provider 翻译。只有候选、策略和经授权的数据条件齐备后，才能对具体 run 使用这些入口；合成测试不证明文学质量或真实部署。
+
+## 2026-11-22 逐话译文审核表准备接入
+
+- `已实现` 统一 CLI 新增 `/translation-review-prepare`，调用现有 `scripts/prepare_translation_review.py` 为指定 run 中的一话创建或核对 `Reviews/<episode-id>.json`。`/project` 可选保存 `translation_run` 作为当前会话默认目录；只在脚本成功后更新上下文。
+- 审核表绑定当前 run manifest、来源版本和当前 draft/review candidate 哈希，所有审核决定保持 `pending`。已存在且对应相同模板的文件可幂等复用；已有审核决定或其他差异不会被覆盖，底层脚本拒绝不匹配文件。该动作本地读取来源及候选以校验新鲜度，不加载配置/凭据、不联网、不调用 Provider，也不输出正文。
+- `已验证` `.venv\Scripts\python.exe -m unittest tests.test_translator_cli -q`：42 项通过、1 项因 Windows 符号链接能力跳过；`.venv\Scripts\python.exe -m unittest tests.test_translator_cli tests.test_translation_review -q`：120 项通过、2 项平台能力跳过。底层审核/发布领域逻辑由合成夹具覆盖；本次未对真实 run 生成审核表。
+- `已验证` 完整非 E2E 回归 918 项运行、6 项 Windows 能力跳过、0 失败（111.363 秒）；loopback mock E2E 7 项通过（220.665 秒，退出码 0）。E2E 仅验证本地 mock 与既有流程；本次的 CLI 审核表动作由适配器单测和领域合成测试覆盖。
+- `部分实现` 尚未从统一 CLI 录入人工质量结论、启动 AI 审核/返工或发布译文；真实候选、语义审核和下游新鲜度仍需后续阶段验收。
+
+## 2026-11-22 翻译计划本地审批材料链
+
+- `部分实现` 当前 checkout 为 `codex/translation-workflow-audit-20261117`、HEAD `352d1e5cea3280ac60641f08590e2ef3acda07c1`；工作区保留本任务和此前已有的未提交修改。受保护的未跟踪 freshness JSON 未读取、修改、暂存或清理。
+- `已实现` 统一 CLI 增加 `/translation-plan-save`、`/translation-review-template` 和 `/translation-plan-approve`：分别 create-only 保存计划、创建全部决定为 `pending` 的映射/人读版审核模板、在摘要确认后写本地审批回执。每个动作展示所读路径与单一输出路径、要求 `yes`，拒绝启动已存在的目标；子进程失败/中断后要求先检查目标状态。成功产物路径只进入当前进程上下文。
+- `已验证` `.venv\Scripts\python.exe -m unittest tests.test_translator_cli tests.test_kakuyomu_translation_plan tests.test_translation_plan_approval -q`：78 项运行、1 项因 Windows 符号链接能力跳过、0 失败；`.venv\Scripts\python.exe scripts\run_unit_tests.py`：914 项运行、6 项 Windows 能力跳过、0 失败（114.722 秒）。仅使用合成测试与 mock 子进程，未读取真实作品数据或创建试点产物；编译、相关 CLI `--help`、实际逐行 `/help`/`/quit`、`pip check`、7 份 Markdown 链接目标及 `git diff --check` 均通过。mock E2E 7 项未因本次 CLI-only 增量重跑；细节见[开发与验证](development.md#2026-11-22-翻译计划本地审批材料链)。
+- `部分实现` 审核模板生成会读取人读版索引列出的本地文件；计划和回执输出必须位于计划绑定的来源根目录之外（当前试点为 `SourceArchive/`）。审批回执的 reviewer 是未认证声明，摘要匹配不证明人工身份或语义质量。统一 CLI 仍未接入知识候选生成/审核、Provider 翻译、译文终审/发布和 EPUB；真实 Provider 阶段继续依赖 tokenizer/模型/route/费用条件及未决 HTTP 数据政策。
+
+## 2026-11-22 统一 CLI 会话上下文续接
+
+- `部分实现` 当前 checkout 仍为 `codex/translation-workflow-audit-20261117`、HEAD `352d1e5cea3280ac60641f08590e2ef3acda07c1`；工作区有此前已有及本轮追加的未提交修改。受保护未跟踪 JSON 未读取、修改、暂存或清理。
+- `已实现` `/project` 可确认并应用仅当前进程有效的来源归档、catalog、checkpoint、bundle-set、manifests、人读版/AI 版、可选 Knowledge 根目录、译文根目录、知识 provenance 和 TM 路径；后续来源/edition、计划、知识与 TM 表单使用其作为默认值，单次输入可覆盖；`/project-clear` 清空上下文，退出自动丢弃，不保存项目配置。
+- `部分实现` 统一 CLI 现提供 API、本地状态、来源/版本只读检查、翻译计划预览、知识抽取与候选审核预算预检、知识/TM provenance 审计；知识候选生成、Provider 驱动的正式审核、正式翻译、审阅/发布、EPUB 动作和跨平台完整 TUI 验收仍未完成。最新审核预算预检定向回归 39 项通过；完整非 E2E 回归 907 项通过、5 项 Windows 能力跳过。E2E 7 项在本轮 CLI 增量前通过，未覆盖新菜单适配器；详情见[开发与验证](development.md#2026-11-22-会话内项目路径上下文)。
+
+## 2026-11-22 当前路线图复核基线
+
+- `已验证` 该只读基线快照的 checkout 为分支 `codex/translation-workflow-audit-20261117`、HEAD `352d1e5cea3280ac60641f08590e2ef3acda07c1`；当时跟踪文件无未提交改动，唯一未跟踪项是此前已记录的受保护 JSON。本节描述的是本轮实现前快照；当前工作树状态见本页顶部续接节。
+- `部分实现` 按[路线图进度快照](roadmap.md#进度快照)，阶段 0–3 均有局部实现但未整体验收；阶段 4–5 仍为`计划`。来源采集、版本化双版本、知识候选、翻译草稿及审核发布等局部能力，不代表完整端到端流程已通过。
+- `部分实现` 该只读快照中的统一入口 `run_translator.py` 已接入 API 向导、本地 profile 存在性检查、来源 manifest/AI/人读版只读校验、K5 全书知识预算预检、帮助和退出；知识候选与审核、翻译、审阅发布、TM/EPUB 表单和动作在该快照时仍未接入，跨平台与完整 TUI 验收未通过。后续新增的菜单动作与会话路径上下文见本页顶部续接节。来源校验不会联网或写文件；知识预算预检仅在用户明确输入所有路径/预算并确认后读取本地 AI bundle，不读取凭据、不调用 Provider、不写候选。详见[统一 CLI 计划](unified-interactive-cli-plan.md#2026-11-22-首批入口实施记录)。
+- `部分实现` K5 当前已完成 88 话映射、来源 lineage、AI/人读字节与 profile 的结构审阅并有匹配回执；但没有当前 bundle 绑定的 reviewed 全书知识、正式翻译 run 或真实译文。下一步及其前置条件见本页[K5 输入复核](#2026-11-22-k5-输入复核与当前阻塞)。
+- `部分实现` 元数据 M0 已实现；M1–M4 已有候选执行、人工语义检查、create-only 批准 artifact 和 EPUB 标题消费等局部实现及合成验证。没有真实试点元数据译文/批准 artifact；Notion/UI 消费未接入。细节见[元数据翻译基线](#2026-11-22-元数据翻译-m0m4-基线与-m1-执行器)。
+- `未验证` 本次为文档复核，没有运行代码测试、真实 Provider、Notion 或 EPUB 阅读器验收；历史测试结果仍仅适用于各自记录的提交和环境。
+
+## 2026-11-22 统一 CLI 知识与 TM 审计增量
+
+- `部分实现` 该审计增量快照位于同一分支与 HEAD `352d1e5cea3280ac60641f08590e2ef3acda07c1`，当时继续存在未提交工作树修改；该阶段新接入 `/translation-plan`、`/knowledge-check` 与 `/tm-check`，沿用显式路径、操作摘要、`yes` 确认和固定 argv。项目选择上下文在该阶段之后接入；候选生成/审核、正式翻译和审阅发布仍未通过统一入口接入。
+- `已实现` 知识 provenance 检查要求当前 verified AI bundle 上下文，比较 draft 内 bundle identity，再使用 AI edition source map 核对来源版本/哈希。TM 检查通过独立显式参数读取 TM、译文、SourceArchive 与 RAWs_AI，并从当前 AI index 验证/生成 source map；这条 unified CLI 路径不加载 `Config` 或 `.env`。
+- `已验证` 六个相关合成测试模块共 102 项通过，覆盖 provenance、AI edition、bundle、TM 原译对和段落映射；源码/测试编译、两个 validator 的 `--help` 和 `git diff --check` 通过。没有检查真实书籍、知识草稿、TM、译文或用户配置，也未连接 Provider。
+- `部分实现` 旧 TM validator `--project`/`--config` 用法继续兼容，但会经过 `Config.load_config`，因此不由统一 CLI 调用；AI/人读 bundle 语义质量、真实知识/译文 freshness 及任何真实 API 能力仍未验证。
+
+## 2026-11-22 翻译计划预览接入
+
+- `已实现` `/translation-plan` 显式收集归档、现有 catalog、现有译文目录、AI edition 及来源 manifests，调用 `scripts/run_kakuyomu_workflow.py --plan-only`。没有 project/config 参数，不传可选的 `--plan-output`，由已有计划器验证 AI index/hash 并只向终端输出映射报告。
+- `已验证` 统一 CLI 与 `tests.test_kakuyomu_translation_plan` 合计 40 项通过；测试覆盖固定 argv、取消、空格/Unicode 路径和底层 `provider_calls=0`、`filesystem_writes=0`、`source_text_included=false` 契约。没有对真实 catalog、译文目录或 AI 版运行计划预览。
+- `部分实现` 该预览只支持当前 Kakuyomu catalog 计划路径，不自动保存项目上下文，也不审批计划或启动翻译。完整验证及下一步见[统一 CLI 开发记录](development.md#2026-11-22-现有翻译计划只读预览)。
+
+## 2026-11-22 API 职责拆分 v4
+
+- `部分实现` 在上述只读基线之后，当前工作树于同一 HEAD `352d1e5cea3280ac60641f08590e2ef3acda07c1` 增加 API 池职责拆分。schema v4 可独立绑定上下文标注、知识抽取、初译、校对、反思重译、润色及可选终审；v1–v3 仍按原三角色路由/授权加载，需操作者显式确认才升级。旧职责会预填新映射，授权新增类别按接收 Provider 单独确认，迁移创建非秘密备份并复用既有凭据引用。
+- `已实现` `pipeline.py` 将上下文标注、严格反思重译接入新 role，并在未设新变量时分别回退到 `PROOFREAD_MODEL`、`INITIAL_MODEL`；`scripts/auto_extract_knowledge.py` 使用 `KNOWLEDGE_MODEL`，缺省时回退校对模型。AI 定向返工继续使用 `PROOFREAD_MODEL`；元数据生成仍是单次显式 `--model-id`，未新增 metadata role。
+- `已验证` `tests.test_api_pool` 31 项、`tests.test_pipeline_contracts` 150 项、`tests.test_knowledge_extraction_unit` 41 项通过。验证仅覆盖本地/合成配置和调用契约；完整回归结果见[开发记录](development.md#2026-11-22-api-池职责拆分-v4)。本机 profile、Credential Manager 和 Key 均未读取，未调用 Provider。
+- `部分实现` 统一 CLI 的 API 向导现可显式升级旧职责 profile，但来源/知识/翻译/审阅发布/TM/EPUB 菜单仍未接入；K5 当前 bundle 仍缺 reviewed 全书知识，真实服务与受控试译仍须先满足 tokenizer、route、授权及预算条件。公网 HTTP 默认拒绝；用户可按 endpoint 明确 opt-in 供当前进程使用，profile 不持久化同意。明文网络仍可能暴露 Key 和请求内容；当前 endpoint、网络环境和真实调用未核验。详见[开发记录](development.md#2026-11-22-公网-http-逐端点运行时授权)。
+- `已验证` 当前工作流持久数据使用本地 JSON profile、manifest、bundle、run/审批 artifact 和 JSON TM；本次对代码/依赖/文件名搜索未发现 SQLAlchemy/SQLite/SQL migration 或关系型数据库 schema。此结论限于当前仓库代码，不涵盖外部本机服务。
+
 ## 2026-11-22 K5 输入复核与当前阻塞
 
 - `已验证` 当前试点来源仍与 88 话计划匹配：`source_manifest.json` 为 356/356 文件通过，`source_editions_manifest.json` 为 532/532 文件通过；双版本验证状态为 `verified`，AI 版 774,253 bytes、人读版 799,293 bytes。`run_kakuyomu_workflow.py --plan-only` 返回 88/88 来源、0 issue、0 网络请求、0 Provider 调用、0 文件写入，计划 SHA-256 为 `63b286ca64e506e467239035c779f834acdc699c5765b4988e8b2088c013a329`。

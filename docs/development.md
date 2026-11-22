@@ -2,6 +2,108 @@
 
 本文件按阶段追加验证记录；较靠前的增量优先于其后较早日期的历史快照，旧记录中的“下一步”不自动代表当前未完成状态。
 
+## 2026-11-22 公网 HTTP 逐端点运行时授权
+
+- `已实现` `validate_provider_base_url` 默认拒绝非 loopback HTTP；API 池路由可附带显式布尔 `allow_insecure_http`，只有该 endpoint 在当前进程获准时才会进入客户端。API 与 OpenAI-compatible embedding 配置向导分别展示明文传输风险并要求精确输入 `yes`；保存的 profile 不持久化同意位，加载旧 profile 时在读取 Credential Manager 前逐 endpoint 重新确认。拒绝时不读取 Key。直接使用 `TRANSLATORAI_API_POOL` 环境 JSON 的操作者可显式设置 `allow_insecure_http: true`，类型无效或缺省仍拒绝。
+- 显式允许不提供 TLS 机密性/完整性，API Key、请求与响应仍可能被网络中间方读取或修改；本轮没有读取当前 API profile/Credential Manager，也没有连接 HTTP 或其他真实 Provider。
+- `已验证` `.venv\Scripts\python.exe -m unittest tests.test_api_pool -q`：38 项通过；`.venv\Scripts\python.exe -m unittest tests.test_pipeline_contracts.TestProviderRouting tests.test_embedding_provider_unit -q`：62 项通过。覆盖默认拒绝、loopback 保持可用、交互 opt-in、拒绝后不读取凭据、profile 不持久化同意，以及 embedding 与 API 两路的运行时路由。
+- `已验证` 本轮相关源码与测试 `compileall` 通过；全量回归结果见本文件后续综合自检记录。
+
+## 2026-11-22 综合自检收尾
+
+- `已验证` 当前工作树全量非 E2E：`.venv\Scripts\python.exe scripts\run_unit_tests.py` 运行 940 项，6 项 Windows 能力跳过，0 失败（约 418 秒）。
+- `已验证` 当前工作树 loopback mock E2E：`.venv\Scripts\python.exe tests\run_tests.py` 运行 7 项，7 通过，退出码 0（约 788 秒）。输出中的 content-filter、段落数量不匹配、模拟磁盘满和参数拒绝均来自预期负向 fixture；未连接真实 Provider 或读取真实项目书籍数据。
+- `已验证` `git diff --check`、相关源码/测试 `compileall` 和 `.venv\Scripts\python.exe -m pip check`（`No broken requirements found`）通过。当前验证仍不覆盖真实 endpoint、模型兼容、费用、语义质量、人工身份、窄终端视觉和 Ubuntu TUI。
+
+## 2026-11-22 单话审核结论与受控发布 CLI 接入
+
+- `已实现` 统一 CLI 新增 `/translation-review-record`，显式收集当前 run/episode、candidate SHA-256、schema-v1 review policy、reviewer 声明、UTC 时间、最大返工次数及 fidelity/fluency/style 结论，再调用现有决策记录脚本。CLI 不替操作者决定质量；不完整的结论拒绝执行，失败 verdict 需提供策略允许的问题代码。领域逻辑重新核验来源/run/candidate freshness，并按现有状态机记录 `passed`、`rework` 或 `needs_human`。
+- `已实现` 决定记录后重新运行 `/translation-review-prepare`，再用 `/translation-review-finalize` 确认八项发布检查全通过、reviewer 独立性声明和 UTC 时间。领域逻辑复验当前 run/source/decision/checklist，在 `ReviewApprovals/` create-only 写入批准回执并保留 pending checklist。随后 `/translation-publish` 校验 `run.json`、显示本话映射目标，取得 `yes` 后调用既有发布器；发布器重新核验来源、candidate、审核与策略，以 create-only 规则发布。CLI 不输出候选正文、不绕过门禁；写操作使用固定 argv 和 `shell=False`，失败或中断后须检查 `Reviews/`、`ReviewApprovals/` 或 `Published/` 的实际状态再重试。
+- `已验证` `.venv\Scripts\python.exe -m unittest tests.test_translator_cli tests.test_translation_review -q`：131 项运行、2 项 Windows 能力跳过、0 失败。合成 run 实际串接记录、重建审核表、批准回执和发布脚本，并检查发布字节及 receipt；失败检查不会生成批准回执。新增 `test_tui_menu_can_scroll_to_exit_in_compact_terminal`，用 42×16 虚拟终端尺寸和按键事件验证 21 项菜单可滚动选中退出项。
+- `已验证` `.venv\Scripts\python.exe scripts\run_unit_tests.py`：929 项运行、6 项 Windows 能力跳过、0 失败（120.515 秒）。`.venv\Scripts\python.exe tests\run_tests.py`：loopback mock E2E 7 项通过、退出码 0（226.893 秒）。E2E 的 content-filter 和段落错配 traceback 来自预期负向 mock fixture；未调用真实 Provider 或真实项目内容。
+- `已验证` 相关源码与测试 `py_compile`、`finalize_translation_review.py --help`、`run_translator.py --help`、逐行模式实际启动并处理 `/help`+`/quit`、交互 TUI 实际启动并显示菜单后以 Ctrl+C 退出且恢复终端（退出码 0）、`pip check`（No broken requirements found）、六份 Markdown 的 259 个本地链接目标和 `git diff --check` 均通过。TUI 手验未触发 API、路径、文件写入或 Provider 动作。
+- `未验证` 实际窄终端视觉布局及 Ubuntu TUI。ConPTY 忽略 `COLUMNS=42`、`LINES=16` 并继续报告 80 列；42×16 虚拟输出只证明菜单可导航，不能替代实际窄终端验收。
+- `未验证` 本轮没有可用 Ubuntu 终端：`wsl.exe --list --quiet` 仅列出 `docker-desktop`；`docker image ls` 因 Docker Desktop Linux Engine named pipe 不存在而无法连接。没有在 Linux 上运行 TUI 或测试。
+- `未验证` 未在真实 run 上记录决定或发布译文；reviewer 字段未经身份认证，也未验收人工判断质量。AI reviewer、自动返工执行、批量审核/发布、真实 Provider、真实候选质量和部署验收仍待后续阶段。
+
+## 2026-11-22 逐话译文审核表 CLI 接入
+
+- `已实现` `/translation-review-prepare` 调用 `scripts/prepare_translation_review.py`，针对显式 run 与 episode ID，在 run 内 `Reviews/` 创建或核对审核模板。可在 `/project` 中保存当前 run 目录，仅供本次交互进程使用。
+- 底层模板绑定 run manifest、当前来源版本和 draft/review candidate 哈希；所有决定保持 `pending`。完全相同模板可幂等复用，若目标已有人工决定或内容不同则拒绝覆盖。适配器使用固定 argv 与 `shell=False`，要求 `yes`；中断或非零退出提示先检查 run 的 `Reviews/`，失败时不更新会话路径。它会在本地读取来源和候选正文做新鲜度校验，不读取配置/凭据、不联网、不调用 Provider、不由 CLI 输出正文。
+- `已验证` `.venv\Scripts\python.exe -m unittest tests.test_translator_cli -q`：42 项通过、1 项因 Windows 符号链接能力跳过；`.venv\Scripts\python.exe -m unittest tests.test_translator_cli tests.test_translation_review -q`：120 项运行、2 项平台能力跳过、0 失败。适配器测试覆盖固定 argv、默认路径、确认/取消、缺项、成功后上下文更新和子进程失败不改上下文；领域测试使用合成 run 验证版本绑定和模板冲突策略。
+- `已验证` 完整非 E2E 回归 `.venv\Scripts\python.exe scripts\run_unit_tests.py`：918 项运行、6 项 Windows 能力跳过、0 失败（111.363 秒）。loopback mock E2E `.venv\Scripts\python.exe tests\run_tests.py`：7 项通过、退出码 0（220.665 秒）；预期负向用例会输出 content-filter/段落错配堆栈。该 E2E 不覆盖真实 Provider、语义质量或部署。
+- `已验证` `translator_cli.py` 与 `tests/test_translator_cli.py` `py_compile`、`run_translator.py --help`、逐行 `/help`/`/quit` 实际启动和 `pip check` 通过；6 份更新 Markdown 本地链接目标检查及 `git diff --check` 通过。
+- 没有在真实项目 run 上生成审核表。该动作不录入审核决定、不调用 AI reviewer/rework、不发布译文；真实候选语义、服务和部署均未验收。
+
+## 2026-11-22 翻译计划本地审批材料链
+
+- 基线：分支 `codex/translation-workflow-audit-20261117`、HEAD `352d1e5cea3280ac60641f08590e2ef3acda07c1`；继续保留启动前的 API 池、流水线、脚本、测试和文档修改。既有受保护的未跟踪 `downstream_freshness_ai_index_refreshed_2026-11-17.json` 未读取、修改或清理。
+- `已实现` `/translation-plan-save` 复用现有显式 source/catalog/translation/AI edition/manifests 表单，通过固定 argv 调用 `run_kakuyomu_workflow.py --plan-only --plan-output`；不加载项目配置/凭据、不联网、不调用 Provider，计划必须位于绑定的来源根目录（通常为 `SourceArchive/`）外，底层 create-only 写入。`/translation-review-template` 调用 `prepare_translation_plan_review.py`，读取计划、人读索引及其本地索引文件，排他写入全部决定为 `pending` 且不含章节正文的审核模板。`/translation-plan-approve` 调用 `approve_translation_plan.py` 校验已完成人读审核模板、显示计划映射并要求完整 plan SHA-256；匹配后排他写入本地回执。reviewer 只是未认证声明。
+- 三个动作分别展示路径/副作用摘要并要求输入 `yes`；统一 CLI 会先解析输出目标、拒绝已存在目标，采用 `shell=False` 和显式参数。底层脚本负责最终路径限制与原子 create-only 写入；如果进程中断或返回失败，输出可能已经创建，提示操作者先检查目标，且不会更新会话上下文。相对输出路径按仓库根目录解释。
+- `已验证` `.venv\Scripts\python.exe -m unittest tests.test_translator_cli tests.test_kakuyomu_translation_plan tests.test_translation_plan_approval -q`：78 项运行、1 项因 Windows 符号链接创建能力限制跳过、0 失败。覆盖固定 argv、空格/Unicode 路径、确认/取消、已有文件/悬空链接拒绝、成功后会话路径更新，以及底层计划、模板和摘要绑定回执契约；没有读取真实作品数据或创建试点计划/审核/审批 artifact。
+- `已验证` `.venv\Scripts\python.exe scripts\run_unit_tests.py`：最终代码 914 项运行、6 项 Windows 能力跳过、0 失败（114.722 秒）。CLI、相关脚本与测试 `py_compile` 通过；`run_translator.py`、计划器、审核模板器和审批器的 `--help` 均正常；逐行菜单实际输入 `/help`、`/quit`，输出包含三个新增命令并正常退出。`.venv\Scripts\python.exe -m pip check` 返回 `No broken requirements found`；7 份相关 Markdown 的本地链接目标检查及 `git diff --check` 通过。
+- Loopback mock E2E 7 项是此前流水线增量的结果；本次只改 CLI 胶水和测试，未重跑 E2E。没有对真实书籍目录执行计划生成/模板审核，也未连接 Provider。完整非 E2E 测试包含现有合成/loopback 单元契约，不代表真实 Provider、语义质量或部署验收。
+- 后续：真实书籍计划/模板需由用户在其本地会话中显式选路径和确认；只有人工完成模板决定后才能尝试本地审批。该回执不认证身份或语义正确性。正式知识审核和 Provider 翻译仍取决于匹配 tokenizer/model、route/allowlist/预算及此前未决的公网 HTTP 数据政策。
+
+## 2026-11-22 会话内项目路径上下文
+
+- `已实现` `translator_cli.run_session` 持有仅当前进程有效的项目路径字典；`/project` 显示路径并经 `yes` 确认后替换，拒绝/中断保留旧值；`/project-clear` 清除；退出不写项目设置。来源/edition 检查、翻译计划预览、知识预算/provenance 与 TM provenance 表单复用路径作为可见默认值，并允许对单次动作覆盖。
+- `已实现` `/knowledge-review-plan` 调用 `scripts/review_knowledge_candidates.py` 的默认 preflight 分支，省略 `--execute`；显式收集知识根目录、verified bundle 路径、调用者声明的审核模型、匹配 tokenizer 路径和 token/call 预算。该脚本仅在 `--execute` 时加载配置/credentials；preflight 会读取完整 AI bundle 与知识候选以核对 evidence 和预算，不输出 evidence 段落、不联网、不写文件。模型/Tokenizer 匹配仍由调用者声明，预检结果不等同语义审核或批准。
+- `已验证` `.venv\Scripts\python.exe -m unittest tests.test_translator_cli tests.test_knowledge_ai_review -q`：39 项通过，覆盖固定 argv、不传 `--execute`、路径默认值/空格、取消与调用上限拒绝；底层 preflight 契约含 `provider_calls_made=0`、`files_written=0` 且不调用 `Config.load_config`。
+- `已验证` `.venv\Scripts\python.exe scripts\run_unit_tests.py`：907 项运行、5 项 Windows 能力跳过、0 失败（121.344 秒）。本任务前一增量执行的 loopback mock E2E 为 7 项通过（221.917 秒）；本次仅改统一 CLI 预检菜单和文档，没有重跑 E2E，既有 runner 不覆盖新菜单适配器。
+- `已验证` 逐行入口 `.\.venv\Scripts\python.exe run_translator.py --line-mode` 输入 `/help`、`/quit` 可正常列出 `/knowledge-review-plan` 并退出；CLI、预检脚本和测试 `py_compile` 通过。`pip check`、12 份相关 Markdown 链接目标和 `git diff --check` 通过。
+- `未验证` 本轮未在真实项目目录运行路径检查、知识预检或翻译计划，也未连接 Provider/Notion、读取 profile/Key 或打开受保护 JSON。Windows 窄终端和 Ubuntu TUI 仍需人工/CI 验收。
+
+## 2026-11-22 统一 CLI 知识与 TM 来源审计
+
+- `已实现` `/knowledge-check` 收集来源归档、catalog、完整 checkpoint、bundle-set、人读/AI 根目录、manifests 与显式知识 provenance 路径；验证当前完整 bundle 和 identity 后，使用 loader 返回的 AI 来源映射核对草稿来源版本与文本哈希。含 `book_bundle` 或 `source_input_file` 的 AI 版 provenance 必须走 bundle 模式，避免把清洗版哈希误按归档正文解释。
+- `已实现` `/tm-check` 只传显式 TM、归档、译文和 AI 版路径，以及可覆盖的 source/edition manifest 和 AI index；新增 `validate_tm_provenance.py` 显式参数模式通过 `verify_ai_edition_index` 生成来源映射，不加载 `pipeline.Config`。原有 `--project`/`--config` 兼容入口仍会走配置加载，不用于统一 CLI。
+- 两个动作先显示将读取的本地数据与副作用摘要，要求输入 `yes`，使用固定脚本和 argv、`shell=False`；只输出状态/原因，不输出正文，不读取凭据，不联网、不写文件。TM 检查会读本地 TM/译文和 AI edition 正文进行哈希与段落映射校验；知识检查会验证 bundle/edition，并读取 provenance 指定的 AI 来源。
+- `已验证` `.venv\Scripts\python.exe -m unittest tests.test_translator_cli tests.test_knowledge_provenance_audit tests.test_tm_provenance_unit tests.test_source_pipeline_linkage tests.test_source_editions tests.test_book_bundles -q`：102 项通过。合成用例验证固定参数、取消、明确 AI bundle 身份比较、拒绝缺少 bundle 上下文、TM 显式模式不调用 `Config.load_config`、现有 bundle/edition/TM 契约及无正文输出。
+- `已验证` `.venv\Scripts\python.exe scripts\run_unit_tests.py`：897 项运行、5 项 Windows 能力跳过、0 失败（121.716 秒）；`.venv\Scripts\python.exe tests\run_tests.py`：loopback mock E2E 7 项通过（223.479 秒，退出码 0）。E2E 打印的 content-filter、段落数量不匹配和其他错误为预期失败 fixture，不代表真实 Provider 行为。
+- `已验证` 修改源码和测试 `py_compile`、知识/TM validator `--help` 与 `git diff --check` 通过。没有对真实书籍、TM、译文、Provider 或用户配置执行检查；CLI 集成以合成路径及 mock bundle/index loader 验证。
+- 当前阶段仍为`部分实现`：会话级项目上下文、知识候选与审核、翻译/审阅/发布、EPUB 动作、跨平台 TUI 验收及真实 Provider 试点未完成。TM 的旧 `--project`/`--config` 路径会加载项目配置并可能读取 `.env`，统一入口刻意采用显式参数模式。
+
+## 2026-11-22 现有翻译计划只读预览
+
+- `已实现` `/translation-plan` 显式收集已有 source root/catalog/translation root/AI edition 和可覆盖 manifests，调用 `scripts/run_kakuyomu_workflow.py --plan-only --source-edition ai`。适配器不传 `--config` 或 `--plan-output`；既有计划器核验 catalog、manifest、AI edition 索引和 AI 正文文件哈希，生成话目映射、来源/译文路径、目标存在状态及 plan SHA，不输出 source text。
+- 表单要求 source/catalog、translation root 和 AI root 存在；缺项/取消不启动子进程，摘要明确本地读取范围与零写入、零网络、零 Provider 行为，只有输入 `yes` 后运行。
+- `已验证` `.venv\Scripts\python.exe -m unittest tests.test_translator_cli tests.test_kakuyomu_translation_plan -q`：40 项通过，覆盖固定 argv、空格/Unicode 路径、缺项取消、底层零副作用和无正文报告。相关源码/测试 `py_compile`、计划 CLI `--help` 和 `git diff --check` 通过。
+- `已验证` 最新完整非 E2E 回归 `.venv\Scripts\python.exe scripts\run_unit_tests.py`：899 项运行、5 项 Windows 能力跳过、0 失败（111.756 秒）。统一 CLI 逐行 `/help`/`/quit` 实际启动检查列出了所有新入口。此前同日 loopback mock E2E 7 项通过；本轮只新增 CLI 只读适配器，未重跑 E2E，该 runner 不覆盖新菜单适配器。
+- 本轮修改后 12 份相关 Markdown 的本地链接目标检查通过，`.venv\Scripts\python.exe -m pip check` 返回 `No broken requirements found`。没有对真实 catalog、译文目录、AI 文件、Provider 或用户配置执行翻译计划预览。
+- 该预览记录形成时阶段仍为`部分实现`：不会审批计划或开始翻译，也没有会话级项目上下文、候选/审核/正式翻译/审阅发布/EPUB 全功能菜单或真实数据语义验收。后续会话上下文状态见本文件[最新记录](#2026-11-22-会话内项目路径上下文)。
+
+## 2026-11-22 API 池职责拆分 v4
+
+- 基线：分支 `codex/translation-workflow-audit-20261117`，HEAD `352d1e5cea3280ac60641f08590e2ef3acda07c1`；启动时工作树已有本任务相关的未提交 CLI/API/文档改动。本轮继续保留；未读取、修改、暂存或清理受保护未跟踪 JSON，也未读取本机 API profile、Credential Manager、Key 或试点书籍内容。
+- `已实现` `api_pool_store.py` 定义 schema v4 六项生成职责与数据类别矩阵；v1–v3 保持旧 roles/grants 解释。显式 `upgrade_profile_roles` 验证映射与 endpoint/model 区分、在任何修改前取得新增类别授权、创建旧 profile 非秘密备份，再保存 v4 并沿用已有凭据引用。存储测试覆盖兼容加载、授权拒绝、备份恢复边界和 v4 清理。
+- `已实现` `scripts/configure_api_pool.py` 显示六项独立职责，激活配置时清理未分配的新/旧环境变量；已有 Windows profile 可选择升级，默认沿用旧映射，可改派职责，对新增类别按 Provider 确认，不读取或重新询问旧 Key。`pipeline.py` 将标注与反思阶段分别接入新角色并保留旧变量 fallback；知识候选脚本改用 `KNOWLEDGE_MODEL` 并保留 `PROOFREAD_MODEL` fallback。显式 AI 返工仍用校对角色，metadata 仍无持久独立角色。
+- `已验证` 定向回归：`.venv\Scripts\python.exe -m unittest tests.test_api_pool -q` 31 项通过；`tests.test_pipeline_contracts` 150 项通过；`tests.test_knowledge_extraction_unit` 41 项通过。
+- `已验证` `.venv\Scripts\python.exe scripts\run_unit_tests.py`：878 项运行、5 项因 Windows 能力跳过、0 失败（124.586 秒）。`.venv\Scripts\python.exe tests\run_tests.py`：仓库 loopback mock E2E 7 项通过、退出码 0（239.871 秒）；其中 content-filter 和段落错配输出是预期负向 fixture。以上测试不访问真实 Provider，不证明 endpoint 兼容、费用或语义质量。
+- `已验证` `.venv\Scripts\python.exe -m pip check` 返回 `No broken requirements found`；修改的 Python 源码/测试 `py_compile`、11 份相关 Markdown 的本地链接目标检查和 `git diff --check` 通过。Ubuntu CI、真实服务与 metadata/translation 试点未执行。
+- 后续阶段、验收/回退条件与剩余工作见[实施路线图](roadmap.md#2026-11-22-翻译工作流实施顺序)和[统一 CLI/API 职责检查点](handoffs/2026-11-22-unified-cli.md)。
+
+## 2026-11-22 统一入口首批实施
+
+- `已实现` 新增 `run_translator.py` 与 `translator_cli.py`，并在 `requirements.txt` 声明 `prompt_toolkit>=3.0.53,<4`。该首批记录时已接入 API 配置、本地 profile 存在性状态、来源 manifest 与 AI/人读来源版只读校验、全书知识预算/来源 provenance 与 TM provenance 只读预检、帮助、菜单返回和退出；项目上下文后续接入见本文件最新记录。来源采集、知识候选与审核、正式翻译、审阅/发布及 EPUB 的其他动作仍未接入。
+- `已实现` 菜单和 slash 命令共用同一注册路由。API 配置由固定脚本路径以 argv 启动 `scripts/configure_api_pool.py`，不启用 shell 并继承终端标准流；父级 TUI 不读取 Key。状态检查只判断 profile 文件是否存在，不读其内容、不检查凭据或网络连通性。
+- `已实现` `/source-check` 与菜单项共用固定适配器，明确收集数据根目录和相对 manifest 路径，展示“只核对清单所列哈希、不扫描目录、不联网、不写文件”摘要；只有输入 `yes` 才启动现有 `scripts/validate_source_manifest.py`。argv 保留空格/Unicode 路径，不使用 shell；空根目录、拒绝确认及表单期间 Ctrl+C 均不启动子进程，子进程期间 Ctrl+C 返回菜单，非零退出码报告失败。
+- `已实现` `/editions-check` 与菜单项接入 `scripts/validate_source_editions.py`。表单要求显式提供来源归档、catalog、人读版和 AI 版路径，也允许自定义 source/edition manifests 与两种 edition index（空输入采用并展示现有脚本默认文件名）。执行摘要说明会读取这些来源、最多读取 128 MiB 原文，不联网或写文件。底层检查复算双版清洗输出并核对 manifest/索引，不打印正文。
+- `已实现` `/knowledge-plan` 只调用 `scripts/plan_knowledge_extraction.py`；逐项收集 verified AI bundle、tokenizer、调用者声明的 model ID 与字符/context/output/safety/message/call 上限，允许覆盖 source/edition manifest，所有整数均校验为正数且调用上限不得超过 100。执行摘要说明它会本地读取 bundle 原文，但不读取凭据、不联网、不创建候选/文件；同时明确模型 ID、匹配关系、endpoint 及费用仍未验证。它只是可选参数输入并运行既有离线预检，不自动推断实际项目或模型参数。
+- `已验证` `.venv\Scripts\python.exe -m unittest tests.test_translator_cli tests.test_source_manifest tests.test_source_editions tests.test_knowledge_extraction_plan -q`：73 项通过；覆盖菜单路由、固定 argv、Unicode/空格路径、确认/取消/中断、预算输入拒绝及底层来源哈希/双版本/知识预算契约。`py_compile`、预算预检 CLI `--help`、来源版本 validator `--help` 与 `git diff --check` 通过。未运行真实 bundle 预算预检，因为缺少已匹配 tokenizer/context 等输入。
+- 没有对任何真实书籍根目录执行校验；上述数据契约用例使用合成 fixture。
+- `已验证` `.venv\Scripts\python.exe -m unittest tests.test_api_pool tests.test_pipeline_contracts -q`：177 项通过，包含工作区 API profile 清理/标识/HTTP 调整的现有定向回归；没有连接 Provider，也没有读取真实 profile。
+- `已验证` `.venv\Scripts\python.exe scripts\run_unit_tests.py`：874 项运行、5 项因 Windows 能力跳过、0 失败；`.venv\Scripts\python.exe tests\run_tests.py`：仓库 loopback mock E2E 7 项通过、退出码 0。E2E 输出的内容拦截与段落数异常属于预期负向用例。
+- `已验证` `.venv\Scripts\python.exe run_translator.py --help`、新增 Python 文件 `py_compile`、`.venv\Scripts\python.exe -m pip check` 和 `git diff --check` 通过。本机 Windows Python 3.14.7 交互终端实测方向键、Enter、中文菜单、`/help`、`/status` 与正常退出；没有实际运行 `/api`，以免覆盖现存用户配置。该交互检查不代替 Ubuntu CI、窄窗口或人工取消/恢复验收。
+- 此较早增量记录写入时，公网 HTTP 尚无交互确认；该状态已由[逐端点运行时授权记录](#2026-11-22-公网-http-逐端点运行时授权)取代。本轮没有访问公网 HTTP endpoint 或外发任何内容。
+- 续接信息见[统一 CLI 检查点](handoffs/2026-11-22-unified-cli.md)。本轮启动前已有的 API 池、Provider 测试及多份计划文档修改均保留；受保护的未跟踪 freshness JSON 未读取或改动。
+
+## 2026-11-22 路线图与专题文档一致性复核
+
+- `已验证` 本次文档复核基线为分支 `codex/translation-workflow-audit-20261117`、HEAD `352d1e5cea3280ac60641f08590e2ef3acda07c1`；跟踪文件无未提交修改，唯一未跟踪的受保护 JSON 未读取或更改。本次未运行代码测试、真实 Provider、Notion 或书籍数据验证。
+- `已验证` 对照当前项目现状、路线图、端到端工作包及来源专题发现，来源专题一处符合度表和元数据契约仍把 M0–M4 描述为“未实现/计划”，另一处 88 话待办仍要求人工重复检查已由 AI/工具审阅并绑定回执的结构项。已将它们改为当前状态，并保留语义保真、阅读器呈现、真实 Provider、审核效果及 Notion 等仍未验收的边界。
+- `经验` 文档更新应先对照最新状态页与带日期的实现/验证记录，再调整专题文档的局部结论；哈希/结构检查和历史测试不能被扩大解释为语义质量或真实服务验收。细节入口见[项目现状](project-status.md#2026-11-22-当前路线图复核基线)、[路线图](roadmap.md#2026-11-22-综合路线图定位)和[来源方案](source-ingestion-and-publication-plan.md)。
+
 ## 2026-11-22 提交 e1e3a72 与 PR 复核
 
 - `已验证` 本轮代码与测试修复已提交为 `e1e3a72`（`Harden review routing and metadata EPUB inputs`）；最终审计记录和文档状态更新提交为 `f0a4829`（`Record final audit verification`）。两个提交均已推送到 `codex/translation-workflow-audit-20261117`。
@@ -31,6 +133,9 @@
 - `未验证` 在仓库和 `D:\OWN\Programming\AI\TranslatorAI` 范围内未发现 `tokenizer.json`。`PROVIDER_DATA_POLICY`、`PROOFREAD_MODEL`、JOJO/JYQF endpoint 与 key 环境变量在 Process/User/Machine 三个作用域均不存在；根 `.env` 存在且会由 `Config.load_config()` 读取，但本轮未读取其内容。`api_pool_store.default_profile_path()` 使用 `%LOCALAPPDATA%\TranslatorAI\api-pool.json`；截至本轮该路径存在，但未读取其内容；`%APPDATA%\TranslatorAI\api-pool.json` 不存在。Credential Manager 未检查。因此活动 route、模型、allowlist、模型匹配 tokenizer/context/template 和预算均不能确认；未调用真实 Provider。
 - `已验证` 源码复核发现 `pipeline.validate_provider_configuration()` 会对远程 route 调用 `get_api_key()` 检查凭据，不是无密钥状态探针；本仓库未找到独立的脱敏 Provider readiness CLI。本轮没有调用该校验函数，避免触及本地凭据。
 - 续接：配置所有者需提供不含密钥的目标模型 ID、匹配 tokenizer 的本地路径及来源、context/output/message/safety/call 上限和费用预算，并在本机确认 route 与知识抽取所需 allowlist。此后先运行 `scripts/plan_knowledge_extraction.py` 只读预检；预算通过后依次生成候选、执行逐证据审核、用现有发布器创建 reviewed glossary/summary，再运行第 1 话受控试译。不得用未匹配 tokenizer 或旧式知识文件绕过这些门禁。
+- `已验证` 2026-11-22 后续只读复核了已存在的 2026-11-19 翻译计划、2026-11-21 Codex 结构审阅和对应本地回执：计划覆盖 88 话，SHA-256 `63b286ca64e506e467239035c779f834acdc699c5765b4988e8b2088c013a329`；结构审阅 SHA-256 `92a37df05a2fe6187b4304b79e6620ff8e28794e457700e2c5bb8f345f0e52b8`；v2 回执中的 `review_sha256` 与审阅文件一致。领域校验返回 `verified`。这只证明当前计划、索引、结构审阅与回执的 lineage/哈希一致，不认证 reviewer 身份，也不证明人工语义审核或真实服务验收已经完成；本次没有生成或批准新文件。
+- `未验证` 本次将 tokenizer 文件搜索限制在 `D:\OWN\Programming\AI\TranslatorAI` 树；未命中 `tokenizer.json`。常见 Hugging Face 与 ModelScope 用户缓存目录当前不存在。此检查不代表扫描了其他磁盘或任意自定义模型目录，不能据此认定机器上绝无 tokenizer。
+- `已验证` CLI 计划保存/审核模板/回执胶水的定向回归 `.venv\Scripts\python.exe -m unittest tests.test_translator_cli tests.test_kakuyomu_translation_plan tests.test_translation_plan_approval -q` 为 78 项运行、1 项因 Windows 符号链接能力跳过、0 失败；最新完整非 E2E 回归 `.venv\Scripts\python.exe scripts\run_unit_tests.py` 为 914 项运行、6 项 Windows 能力跳过、0 失败（114.722 秒）。CLI 与相关脚本编译、帮助入口、实际逐行 `/help`/`/quit`、`pip check`、相关 Markdown 本地链接和 `git diff --check` 通过。此次仅改 CLI 胶水，未重跑 mock E2E；此前 7 项 loopback mock E2E 不证明真实 Provider、译文质量或部署。
 
 ## 2026-11-22 元数据翻译 M4 freshness 与 EPUB 消费
 
@@ -1347,7 +1452,7 @@
 - 设置 `TEST_WORKSPACE_DIR` 时，`Config.load_config` 不读取仓库 `.env`，避免测试继承本地真实凭据。
 - `API_TIMEOUT` 以秒配置请求超时，默认 10 秒；必须是有限正数，应用于 OpenAI-compatible 聊天及 Gemini 生成、RAG embedding 和章节对齐 embedding 请求。慢速端点可在本地 `.env` 中调高；Gemini SDK 的毫秒参数由代码换算。
 - `PROVIDER_DATA_POLICY` 为 JSON 对象，键为 Provider ID，值为允许接收的数据类别数组；默认 `{}`，拒绝所有远端书籍内容请求。有效类别为 `source_text`（原文）、`translation_text`（译文）、`book_knowledge`（术语/概要/指导/TM/标注上下文）、`evaluation_samples`（评测样本）。每次请求要求的全部类别都必须获准；未声明类别、无授权或无效策略均拒绝。进程环境变量优先于根 `.env` 和 JSON 项目配置。
-- OpenAI-compatible Provider base URL 必须是带主机名的 HTTP(S) URL，端口语法有效，且不得包含用户名、密码、查询或片段；非 loopback 地址必须使用 HTTPS，HTTP 仅允许 `localhost` 或 loopback IP。流水线在读取章节前预检，客户端创建时再次验证。知识抽取在读取章节正文前复用同一 URL、Provider 数据类别授权和 API key 检查，客户端创建时再次验证。SDK 自动重定向已关闭；端点返回重定向时请求失败，配置时应提供规范 URL。
+- OpenAI-compatible Provider base URL 必须是带主机名的 HTTP(S) URL，端口语法有效，且不得包含用户名、密码、查询或片段；公网 HTTP 默认拒绝，配置向导只对当前进程内明确授权的 endpoint 放行。HTTP 不加密传输，API Key 与请求/响应内容可能被网络中的其他方读取或修改。流水线在读取章节前预检，客户端创建时再次验证。知识抽取在读取章节正文前复用同一 URL、Provider 数据类别授权和 API key 检查，客户端创建时再次验证。SDK 自动重定向已关闭；端点返回重定向时请求失败，配置时应提供规范 URL。
 - 仅 loopback OpenAI-compatible endpoint 与 RAG 直接调用的本地 HTTP mock 不需要外发授权；不能据此推断本地服务不会自行转发数据。Gemini SDK 调用始终执行授权检查，`MOCK_SERVER_PORT` 本身不能放行；E2E runner 只为合成 fixture 显式注入测试用 Gemini grant。`run_all` 在读取章节前按实际阶段类别预检 Provider 授权，随后仍在客户端入口重复检查。
 - 无 Gemini `source_text` 授权时，RAG embedding 不会发送原文；TM 查询/更新沿用现有降级行为。`scripts/align_chapters.py` 和 `scripts/auto_extract_knowledge.py` 在缺少授权时停止；前者不保存本轮 TM 更改，后者在读取章节正文及创建草稿前停止。
 - `ENABLE_GEMINI_FALLBACK` 默认关闭；显式开启后，仅连接/超时错误、HTTP 408/429 和 5xx 会将同一请求发送到 Gemini。鉴权/请求错误、响应 schema 错误及内容拦截不触发回退。

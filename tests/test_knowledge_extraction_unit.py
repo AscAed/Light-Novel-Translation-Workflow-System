@@ -2031,7 +2031,7 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
                 client = make_client(response)
                 base_url = f"https://{provider_id}.example/v1"
                 output_dir = self.root / f"Knowledge-{index}"
-                with patch.object(Config, "PROOFREAD_MODEL", model):
+                with patch.object(Config, "KNOWLEDGE_MODEL", model):
                     with patch.object(Config, base_url_name, base_url):
                         with patch.object(
                             Config,

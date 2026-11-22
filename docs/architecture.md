@@ -3,7 +3,14 @@
 ## 当前结构
 
 ```text
-CLI
+run_translator.py -> translator_cli.py -> fixed-argv subprocess adapters
+    ├── source/edition validators and Kakuyomu --plan-only mapping preview
+    ├── create-only plan -> pending human review template -> hash-bound approval receipt
+    ├── knowledge extraction/review budget preflights and provenance validators
+    ├── TM provenance validator (explicit paths; no Config/.env load)
+    └── scripts/configure_api_pool.py
+
+project CLI
 └── pipeline.py: Config / TranslationPipeline / UnifiedAgent
     ├── prompts/*.md: 阶段指令
     ├── rag_engine.py: 书籍上下文检索与记忆写入
@@ -26,6 +33,12 @@ scripts/validate_knowledge_provenance.py -> KNOWLEDGE_PROVENANCE_draft.json + ma
 tests/run_tests.py -> tests/mock_server.py -> tests/test_e2e.py
 ```
 
+`translator_cli.py` keeps an explicitly entered path context in process memory only. Commands may use those visible values as defaults and override them for one action; exiting the CLI discards the context without writing project settings.
+
+The local plan chain exposes separate preview, plan-save, review-template, and approval actions. Plan/review/receipt outputs are create-only and must remain outside the plan's bound source root (normally `SourceArchive/`); the review template reads the indexed human-edition files and starts with every decision `pending`. Approval rechecks the plan, completed review template, and human index, displays the mapping, and requires the exact plan SHA-256 before writing a receipt. The reviewer label is an unauthenticated caller claim. This chain does not call a Provider or start translation.
+
+当前 API 池生成职责按配置 profile 版本解释。v4 可独立分配 `ANNOTATION_MODEL`、`KNOWLEDGE_MODEL`、`INITIAL_MODEL`、`PROOFREAD_MODEL`、`REFLECTION_MODEL` 和 `STYLE_MODEL`，并可选 `FINAL_REVIEW_MODEL`。翻译流水线使用标注/初译/校对/反思/润色绑定，知识抽取入口使用知识绑定；显式 AI 返工仍使用校对绑定。旧 v1–v3 profile 继续使用旧授权与路由，未自动迁移；环境变量/显式 JSON 缺少新绑定时保留标注→校对、知识→校对、反思→初译的兼容回退。各角色不代表独立 Agent 或已验证的质量能力。
+
 该图仅描述仓库代码。没有证据表明存在独立服务、云部署、Web UI、Agent 编排平台或持续集成。
 
 Kakuyomu 普通 episode URL 采集、作品主页目录发现和到现有翻译流水线的编排均已实现；Notion 同步和完整 EPUB 流程尚未实现。作品目录 parser 从主页 `__NEXT_DATA__.__APOLLO_STATE__.Work.tableOfContentsV2` 按顺序提取 episode ID/title，要求唯一 ID 数量等于 `publicEpisodeCount` 后才生成 canonical 普通 episode URL；这表示页面当前公开目录与其公开话数计数相符，不覆盖草稿/私有章节，也不证明平台声明以外的作品完整性。`scripts/ingest_kakuyomu_pages.py --work-url` 已 source-only 归档试点公开目录 88/88 话；parser v4 从 `widget-episodeBody`/`js-episode-body` 正文区域保留段落边界、将 ruby 转为 `｜基字《读音》`、旁点转为 `｜文本《・・・》` 并保留 U+3000。2026-11-17 全量刷新为 88 话新增精确响应字节 `raw_page_html` artifact；可见 UTF-8 正文仍独立保存为 `raw_source`。当前 `source_manifest.json` 有 356 个文件型 artifact 且通过哈希核验；88 个单话 Markdown 与有序全书 export 已生成。两种派生清洗 profile 生成 176 个不可变版本，记录在 `source_editions_manifest.json`；与来源清单合并验证为 532/532。`scripts/run_kakuyomu_workflow.py --work-url` 在完整采集并物化来源后自动调用 `prepare_source_editions`，分别生成 AI 与人读版，再核验 `RAWs_AI` 索引/镜像与不可变归档版本；映射把 `RAWs_AI` 镜像设为实际正文输入，把归档版本保留为来源 provenance 并校验其哈希。计划摘要绑定两类路径/哈希，pipeline 从 `RAWs_AI` 读取正文并复核归档来源。人读根路径取项目 `workflow_paths.json` 的 `human_edition_root`，未设置时为项目 `生肉/`；AI 根默认与 `SourceArchive/` 同级。已有话目文件必须字节一致才复用，索引只在旧话/章节保持不变且内容为尾部追加时自动刷新。`--ai-edition-root` 仅覆盖 AI 版目录；只有显式指定 `--source-edition normalized_source` 才选择 collector `normalized_source`。目录结构变化或计数不符时 fail-closed。该流程不登录、不跟随重定向、不访问 `/read`，请求间隔限定 1.5–3 秒且默认 2 秒。用户明确表示无需官方澄清并要求普通 URL 路径；服务条款观察作为风险记录，不代表平台背书或公开分发授权。真实 Provider 翻译、正文格式/ruby/旁点人工验收尚未完成。I5 有离线 EPUB candidate 构建原型，但不验证质量、全书完整性或阅读器兼容，详见[原文采集与成果归档方案](source-ingestion-and-publication-plan.md)。`source_manifest.py` 提供本地 JSON 版本清单校验/追加及显式路径字节 SHA-256 核验；`source_ingestion.py` 提供注入适配器的分页/续传/归档编排核心、显式本地文件 adapter、UTF-8 `.md` 字节保真物化，以及章节集合 `export`。完整 checkpoint 导出校验当前 JSON 记录的发现/完成 ID、逐话 raw 版本及 manifest 当前版本后导出所列章节；checkpoint 未签名且可编辑，因此不证明记录未被改写或外部平台枚举穷尽。导出校验 normalized 文件及当前 raw 父文件，以两个 LF 字节分隔，要求显式输出上限，并记录 normalized 版本父节点；不做语义清洗或差异映射。显式 `CHAPTER_MAP` 可选绑定 `source_version_id`，当前翻译、章节对齐、知识抽取与来源审计会验证/记录该来源版本。TM 与知识草稿只读审计可报告旧来源 `stale` 并校验最新哈希，不改写消费者数据；新鲜度结果可写入独立内容寻址快照，Kakuyomu 完整编排和项目模式采集会自动追加，快照本身不重建或改写下游消费者。
@@ -44,22 +57,22 @@ Kakuyomu 普通 episode URL 采集、作品主页目录发现和到现有翻译�
 
 | 模块 | 当前责任 | 主要输入/输出 |
 | --- | --- | --- |
-| `pipeline.py` | 配置解析、项目模式 AI 默认选源/版本映射、章节循环、阶段调用、输出保存与正式运行阶段轨迹 | `RAWs_AI` AI 清洗镜像/显式 JSON 来源映射、归档 manifest provenance、项目知识文件、模型响应；正式 run 另写 hash-only `StageReports` |
+| `pipeline.py` | 配置解析、项目模式 AI 默认选源/版本映射、章节循环、分职责阶段调用、输出保存与正式运行阶段轨迹 | `ANNOTATION_MODEL`、`INITIAL_MODEL`、`PROOFREAD_MODEL`、可选 `REFLECTION_MODEL`、`STYLE_MODEL`；缺少独立标注/反思配置时兼容回退；正式 run 另写 hash-only `StageReports` |
 | `ai_translation_review.py` / `scripts/review_translation_candidate.py` | 显式执行单轮双次 AI 终审；绑定来源、候选、策略和 reviewer route；逐次持久化通过校验的结构化结果；两次门禁通过后调用现有发布器 | 活动 run、策略 JSON、`FINAL_REVIEW_MODEL` -> 仅含 verdict/登记 code/段落索引/检查的 `AIReviews/` sidecar、报告与 schema v4 决策；单次命令失败时不发布；有限返工由下方工作流 CLI 编排 |
 | `ai_translation_workflow.py` / `ai_translation_rework.py` / `scripts/run_ai_translation_workflow.py` | 显式续接单话的终审、有限定向返工、复审和通过后发布；返工只改 findings 指向的段落 | `PROOFREAD_MODEL`、source/candidate、策略定义与 findings -> create-only `ReviewCandidates/` 和内容无关 `AIReworks/`；结构错误、授权/路由不符、预算耗尽或需人工状态不发布 |
 | `translation_review.py` / `translation_review_state.py` | 记录/核验候选版本决策链、人工仲裁、审核快照并执行 create-only 发布 | run/source/candidate/policy 摘要、阶段 verdict 与检查 -> `ReviewDecisions/`、`ReviewResolutions/`、正式译文/回执 |
 | `rag_engine.py` | TM 相似检索、词条匹配、指导检索、TM 更新 | `Knowledge` 文件；可选审核 TM 快照；写入完整 JSON TM 和可选来源索引 |
 | `scripts/align_chapters.py` | 对已有双语章节做段落对齐、生成嵌入与段落来源映射 | `生肉/`、`熟肉/` -> `translation_memory.json` |
-| `scripts/validate_tm_provenance.py` | 只读核对 TM 来源哈希、段落索引、原译词对及 manifest 当前来源版本 | TM JSON、`生肉/`、`熟肉/`、可选 manifest -> 状态报告 |
+| `scripts/validate_tm_provenance.py` | 只读核对 TM 来源哈希、段落索引、原译词对及 manifest 当前来源版本；统一 CLI 使用显式路径模式并由 AI edition index 构造来源映射 | 显式 TM JSON、来源归档、译文和 AI 版根目录 -> 状态报告；保留旧 `--project`/`--config` 兼容入口 |
 | `scripts/apply_tm_review.py` | 创建 TM 逐对审核回执模板并发布来源核验的 approved-only 快照 | 完整 TM、回执、manifest、原/译文件 -> 新审核回执或快照 |
-| `scripts/validate_knowledge_provenance.py` | 只读核对知识草稿 provenance、来源文本哈希、manifest 版本及最新来源 | provenance JSON + 来源根目录/manifest -> 状态报告 |
+| `scripts/validate_knowledge_provenance.py` | 只读核对知识草稿 provenance、来源文本哈希、manifest 版本及最新来源；bundle-bound 草稿先核对完整 verified bundle identity，再按 AI edition map 审计 | provenance JSON + 来源根目录/manifest；bundle-bound 模式另需当前 catalog/checkpoint/bundle-set 与 AI/人读根目录 -> 状态报告 |
 | `scripts/validate_source_manifest.py` | 只读核对版本清单 schema 与列出文件的字节哈希 | 显式清单路径 + 数据根目录 -> 汇总状态 |
 | `scripts/materialize_source_markdown.py` | 从 manifest 指定的原始版本生成字节保真的 UTF-8 `.md` 派生版本 | 数据根目录 + work/episode ID -> `normalized_source` artifact |
 | `scripts/merge_source_markdown.py` | 按显式来源顺序合并章节集合，支持完整 checkpoint v5 门禁并记录输入版本 | 数据根目录 + work ID + 显式有序 episode IDs 或完整 checkpoint + 必填输出字节上限 -> `export` artifact |
 | `scripts/build_epub_candidate.py` | 用精确版本匹配的 Pandoc 构建显式章节选集的 EPUB candidate 并执行有限结构检查 | 章节 catalog + 译文 Markdown -> candidate EPUB + 输入/输出哈希 sidecar |
 | `metadata_translation_epub.py` / `scripts/build_epub_candidate_with_metadata.py` | 重验当前来源并将已批准作品/话标题用于 EPUB 候选；记录双语 metadata artifact lineage | M3 plan/candidate/review/artifact + EPUB catalog/译文 -> metadata-aware candidate EPUB |
 | `epub_builder.py` | 校验 EPUB candidate catalog、尺寸/版本约束及 ZIP/OPF/XHTML 基本结构 | 合成/真实 Markdown 输入与 Pandoc -> candidate 及局部验证结果 |
-| `scripts/auto_extract_knowledge.py` / `knowledge_batching.py` | 实验性生成知识和来源清单草稿；默认前三章；`--full-book` 或 `--chapter-position` 从 verified AI bundle 按本地 tokenizer/context 限额分批，并校验候选段落引用 | verified AI bundle + 字符上限、tokenizer 与模型容量参数 -> 全书候选或单话局部候选及 provenance；单话概要/可选术语经人工回执发布后由 `pipeline.py` 按当前章节及 bundle 身份校验并注入上下文 |
+| `scripts/auto_extract_knowledge.py` / `knowledge_batching.py` | 实验性生成知识和来源清单草稿；默认前三章；`--full-book` 或 `--chapter-position` 从 verified AI bundle 按本地 tokenizer/context 限额分批，并校验候选段落引用 | 使用 `KNOWLEDGE_MODEL`，未配置时回退到 `PROOFREAD_MODEL`；verified AI bundle + tokenizer 与容量参数 -> 全书候选或单话局部候选及 provenance；审核发布后的知识由 `pipeline.py` 按当前章节及 bundle 身份复核 |
 | `chapter_transaction.py` | 逐章记录译文/TM 更新意图，并在重跑时验证和恢复未完成提交 | 章节映射、原文/译文哈希、TM 基线 -> 输出文件与 TM |
 | `source_manifest.py` | 校验并追加本地版本清单元数据原型；按版本 ID 核验单个 artifact | ID、SHA-256、相对路径、父版本 ID -> JSON 清单/选定文件校验 |
 | `source_ingestion.py` | 消费注入适配器的分页和原文 bytes；维护断点并写版本化本地副本；提供显式相对路径本地文件 adapter、字节保真 Markdown 物化和章节集合导出 | `SourceAdapter`/`LocalFileAdapter`/指定版本 -> `raw_source`、`raw_page_html`、元数据、Markdown/export artifact、manifest/checkpoint |
@@ -68,6 +81,8 @@ Kakuyomu 普通 episode URL 采集、作品主页目录发现和到现有翻译�
 | `kakuyomu_page_source.py` | 检查 Kakuyomu robots；从作品页 Next.js Apollo 目录中按 `publicEpisodeCount` 校验并发现公开 episode URL，再提取可见标题/正文文本并返回原始 HTTP 响应体 bytes；不登录、不跟随重定向、不访问 `/read` | 作品主页或显式 episode catalog -> UTF-8 章节文本、页面响应 bytes、目录与来源指纹 |
 | `scripts/ingest_kakuyomu_pages.py` | 从作品主页发现公开目录或加载显式 catalog，验证输出不覆盖输入并把全部所列页面接入版本化归档核心 | `source-root` + work URL/catalog + output-root -> discovered catalog/manifest/checkpoint/raw source |
 | `scripts/run_kakuyomu_workflow.py` | `--plan-only` 默认核验并选用 AI 清洗版，输出章节映射预览；完整采集后自动生成 AI/人读版，再默认选 AI 版；`--source-edition normalized_source` 是显式兼容覆盖；正式模式先校验项目配置和 Provider 授权/凭据 | source root + catalog/manifest + optional AI edition root + translation root -> JSON 映射预览；或 work URL/catalog + project JSON -> catalog/versioned source/AI edition/human edition/translation/TM |
+| `scripts/prepare_translation_plan_review.py` / `translation_plan_approval.py` | 校验已保存计划与当前人读版索引/文件，创建 content-free、pending 的审核模板；共享计划摘要、映射审核和 create-only JSON 回执规则 | plan JSON + human `SOURCE_MAP.json` -> mapping/review metadata template |
+| `scripts/approve_translation_plan.py` | 复核当前计划、已完成人读映射模板和索引，展示映射并要求完整计划 SHA-256 确认；reviewer 是未认证声明 | plan + completed review + human index + reviewer label -> create-only local approval receipt |
 | `scripts/create_verified_translation_plan_review.py` | 只有全量双版本字节/profile/lineage 验证及计划/索引摘要一致时，才 create-only 写入结构审阅；不调用模型或 Provider | 当前计划 + 人读索引 + raw/AI/人读根目录 -> 内容无关的逐话结构审阅 JSON |
 | `prompts/*.md` | 阶段角色的指令文本 | 被 `TranslationPipeline` 按路径读取 |
 | `tests/` | Mock API 和本地行为测试 | 临时项目目录；无真实模型质量验证 |
@@ -98,6 +113,7 @@ Kakuyomu run 还要求每个待翻译的非空章节拥有来源版本和当前�
 - `UnifiedAgent` 默认不跨 Provider 回退。仅显式设置 `ENABLE_GEMINI_FALLBACK=true` 时，连接/超时、HTTP 408/429 和 5xx 错误会将相同请求发送至 Gemini；鉴权/请求错误、响应 schema 错误和 Provider 内容拦截不回退。Gemini 请求未显式放宽安全阈值。真实模型可用性和服务端版本未验证。
 - `API_TIMEOUT` 默认 10 秒，必须为有限正数，配置为请求超时并应用到 OpenAI-compatible 聊天及 Gemini 生成、RAG embedding 和章节对齐 embedding；Gemini SDK 的超时值按毫秒传入。实际 Provider 延迟需在获准端点单独验收。
 - `PROVIDER_DATA_POLICY` 是按 Provider 和数据类别配置的外发 allowlist，默认 `{}`，拒绝远端请求；请求所需类别必须全部获准。类别为 `source_text`、`translation_text`、`book_knowledge`、`evaluation_samples`。用户已授权 JOJO/JYQF 接收各自职责所需的最小类别，生成流水线当前按实际阶段计算；allowlist 默认空表示运行时尚未显式配置，不是待用户补充授权。loopback OpenAI-compatible endpoint 和 RAG 的直接本地 mock 请求不经过外发授权检查；Gemini SDK 调用始终需要 Gemini 授权，不以 `MOCK_SERVER_PORT` 环境变量代替授权。测试 runner 只为合成 fixture 显式注入 Gemini mock grant。直接调用、Gemini 回退、RAG、章节对齐和知识抽取也会在请求边界检查。
+- OpenAI-compatible 公网 HTTP 默认在配置/路由校验时拒绝；API 池配置向导仅在操作者针对具体 endpoint 输入精确 `yes` 后，于当前进程允许该路由。embedding endpoint 独立确认。确认状态不会写入 profile，后续运行重新确认；显式允许仍不提供 TLS 机密性/完整性，Key 与请求内容可能被中间方读取或修改。环境变量直接配置 API 池时，单项 `allow_insecure_http: true` 是显式 opt-in；不配置或非布尔值均拒绝。
 - `source_manifest.py` schema v1 核验清单字段、唯一版本 ID、同类型逻辑 ID、SHA-256 字符串、相对路径语法、父版本存在性和无环关系；`verify_manifest_files` 只读取调用者显式提供的 manifest 所列文件并核对字节 SHA-256，使用 `utils.resolve_relative_path` 限定在显式根目录内。`scripts/validate_source_manifest.py` 提供只读 CLI。两者不扫描目录、不执行平台访问或授权检查、不管理生命周期状态、版本迁移、删除或跨进程并发。
 - `source_ingestion.py` 通过 `SourceAdapter` 接收目录页和原文 bytes；适配器必须提供稳定的 `source_fingerprint`。checkpoint v5 绑定目录/额度快照、目标 manifest 相对路径和已完成 episode 的 raw 版本 ID；v1/v2 因无来源指纹拒绝迁移，v3/v4 仅在无已完成 episode 且来源指纹匹配时迁移。完整 checkpoint 导出还会核对 raw 版本仍是 manifest 当前版本。`LocalFileAdapter` 的指纹涵盖显式 catalog 顺序、元数据、路径和源文件 SHA-256，并在读取时复核内容；CLI 为 `scripts/ingest_local_sources.py`。`KakuyomuPageAdapter` 位于 `kakuyomu_page_source.py`：可从作品主页 Next.js Apollo 目录发现并校验所有公开 episode ID/title，或读取显式 catalog；校验条目数与 `publicEpisodeCount` 相等后生成普通 episode URL。运行前检查 robots，随后由 checkpoint 核心逐话请求页面、校验标题/唯一正文区域并即时归档解析文本及原始响应体 bytes；`raw_page_html` 以当前 episode metadata 和对应 `raw_source` 版本为父节点。访问失败时保留已完成版本，下次从首个未完成话继续，不重抓已完成正文。它拒绝 robots disallow、非 200/重定向、429、非 HTML、缺失/重复目标区域、标题不符和超限；不登录、不访问 `/read`。Kakuyomu 来源指纹绑定 parser、robots、目录 ID/title/顺序和限额，不绑定正文；可见正文及 HTML 响应分别由 artifact 哈希记录。续传是按话滚动采集，不是同一时刻的原子全书快照；目录未变时完整 checkpoint 不自动重抓正文，需要刷新时使用新 checkpoint。`scripts/ingest_kakuyomu_pages.py --work-url` 可独立发现并归档全部公开目录话目，不需 Provider；`scripts/run_kakuyomu_workflow.py --work-url` 还可物化版本、生成确定性 `CHAPTER_MAP` 并调用现有流水线。公开目录不含草稿/私有话，也不证明平台声明外的完整性；缺失/删除差分、并发锁仍未实现。
 - Gemini embedding 未获 `source_text` 授权时，RAG 查询/写入按现有异常降级处理，不发送文本；查询不返回语义匹配，TM 可保留无向量条目。章节对齐和知识抽取若缺少必要授权则停止，避免写入部分结果。用户对 JOJO/JYQF 的最小职责类别授权不包括 Gemini embedding 或其他未指定接收方。

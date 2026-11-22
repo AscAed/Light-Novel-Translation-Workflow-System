@@ -263,6 +263,159 @@ class KnowledgeProvenanceAuditTests(unittest.TestCase):
             json.dumps(self.provenance),
         )
 
+    def test_cli_verifies_bundle_identity_and_ai_edition_source(self):
+        provenance = json.loads(json.dumps(self.provenance))
+        ai_root = self.root / "RAWs_AI"
+        ai_root.mkdir()
+        ai_path = ai_root / "episode.md"
+        ai_text = "Source paragraph one cleaned.\n\nSource paragraph two.\n"
+        ai_path.write_text(ai_text, encoding="utf-8")
+        ai_bytes_sha256 = hashlib.sha256(ai_path.read_bytes()).hexdigest()
+        provenance["source_files"][0]["source_sha256"] = hashlib.sha256(
+            ai_text.encode("utf-8")
+        ).hexdigest()
+        provenance["source_files"][0]["source_input_file"] = "episode.md"
+        provenance["book_bundle"] = {
+            "source_snapshot_id": "source-v1-" + "a" * 64,
+            "ai_bundle_id": "ai-bundle-1",
+            "bundle_set_relative_path": "bundles/bundle-set.json",
+            "bundle_set_sha256": "b" * 64,
+            "ai_bundle_relative_path": "bundles/ai-bundle.json",
+            "ai_bundle_sha256": "c" * 64,
+            "episode_count": 1,
+        }
+        provenance_path = self.knowledge_root / "KNOWLEDGE_PROVENANCE_draft.json"
+        provenance_path.write_text(json.dumps(provenance), encoding="utf-8")
+        verified_bundle = {
+            **provenance["book_bundle"],
+            "episodes_by_source_input_file": {
+                "episode.md": {
+                    "source_file": self.artifact["relative_path"],
+                    "source_version_id": self.artifact["version_id"],
+                    "source_input_file": "episode.md",
+                    "source_sha256": ai_bytes_sha256,
+                }
+            },
+        }
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+
+        with patch(
+            "scripts.validate_knowledge_provenance.load_verified_ai_book_bundle",
+            return_value=verified_bundle,
+        ) as load_bundle, redirect_stdout(stdout), redirect_stderr(stderr):
+            result = main(
+                [
+                    "--root",
+                    str(self.archive_root),
+                    "--manifest",
+                    "source_manifest.json",
+                    "--provenance",
+                    str(provenance_path),
+                    "--catalog",
+                    "catalog.json",
+                    "--checkpoint",
+                    "checkpoint.json",
+                    "--bundle-set",
+                    "bundles/bundle-set.json",
+                    "--human-root",
+                    str(self.root / "RAWs_Human"),
+                    "--ai-root",
+                    str(ai_root),
+                ]
+            )
+
+        self.assertEqual(result, 0)
+        self.assertIn("VERIFIED source[1]", stdout.getvalue())
+        self.assertNotIn("Source paragraph one", stdout.getvalue())
+        self.assertEqual(stderr.getvalue(), "")
+        load_bundle.assert_called_once()
+        self.assertEqual(
+            load_bundle.call_args.kwargs["edition_manifest_relative_path"],
+            "source_editions_manifest.json",
+        )
+
+    def test_cli_rejects_ai_edition_provenance_without_bundle_inputs(self):
+        provenance = json.loads(json.dumps(self.provenance))
+        provenance["source_files"][0]["source_input_file"] = "episode.md"
+        provenance_path = self.knowledge_root / "KNOWLEDGE_PROVENANCE_draft.json"
+        provenance_path.write_text(json.dumps(provenance), encoding="utf-8")
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            result = main(
+                [
+                    "--root",
+                    str(self.archive_root),
+                    "--manifest",
+                    "source_manifest.json",
+                    "--provenance",
+                    str(provenance_path),
+                ]
+            )
+
+        self.assertEqual(result, 1)
+        self.assertIn("requires explicit verified bundle inputs", stderr.getvalue())
+
+    def test_cli_rejects_bundle_identity_mismatch_before_source_audit(self):
+        provenance = json.loads(json.dumps(self.provenance))
+        provenance["book_bundle"] = {
+            "source_snapshot_id": "source-v1-" + "a" * 64,
+            "ai_bundle_id": "ai-bundle-1",
+            "bundle_set_relative_path": "bundles/bundle-set.json",
+            "bundle_set_sha256": "b" * 64,
+            "ai_bundle_relative_path": "bundles/ai-bundle.json",
+            "ai_bundle_sha256": "c" * 64,
+            "episode_count": 1,
+        }
+        provenance_path = self.knowledge_root / "KNOWLEDGE_PROVENANCE_draft.json"
+        provenance_path.write_text(json.dumps(provenance), encoding="utf-8")
+        current_bundle = {
+            **provenance["book_bundle"],
+            "bundle_set_sha256": "d" * 64,
+            "episodes_by_source_input_file": {},
+        }
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+
+        with (
+            patch(
+                "scripts.validate_knowledge_provenance.load_verified_ai_book_bundle",
+                return_value=current_bundle,
+            ),
+            patch(
+                "scripts.validate_knowledge_provenance.audit_knowledge_provenance",
+                side_effect=AssertionError("audit ran before bundle identity check"),
+            ) as audit,
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
+            result = main(
+                [
+                    "--root",
+                    str(self.archive_root),
+                    "--manifest",
+                    "source_manifest.json",
+                    "--provenance",
+                    str(provenance_path),
+                    "--catalog",
+                    "catalog.json",
+                    "--checkpoint",
+                    "checkpoint.json",
+                    "--bundle-set",
+                    "bundles/bundle-set.json",
+                    "--human-root",
+                    str(self.root / "RAWs_Human"),
+                    "--ai-root",
+                    str(self.root / "RAWs_AI"),
+                ]
+            )
+
+        self.assertEqual(result, 1)
+        self.assertIn("does not match the current verified AI bundle", stderr.getvalue())
+        audit.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

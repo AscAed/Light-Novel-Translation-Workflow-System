@@ -64,13 +64,14 @@ def _active_embedding_config() -> dict:
     if not isinstance(config, dict):
         raise ValueError("TRANSLATORAI_EMBEDDING_CONFIG must be an object.")
     protocol = config.get("protocol")
-    expected = (
-        {"provider", "protocol", "model"}
-        if protocol == "google-genai"
-        else {"provider", "protocol", "model", "base_url"}
-        if protocol == "openai-compatible"
-        else set()
-    )
+    if protocol == "google-genai":
+        expected = {"provider", "protocol", "model"}
+    elif protocol == "openai-compatible":
+        expected = {"provider", "protocol", "model", "base_url"}
+        if "allow_insecure_http" in config:
+            expected.add("allow_insecure_http")
+    else:
+        expected = set()
     if (
         not expected
         or set(config) != expected
@@ -89,9 +90,15 @@ def _active_embedding_config() -> dict:
             or config["provider"].lower().startswith("pool-")
         ):
             raise ValueError("OpenAI-compatible embedding provider ID is invalid.")
+        allow_insecure_http = config.get("allow_insecure_http", False)
+        if not isinstance(allow_insecure_http, bool):
+            raise ValueError("Embedding HTTP transport authorization must be boolean.")
         from pipeline import validate_provider_base_url
 
-        config["base_url"] = validate_provider_base_url(config["base_url"])
+        config["base_url"] = validate_provider_base_url(
+            config["base_url"],
+            allow_insecure_http=allow_insecure_http,
+        )
     return config
 
 

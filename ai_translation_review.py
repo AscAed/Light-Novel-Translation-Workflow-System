@@ -103,7 +103,10 @@ def _strict_json_object(raw: str, *, label: str, limit: int) -> dict:
 
 def _provider_fingerprint(model_name: str) -> str:
     route = get_primary_provider_route(model_name)
-    base_url = validate_provider_base_url(get_base_url(route.base_url))
+    base_url = validate_provider_base_url(
+        get_base_url(route.base_url),
+        allow_insecure_http=getattr(route, "allow_insecure_http", False),
+    )
     parsed = urlsplit(base_url)
     port = parsed.port
     if (parsed.scheme.lower(), port) in {("http", 80), ("https", 443)}:

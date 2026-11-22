@@ -415,6 +415,9 @@ class Config:
     INITIAL_MODEL = "sakura-14b"
     PROOFREAD_MODEL = "deepseek-v4-flash"
     STYLE_MODEL = "deepseek-v4-pro"
+    ANNOTATION_MODEL = None
+    KNOWLEDGE_MODEL = None
+    REFLECTION_MODEL = None
     FINAL_REVIEW_MODEL = None
     JYQF_FALLBACK_ENABLED = False
     
@@ -462,6 +465,9 @@ class Config:
             "INITIAL_MODEL",
             "PROOFREAD_MODEL",
             "STYLE_MODEL",
+            "ANNOTATION_MODEL",
+            "KNOWLEDGE_MODEL",
+            "REFLECTION_MODEL",
             "FINAL_REVIEW_MODEL",
         ):
             value = os.environ.get(name)
@@ -470,6 +476,9 @@ class Config:
 
     @classmethod
     def load_config(cls, project: Optional[str] = None, config_file: Optional[str] = None):
+        cls.ANNOTATION_MODEL = None
+        cls.KNOWLEDGE_MODEL = None
+        cls.REFLECTION_MODEL = None
         cls.FINAL_REVIEW_MODEL = None
         cls.TRANSLATION_OUTPUT_MODE = None
         cls.CHAPTER_MAP = None
@@ -1107,6 +1116,7 @@ class PrimaryProviderRoute:
     base_url: str
     api_key_env: str
     request_model: Optional[str] = None
+    allow_insecure_http: bool = False
 
 
 SOURCE_AND_KNOWLEDGE_CATEGORIES = (
@@ -1131,7 +1141,11 @@ def get_primary_provider_route(model_name: str) -> PrimaryProviderRoute:
 
         entry = resolve_pool_route(model_name)
         return PrimaryProviderRoute(
-            entry["provider_id"], entry["base_url"], entry["key_env"], entry["model"]
+            entry["provider_id"],
+            entry["base_url"],
+            entry["key_env"],
+            entry["model"],
+            entry.get("allow_insecure_http", False),
         )
 
     lowered_name = model_name.lower()
@@ -1193,23 +1207,37 @@ def _is_loopback_url(base_url: str) -> bool:
         return False
 
 
+def provider_url_requires_http_consent(base_url: str) -> bool:
+    parsed_url = urlsplit(base_url)
+    return parsed_url.scheme.lower() == "http" and not _is_loopback_url(base_url)
+
+
 def validate_provider_configuration() -> None:
     """Validate every configured pipeline stage before reading source chapters."""
     required_keys = set()
     has_jojo_stage = False
     stage_requests = [
         (Config.INITIAL_MODEL, SOURCE_AND_KNOWLEDGE_CATEGORIES),
-        (Config.PROOFREAD_MODEL, SOURCE_AND_KNOWLEDGE_CATEGORIES),
+        (
+            Config.ANNOTATION_MODEL or Config.PROOFREAD_MODEL,
+            SOURCE_AND_KNOWLEDGE_CATEGORIES,
+        ),
         (Config.PROOFREAD_MODEL, FULL_TRANSLATION_CATEGORIES),
         (Config.STYLE_MODEL, FULL_TRANSLATION_CATEGORIES),
     ]
     if Config.STRICT_REFLECTION_MODE:
         stage_requests.append(
-            (Config.INITIAL_MODEL, FULL_TRANSLATION_CATEGORIES)
+            (
+                Config.REFLECTION_MODEL or Config.INITIAL_MODEL,
+                FULL_TRANSLATION_CATEGORIES,
+            )
         )
     for model, data_categories in stage_requests:
         route = get_primary_provider_route(model)
-        base_url = validate_provider_base_url(get_base_url(route.base_url))
+        base_url = validate_provider_base_url(
+            get_base_url(route.base_url),
+            allow_insecure_http=getattr(route, "allow_insecure_http", False),
+        )
         endpoint_is_local = _is_loopback_url(base_url)
         require_provider_data_authorized(
             route.provider_id,
@@ -1225,7 +1253,14 @@ def validate_provider_configuration() -> None:
             if not pool_fallback.startswith("pool:") or pool_fallback == model:
                 raise ValueError("API pool fallback must be a different configured pool slot.")
             fallback_route = get_primary_provider_route(pool_fallback)
-            fallback_url = validate_provider_base_url(get_base_url(fallback_route.base_url))
+            fallback_url = validate_provider_base_url(
+                get_base_url(fallback_route.base_url),
+                allow_insecure_http=getattr(
+                    fallback_route,
+                    "allow_insecure_http",
+                    False,
+                ),
+            )
             fallback_is_local = _is_loopback_url(fallback_url)
             require_provider_data_authorized(
                 fallback_route.provider_id, data_categories,
@@ -1240,7 +1275,12 @@ def validate_provider_configuration() -> None:
                     "deepseek-v4.1-flash"
                 )
                 fallback_url = validate_provider_base_url(
-                    get_base_url(fallback_route.base_url)
+                    get_base_url(fallback_route.base_url),
+                    allow_insecure_http=getattr(
+                        fallback_route,
+                        "allow_insecure_http",
+                        False,
+                    ),
                 )
                 fallback_is_local = _is_loopback_url(fallback_url)
                 require_provider_data_authorized(
@@ -1285,7 +1325,10 @@ def validate_provider_configuration() -> None:
 
 def _resolve_provider_route_identity(model_name: str):
     route = get_primary_provider_route(model_name)
-    base_url = validate_provider_base_url(get_base_url(route.base_url))
+    base_url = validate_provider_base_url(
+        get_base_url(route.base_url),
+        allow_insecure_http=getattr(route, "allow_insecure_http", False),
+    )
     parsed = urlsplit(base_url)
     port = parsed.port
     if (parsed.scheme.lower(), port) in {("http", 80), ("https", 443)}:
@@ -1390,7 +1433,11 @@ def validate_translation_rework_provider_configuration(
             )
 
 
-def validate_provider_base_url(base_url: str) -> str:
+def validate_provider_base_url(
+    base_url: str,
+    *,
+    allow_insecure_http: bool = False,
+) -> str:
     if not isinstance(base_url, str) or not base_url or any(
         character.isspace() for character in base_url
     ):
@@ -1408,7 +1455,12 @@ def validate_provider_base_url(base_url: str) -> str:
         raise ValueError("Provider credentials must use the API key setting, not the URL.")
     if parsed_url.query or parsed_url.fragment:
         raise ValueError("Provider base URL must not contain a query or fragment.")
-    if parsed_url.scheme == "http" and not _is_loopback_url(base_url):
+    if not isinstance(allow_insecure_http, bool):
+        raise ValueError("HTTP transport authorization must be boolean.")
+    if (
+        provider_url_requires_http_consent(base_url)
+        and not allow_insecure_http
+    ):
         raise ValueError("Non-loopback provider URLs must use HTTPS.")
     return base_url
 
@@ -1419,8 +1471,12 @@ def resolve_openai_client_settings(
     *,
     provider_id: Optional[str] = None,
     data_categories=None,
+    allow_insecure_http: bool = False,
 ) -> Tuple[str, str]:
-    resolved_base_url = validate_provider_base_url(get_base_url(base_url))
+    resolved_base_url = validate_provider_base_url(
+        get_base_url(base_url),
+        allow_insecure_http=allow_insecure_http,
+    )
     require_provider_data_authorized(
         provider_id,
         data_categories,
@@ -1441,12 +1497,14 @@ def get_openai_client(
     provider_id: Optional[str] = None,
     data_categories=None,
     max_retries: Optional[int] = None,
+    allow_insecure_http: bool = False,
 ) -> AsyncOpenAI:
     resolved_base_url, resolved_api_key = resolve_openai_client_settings(
         base_url,
         api_key,
         provider_id=provider_id,
         data_categories=data_categories,
+        allow_insecure_http=allow_insecure_http,
     )
     http_client = DefaultAsyncHttpxClient(
         timeout=Config.API_TIMEOUT,
@@ -1502,6 +1560,8 @@ class UnifiedAgent:
         client_options = {}
         if max_retries is not None:
             client_options["max_retries"] = max_retries
+        if getattr(route, "allow_insecure_http", False):
+            client_options["allow_insecure_http"] = True
         client = get_openai_client(
             route.base_url,
             api_key,
@@ -1553,7 +1613,10 @@ class UnifiedAgent:
 
     async def _call_jyqf(self, prompt: str, system_instr: str) -> Any:
         route = get_primary_provider_route("deepseek-v4.1-flash")
-        base_url = validate_provider_base_url(get_base_url(route.base_url))
+        base_url = validate_provider_base_url(
+            get_base_url(route.base_url),
+            allow_insecure_http=getattr(route, "allow_insecure_http", False),
+        )
         require_provider_data_authorized(
             route.provider_id,
             self.data_categories,
@@ -2328,7 +2391,7 @@ class TranslationPipeline:
         }
         
         annotator = UnifiedAgent(
-            Config.PROOFREAD_MODEL, # fast model
+            Config.ANNOTATION_MODEL or Config.PROOFREAD_MODEL,
             annotator_instr,
             response_schema=annotator_schema,
             static_context=static_context,
@@ -2602,8 +2665,11 @@ class TranslationPipeline:
                     }
                 }
                 self._active_refinement_stage = "reflection"
+                reflection_model = (
+                    Config.REFLECTION_MODEL or Config.INITIAL_MODEL
+                )
                 translator = UnifiedAgent(
-                    Config.INITIAL_MODEL,
+                    reflection_model,
                     translator_instr,
                     response_schema=translator_schema,
                     static_context=static_context,
@@ -2616,7 +2682,7 @@ class TranslationPipeline:
                         "paragraphs": input_data,
                         "critique": critique,
                     },
-                    model=Config.INITIAL_MODEL,
+                    model=reflection_model,
                     metadata={"attempt": attempt + 1},
                 )
                 try:
@@ -2966,7 +3032,7 @@ class TranslationPipeline:
             status="completed",
             input_value=raw_text,
             output_value=annotated_context,
-            model=Config.PROOFREAD_MODEL,
+            model=Config.ANNOTATION_MODEL or Config.PROOFREAD_MODEL,
         )
 
         print(f"[1/3] {spec.raw_file}: Initial translation...")
