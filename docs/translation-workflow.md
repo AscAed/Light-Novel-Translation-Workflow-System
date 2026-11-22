@@ -23,7 +23,7 @@
 | 3 | 文风润色 | 对校对译文进行中文风格调整 | `source_text`、`translation_text`、`book_knowledge` | `prompts/polisher_skill.md`；`STYLE_MODEL`；正式项目路径对响应契约/段落数据错误失败关闭，兼容路径仍回退至校对结果 |
 | 4 | 保存与学习 | 校验段落映射、文本非空及每段日文引号序列；提交前复读源文并在版本映射场景复核 manifest，再保存输出和 TM | 不调用 Provider | `pipeline.py::run_chapter`、`chapter_transaction.py`、`utils.py::require_aligned_paragraphs`；正式项目质量门禁异常发生在提交调用前，本章译文/TM 不写入；源文变化或格式门禁失败时也不写输出/TM。逐章恢复日志先记录预期结果，TM 更新采用候选状态并在原子写成功后切换进程内状态。重跑优先验证并恢复待处理日志；源文、输出或 TM 基线冲突时停止且不覆盖。源文复读与提交之间仍无并发写锁 |
 
-`STRICT_REFLECTION_MODE` 默认关闭；启用时，反思重译使用 `REFLECTION_MODEL`，未配置时回退 `INITIAL_MODEL`；它还会接收 `translation_text`，所需类别为三类全集，正式项目路径在现有反思预算耗尽后仍报告 `severe` 时阻断。代码中的当前两次重试上限是既有实现细节，不是已确认的终审返工策略。正式项目门禁不自动打开反思重译，避免未显式配置时增加模型请求和外发数据类别。API 池 v4 的标注/知识/初译职责需要 `source_text`、`book_knowledge`，校对/反思/润色/终审需要三类全集；共享 Provider 时按其已分配职责取授权并集。旧 v1–v3 profile 保留旧类别矩阵，显式升级才应用 v4 矩阵。启用 Gemini 回退时，对 Gemini 按实际阶段类别预检。`PROVIDER_DATA_POLICY` 仍默认拒绝未获准的远端数据。
+`STRICT_REFLECTION_MODE` 默认关闭；启用时，反思重译使用 `REFLECTION_MODEL`，未配置时回退 `INITIAL_MODEL`；它还会接收 `translation_text`，所需类别为三类全集，正式项目路径在现有反思预算耗尽后仍报告 `severe` 时阻断。代码中的当前两次重试上限是既有实现细节，不是已确认的终审返工策略。正式项目门禁不自动打开反思重译，避免未显式配置时增加模型请求和外发数据类别。当前 profile v5 保留 v4 的类别矩阵：标注/知识/初译职责需要 `source_text`、`book_knowledge`，校对/反思/润色/终审需要三类全集；高暴露请求还要按实际来源模型通过来源门禁。共享 Provider 时按已分配职责取类别授权并集。旧 v1–v4 profile 保留原结构，显式升级才写入来源字段；旧类别矩阵不会因读取而静默改变。启用 Gemini 回退时，对 Gemini 按实际阶段类别预检。`PROVIDER_DATA_POLICY` 仍默认拒绝未获准的远端数据。
 
 当前流程不是多 Agent 服务集群；各阶段在同一 Python 进程中顺序调用模型接口。
 

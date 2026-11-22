@@ -6,6 +6,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from api_pool import model_origin_class_for_provider
 from embedding_provider import (
     embedding_identity_for_vector,
     generate_embeddings,
@@ -15,6 +16,12 @@ from embedding_provider import (
 
 class EmbeddingProviderTests(unittest.TestCase):
     def setUp(self):
+        origin_patch = patch(
+            "api_pool.model_origin_class_for_provider",
+            return_value="overseas",
+        )
+        origin_patch.start()
+        self.addCleanup(origin_patch.stop)
         self.config = {
             "provider": "embed_primary",
             "protocol": "openai-compatible",
@@ -77,6 +84,58 @@ class EmbeddingProviderTests(unittest.TestCase):
                 "encoding_format": "float",
             },
         )
+
+    def test_v5_embedding_origin_metadata_survives_activation_and_authorization(self):
+        origin_fields = {
+            "model_origin_class": "overseas",
+            "model_producer": "Synthetic Provider",
+            "model_origin_evidence": "synthetic fixture",
+            "model_origin_verified_at": "2026-11-23",
+        }
+        config = {**self.config, **origin_fields}
+        client = MagicMock()
+        client.embeddings.create.return_value = SimpleNamespace(
+            data=[SimpleNamespace(index=0, embedding=[0.25, 0.75])]
+        )
+        environment = {
+            **self.environment,
+            "TRANSLATORAI_EMBEDDING_CONFIG": json.dumps(config),
+            "MOCK_SERVER_PORT": "",
+        }
+        with patch.dict(os.environ, environment), patch(
+            "api_pool.model_origin_class_for_provider",
+            wraps=model_origin_class_for_provider,
+        ) as origin_lookup, patch("openai.OpenAI", return_value=client):
+            vectors, identity = generate_embeddings(
+                ["synthetic source"],
+                provider_data_policy=self.policy,
+            )
+
+        self.assertEqual(vectors, [[0.25, 0.75]])
+        self.assertEqual(identity, embedding_identity_for_vector(vectors[0], config))
+        origin_lookup.assert_called_once_with("embed_primary", "embed-model-v2")
+
+    def test_embedding_origin_metadata_must_be_complete(self):
+        config = {
+            **self.config,
+            "model_origin_class": "overseas",
+        }
+        with patch.dict(
+            os.environ,
+            {
+                **self.environment,
+                "TRANSLATORAI_EMBEDDING_CONFIG": json.dumps(config),
+                "MOCK_SERVER_PORT": "",
+            },
+        ):
+            with self.assertRaisesRegex(
+                ValueError,
+                "Embedding provider configuration is invalid",
+            ):
+                generate_embeddings(
+                    ["synthetic source"],
+                    provider_data_policy=self.policy,
+                )
 
     def test_remote_http_embedding_requires_explicit_opt_in(self):
         config = {

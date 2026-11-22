@@ -2,9 +2,48 @@
 
 本页按当前状态优先记录；较早的日期条目是其记录时点的快照，不能覆盖本节。通用验证环境、命令及边界见[开发与验证](development.md)。
 
+## 2026-11-23 R6 模型来源绑定与策略解析复验
+
+- `已修复` 高暴露来源声明按实际 provider/model 组合绑定，不能由共享 provider ID 跨模型继承；direct registry、embedding 和 API pool 配置均对重复 JSON 键或无效组合失败关闭。Provider policy 键支持点号；字符串策略 JSON 的重复 provider 键及任何未知数据类别都被拒绝，包括 loopback 请求。Policy 键可表示 direct provider 名称，不与 API 池槽位标识共用完整格式约束。
+- `已验证` 定向 53 项通过；完整非 E2E 969 项运行、6 项平台能力跳过、0 失败；loopback mock E2E 7 项通过。命令、耗时及负向 fixture 边界见[开发记录](development.md#2026-11-23-r6-模型来源绑定与策略解析复验)。
+- `已验证` HTTP 不被一概禁用：用户可逐 endpoint 显式授权当前运行使用公网 HTTP；该确认不持久化，也不提供 TLS 机密性/完整性。实际服务商、隧道/TLS、安全处理和真实 endpoint 本轮未核验。
+- `未验证` 未运行真实 Provider/书籍试译、真实 tokenizer/context/费用校验或线上部署验收。依赖漏洞扫描未执行：本机未安装 `pip-audit`，且 requirements 未锁定版本；`pip check` 不是 CVE 扫描。没有读取私有配置、凭据、书籍内容或受保护 freshness JSON。
+
+## 2026-11-23 K5 可恢复候选执行接入
+
+- `已实现` 统一 CLI 新增 `/knowledge-generate`：先运行只读 bundle/tokenizer/budget 预检，展示模型声明、批次/调用上限、数据类别与候选目录，再单独确认 Provider 外发。bounded 脚本要求显式项目或 JSON 配置，并比对其来源根、AI 根、source manifest、实际 request model、预检 tokenizer digest 及 `Knowledge/Candidates/<run-id>` 路径。
+- `已实现` 全书/单话 bounded 抽取对每请求使用 create-only intent、经 schema/evidence/token-budget 校验后的 response checkpoint、请求级跨进程锁及 SDK `max_retries=0`。输入、bundle、model、tokenizer、预算、类别和输出目录身份不变时复用已完成请求；未知 intent 没有 checkpoint 时拒绝自动重发。草稿以原子 create-only 发布；恢复仅接受字节相同的既有草稿。
+- `已验证` 相关合成回归 `.venv\Scripts\python.exe -m unittest tests.test_knowledge_extraction_execution tests.test_knowledge_extraction_unit tests.test_translator_cli -q`：99 项运行、1 项平台能力跳过、0 失败。覆盖路径/模型错配、两段确认、固定 argv、并发互斥、已完成请求复用、未知结果不重发和现有抽取边界。没有真实 Provider 调用，也没有对用户书籍 bundle 运行 tokenizer 预检。
+- `已验证` 最新完整非 E2E 回归 960 项运行、6 项 Windows 能力跳过、0 失败；loopback mock E2E 7 项通过、退出码 0。具体命令、时长和预期负向 fixture 日志说明见[开发与验证](development.md#2026-11-23-k5-候选生成与请求恢复)。
+- `部分实现` 本节记录候选生成执行接入时的状态；逐证据审核执行入口已在下方新节接入。当前仍未执行真实 Provider 审核、处置未决决定或发布 bundle-bound reviewed 知识。未知 intent 暂无 CLI 裁决入口，需人工核对 Provider 侧状态；实际 endpoint/allowlist、模型兼容、tokenizer/context、费用和语义质量仍未验证。
+
+## 2026-11-23 K5 逐证据审核执行接入
+
+- `已实现` 新增 `/knowledge-review`，先运行只读 bundle/evidence/tokenizer/预算预检，再单独确认 Provider 外发；只输出审核状态、决定计数和报告路径。执行脚本要求显式 `--project` 或 `--config`，匹配配置 source root、AI root、source manifest、预检声明的实际 request model 和 `Knowledge/Candidates/<run-id>` 直接子目录。
+- `已实现` 审核沿用当前 `PROOFREAD_MODEL` route 与 `source_text`/`book_knowledge` 授权门禁，保留 route 的 HTTP opt-in，SDK 自动重试关闭。每 run 使用跨进程锁；每批调用前 create-only 写 intent，只有经过结构、证据引用和 token budget 校验的响应才成为 request-bound checkpoint。未知结果不自动重发；报告不自动发布 reviewed 知识，并保留 `independent_reviewer_established=false`。
+- `已验证` 定向 unittest `.venv\Scripts\python.exe -m unittest tests.test_knowledge_ai_review tests.test_knowledge_extraction_execution tests.test_translator_cli -q`：69 项运行、1 项 Windows 能力跳过、0 失败。覆盖 executor route/model/path 绑定、SDK `max_retries=0`、锁、checkpoint/intent 恢复及 CLI 双确认/取消。
+- `已验证` 标准完整非 E2E `.venv\Scripts\python.exe scripts\run_unit_tests.py`：965 项运行、6 项 Windows 能力跳过、0 失败（355.247 秒）。本次相关源码/测试 `py_compile`、`review_knowledge_candidates.py --help`、`run_translator.py --help` 通过；没有真实 Provider 调用、真实候选审核或私有配置读取。
+- `部分实现` 没有人工裁决未知 intent 的 CLI；Provider 侧状态须先由配置/运行负责人核对。真实 route/allowlist、匹配 tokenizer/context、调用与费用预算仍未核验；报告不证明 reviewer 独立、候选完整或知识语义正确，reviewed glossary/summary 发布及受控首话试译未完成。
+
+## 2026-11-23 R6 类别收紧续验
+
+- `已实现` 在保留现存脏工作树的前提下，API profile 已从职责拆分 v4 推进到 v5：生成模型槽位及 embedding 都要求显式生产方来源分类与证据字段；`source_text`、`translation_text`、`book_knowledge` 和组成未知的 `evaluation_samples` 按 high 门禁，只有显式 `overseas` 可调用，`domestic`/`unknown` fail closed，远端现有类别 allowlist 仍独立生效。源码与迁移边界见[模型/API 计划](model-provider-configuration-plan.md#2026-11-22-r6-来源分级门禁实施)。
+- `已验证` 模型来源门禁定向回归共 201 项通过（7.043 秒），覆盖 `(provider ID, request model ID)` 登记以及知识、metadata 和审核调用点传递实际模型 ID；完整非 E2E 为 952 项运行、6 项 Windows 能力跳过、0 失败（116.178 秒）；loopback mock E2E 7 项通过（226.122 秒，退出码 0）。相关 `compileall`、`pip check`、10 份 Markdown 相对链接目标检查和 `git diff --check` 通过。合成结果不证明真实配置已迁移、Provider 可用或译文质量合格。
+- `已验证` 当前 M0 metadata schema 的字段族已逐项审查：作品自由文本、标签、章节组标题和话标题都会作为 `source_text` 发送，均为 high；当前 low-exposure field whitelist 为空，新增字段默认 high。没有读取真实试点 metadata 值。字段依据见[模型/API 暴露盘点](model-provider-configuration-plan.md#当前-metadata-字段暴露盘点)。
+- `部分实现` R6 代码门禁已按模型级来源登记完成并复验，但实际 registry 值仍未由配置所有者提供；用户 profile v1–v4 兼容加载不自动标记或迁移，其高暴露调用继续按 unknown 拦截，实际 profile 来源核验/迁移未完成。`evaluation_samples` 没有生产调用点且数据组成未知，当前保守视为高暴露。没有来源证据的模型应保持 unknown。
+- `未验证` 当前私有 profile/凭据、真实 route/allowlist、模型生产方资料、TLS/传输路径、tokenizer/context、费用和真实翻译质量均未核验。direct-provider 登记与 v5 embedding runtime 兼容已完成本地代码及合成回归；下一步仍需配置所有者提供可审计的来源证据并核验/迁移实际 profile，之后再推进 K5 的真实 tokenizer/预算预检。本轮未发起外部服务请求。
+
+## 2026-11-22 当前提交复核
+
+- `已验证` 文档复核时分支为 `codex/translation-workflow-audit-20261117`，HEAD 为 `2f36fe47cbc366f97458a470499f426faf9bb3f1`，比对应本地远端跟踪分支领先一个提交；编辑前跟踪文件无未提交改动，已有未跟踪 freshness JSON 保留且未读取。后续工作须重新检查状态。
+- `部分实现` 路线图阶段 0–3 均有局部实现，阶段 4 为`计划`；阶段 5 的本地统一 CLI/TUI 已有实现，整体改为`部分实现`，不代表部署、全部功能接入或端到端验收完成。入口和未接入范围见[统一交互计划](unified-interactive-cli-plan.md#当前功能状态)及[路线图](roadmap.md#进度快照)。
+- `已实现` 根入口 `run_translator.py` 提供持续交互与 `/api` 向导入口；API 池支持独立的六项职责、可选终审和独立嵌入配置。向导、配置存储和运行时均校验 API 池标识；具体规则及本次定向验证见[开发记录](development.md#2026-11-22-当前提交的-cli-与-api-标识复核)。
+- `已验证` 本次复核针对当前提交运行 `tests.test_translator_cli` 与 `tests.test_api_pool`：88 项运行、1 项跳过、0 失败。下面的 940 项非 E2E 和 7 项 loopback mock E2E 是此前综合自检记录，本次没有重新执行全量或 E2E。
+- `未验证` 用户此前报告已通过向导保存 API 池和 Windows 凭据；本次未读取私有 profile 或凭据，也未连接真实 Provider、核实模型/tokenizer/实际费用或评估翻译质量。来源结构审批不等于全书知识语义审核；真实试译仍依赖当前来源、知识、路由、授权及预算条件。
+
 ## 2026-11-22 当前自检收尾
 
-- `已验证` 当前工作树全量非 E2E 940 项通过、6 项 Windows 能力跳过；loopback mock E2E 7 项通过；`compileall`、`pip check`、`git diff --check` 通过。负向 fixture 的 content-filter、段落错配、模拟磁盘满和 CLI 参数错误日志不代表失败。
+- `已验证` 此前综合自检的工作树全量非 E2E 运行 940 项、6 项 Windows 能力跳过、0 失败；loopback mock E2E 7 项通过；`compileall`、`pip check`、`git diff --check` 通过。负向 fixture 的 content-filter、段落错配、模拟磁盘满和 CLI 参数错误日志不代表失败。本次文档复核未重跑这些检查。
 - `已实现` 公网 HTTP 默认拒绝；API/embedding 配置向导按 endpoint 要求当前进程内的显式 `yes`，profile 不记录同意位，下一次运行重新确认。HTTP 仍不提供 TLS 机密性或完整性。
 - `未验证` 当前私有 API profile/Credential Manager 内容、真实 endpoint/模型/tokenizer/context/费用、Provider 连通性、人工语义质量、Ubuntu TUI、窄终端视觉、部署和 PR CI。
 
@@ -41,7 +80,7 @@
 ## 2026-11-22 当前路线图复核基线
 
 - `已验证` 该只读基线快照的 checkout 为分支 `codex/translation-workflow-audit-20261117`、HEAD `352d1e5cea3280ac60641f08590e2ef3acda07c1`；当时跟踪文件无未提交改动，唯一未跟踪项是此前已记录的受保护 JSON。本节描述的是本轮实现前快照；当前工作树状态见本页顶部续接节。
-- `部分实现` 按[路线图进度快照](roadmap.md#进度快照)，阶段 0–3 均有局部实现但未整体验收；阶段 4–5 仍为`计划`。来源采集、版本化双版本、知识候选、翻译草稿及审核发布等局部能力，不代表完整端到端流程已通过。
+- `部分实现` 该快照时阶段 0–3 均有局部实现但未整体验收，阶段 4–5 当时为`计划`。当前阶段状态见[路线图进度快照](roadmap.md#进度快照)；来源采集、版本化双版本、知识候选、翻译草稿及审核发布等局部能力，不代表完整端到端流程已通过。
 - `部分实现` 该只读快照中的统一入口 `run_translator.py` 已接入 API 向导、本地 profile 存在性检查、来源 manifest/AI/人读版只读校验、K5 全书知识预算预检、帮助和退出；知识候选与审核、翻译、审阅发布、TM/EPUB 表单和动作在该快照时仍未接入，跨平台与完整 TUI 验收未通过。后续新增的菜单动作与会话路径上下文见本页顶部续接节。来源校验不会联网或写文件；知识预算预检仅在用户明确输入所有路径/预算并确认后读取本地 AI bundle，不读取凭据、不调用 Provider、不写候选。详见[统一 CLI 计划](unified-interactive-cli-plan.md#2026-11-22-首批入口实施记录)。
 - `部分实现` K5 当前已完成 88 话映射、来源 lineage、AI/人读字节与 profile 的结构审阅并有匹配回执；但没有当前 bundle 绑定的 reviewed 全书知识、正式翻译 run 或真实译文。下一步及其前置条件见本页[K5 输入复核](#2026-11-22-k5-输入复核与当前阻塞)。
 - `部分实现` 元数据 M0 已实现；M1–M4 已有候选执行、人工语义检查、create-only 批准 artifact 和 EPUB 标题消费等局部实现及合成验证。没有真实试点元数据译文/批准 artifact；Notion/UI 消费未接入。细节见[元数据翻译基线](#2026-11-22-元数据翻译-m0m4-基线与-m1-执行器)。

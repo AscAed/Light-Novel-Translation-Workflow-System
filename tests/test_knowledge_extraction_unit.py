@@ -9,6 +9,7 @@ from contextlib import ExitStack, redirect_stderr
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
+from argparse import Namespace
 
 from pipeline import Config
 from scripts import auto_extract_knowledge
@@ -38,6 +39,12 @@ class CharacterTokenizer:
 
 class TestKnowledgeExtractionUnit(unittest.TestCase):
     def setUp(self):
+        origin_patch = patch(
+            "api_pool.model_origin_class_for_provider",
+            return_value="overseas",
+        )
+        origin_patch.start()
+        self.addCleanup(origin_patch.stop)
         self.temp_dir = tempfile.TemporaryDirectory()
         self.root = Path(self.temp_dir.name)
         self.raw_dir = self.root / "raw"
@@ -713,22 +720,22 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
                 **self.full_book_budget,
             )
             asyncio.run(extraction)
-            with self.assertRaises(FileExistsError):
-                asyncio.run(
-                    auto_extract_knowledge.extract_knowledge(
-                        str(source_root),
-                        str(self.output_dir),
-                        chapter_position=2,
-                        require_book_bundle=True,
-                        max_input_characters=10000,
-                        catalog_relative_path="catalog.json",
-                        checkpoint_relative_path="checkpoint.json",
-                        bundle_set_relative_path="bundle-set.json",
-                        ai_book_bundle_path="collections/ai/book.json",
-                        human_root=str(self.root / "human"),
-                        **self.full_book_budget,
-                    )
+            asyncio.run(
+                auto_extract_knowledge.extract_knowledge(
+                    str(source_root),
+                    str(self.output_dir),
+                    chapter_position=2,
+                    require_book_bundle=True,
+                    max_input_characters=10000,
+                    catalog_relative_path="catalog.json",
+                    checkpoint_relative_path="checkpoint.json",
+                    bundle_set_relative_path="bundle-set.json",
+                    ai_book_bundle_path="collections/ai/book.json",
+                    human_root=str(self.root / "human"),
+                    **self.full_book_budget,
                 )
+            )
+            self.assertEqual(client.chat.completions.create.await_count, 1)
             bundle_loader.return_value = {
                 **bundle,
                 "bundle_set_sha256": "e" * 64,
@@ -774,7 +781,7 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
         )
         self.assertEqual(client.chat.completions.create.await_count, 2)
         self.assertEqual(bundle_loader.call_count, 3)
-        self.assertEqual(client_factory.call_count, 2)
+        self.assertEqual(client_factory.call_count, 3)
         source_reader.assert_not_called()
         self.assertEqual(
             provenance["input_coverage"]["scope"], "selected_chapter"
@@ -967,6 +974,7 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
             None,
             provider_id="deepseek",
             data_categories={"source_text"},
+            model_id="deepseek-v4-flash",
         )
         client.chat.completions.create.assert_awaited_once()
 
@@ -1646,7 +1654,16 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
                 )
 
         self.assertGreaterEqual(extraction_count, 2)
-        self.assertFalse(self.output_dir.exists())
+        self.assertFalse(
+            (self.output_dir / "Glossary_draft.json").exists()
+        )
+        self.assertFalse(
+            (self.output_dir / "KNOWLEDGE_PROVENANCE_draft.json").exists()
+        )
+        self.assertTrue((self.output_dir / "run.json").is_file())
+        self.assertTrue(
+            list(self.output_dir.glob("synthesis-*.intent.json"))
+        )
 
     def test_full_book_synthesis_preserves_glossary_source_terms(self):
         paragraphs = [
@@ -2003,7 +2020,46 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
                 )
 
         self.assertGreater(client.chat.completions.create.await_count, 1)
-        self.assertFalse(self.output_dir.exists())
+        self.assertFalse(
+            (self.output_dir / "Glossary_draft.json").exists()
+        )
+        self.assertTrue((self.output_dir / "run.json").is_file())
+        self.assertEqual(
+            len(list(self.output_dir.glob("*.checkpoint.json"))),
+            1,
+        )
+        self.assertEqual(len(list(self.output_dir.glob("*.intent.json"))), 2)
+        retry_client = make_client("{}")
+        with (
+            patch(
+                "scripts.auto_extract_knowledge.get_openai_client",
+                return_value=retry_client,
+            ),
+            self.assertRaisesRegex(ValueError, "automatic resend is refused"),
+        ):
+            asyncio.run(
+                auto_extract_knowledge.extract_knowledge(
+                    str(self.raw_dir),
+                    str(self.output_dir),
+                    full_book=True,
+                    require_book_bundle=True,
+                    max_input_characters=10000,
+                    catalog_relative_path="catalog.json",
+                    checkpoint_relative_path="checkpoint.json",
+                    bundle_set_relative_path="bundle-set.json",
+                    ai_book_bundle_path="collections/ai/book.json",
+                    human_root=str(self.root / "human"),
+                    **{
+                        **self.full_book_budget,
+                        "context_window_tokens": 1700,
+                        "max_output_tokens": 200,
+                        "safety_margin_tokens": 100,
+                        "message_overhead_tokens": 100,
+                        "max_provider_calls": 5,
+                    },
+                )
+            )
+        self.assertEqual(retry_client.chat.completions.create.await_count, 0)
 
     def test_extraction_uses_the_configured_model_provider_route(self):
         routes = (
@@ -2058,6 +2114,7 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
                     f"synthetic-{provider_id}-key",
                     provider_id=provider_id,
                     data_categories={"source_text"},
+                    model_id=model,
                 )
                 self.assertEqual(
                     client.chat.completions.create.call_args.kwargs["model"],
@@ -2383,3 +2440,60 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
         self.assertEqual(raised.exception.code, 1)
         self.assertIn("exceeds the configured source read limit", stderr.getvalue())
         self.assertNotIn("SYNTHETIC_PRIVATE_CHAPTER_NAME", stderr.getvalue())
+
+    def test_bounded_cli_bindings_match_selected_project_and_preflight(self):
+        workspace = self.root / "project"
+        source_root = workspace / "SourceArchive"
+        ai_root = workspace / "RAWs_AI"
+        knowledge_root = workspace / "Knowledge"
+        candidate_dir = knowledge_root / "Candidates" / "k5-run"
+        args = Namespace(
+            project="synthetic-project",
+            config=None,
+            candidate_dir=str(candidate_dir),
+            expected_source_root=str(source_root),
+            expected_ai_root=str(ai_root),
+            expected_manifest="source_manifest.json",
+            expected_model_id="request-model",
+            expected_tokenizer_sha256="a" * 64,
+            source_manifest="source_manifest.json",
+        )
+        patches = (
+            patch.object(Config, "WORKSPACE_DIR", str(workspace)),
+            patch.object(Config, "RAW_DIR", str(source_root)),
+            patch.object(Config, "AI_EDITION_ROOT", str(ai_root)),
+            patch.object(Config, "SOURCE_MANIFEST_PATH", "source_manifest.json"),
+            patch.object(Config, "KNOWLEDGE_MODEL", "configured-model"),
+            patch(
+                "scripts.auto_extract_knowledge.get_primary_provider_route",
+                return_value=SimpleNamespace(request_model="request-model"),
+            ),
+        )
+        with ExitStack() as stack:
+            for item in patches:
+                stack.enter_context(item)
+            result = auto_extract_knowledge._validate_bounded_cli_bindings(args)
+            self.assertEqual(result, str(candidate_dir.resolve(strict=False)))
+
+            args.expected_ai_root = str(workspace / "changed-ai-root")
+            with self.assertRaisesRegex(ValueError, "AI root differs"):
+                auto_extract_knowledge._validate_bounded_cli_bindings(args)
+
+    def test_bounded_cli_requires_project_and_preflight_identity_before_extraction(self):
+        stderr = io.StringIO()
+        with (
+            patch("scripts.auto_extract_knowledge.Config.load_config") as load_config,
+            patch(
+                "scripts.auto_extract_knowledge.extract_knowledge",
+                new_callable=AsyncMock,
+            ) as extract,
+            patch("sys.argv", ["auto_extract_knowledge.py", "--full-book"]),
+            redirect_stderr(stderr),
+        ):
+            with self.assertRaises(SystemExit) as raised:
+                auto_extract_knowledge.main()
+
+        self.assertEqual(raised.exception.code, 1)
+        self.assertIn("ValueError", stderr.getvalue())
+        load_config.assert_called_once_with(project=None, config_file=None)
+        extract.assert_not_awaited()

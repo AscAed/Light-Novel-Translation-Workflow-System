@@ -1243,6 +1243,7 @@ def validate_provider_configuration() -> None:
             route.provider_id,
             data_categories,
             Config.PROVIDER_DATA_POLICY,
+            model_id=getattr(route, "request_model", None) or model,
             endpoint_is_local=endpoint_is_local,
         )
         if not endpoint_is_local:
@@ -1264,7 +1265,12 @@ def validate_provider_configuration() -> None:
             fallback_is_local = _is_loopback_url(fallback_url)
             require_provider_data_authorized(
                 fallback_route.provider_id, data_categories,
-                Config.PROVIDER_DATA_POLICY, endpoint_is_local=fallback_is_local,
+                Config.PROVIDER_DATA_POLICY,
+                model_id=(
+                    getattr(fallback_route, "request_model", None)
+                    or pool_fallback
+                ),
+                endpoint_is_local=fallback_is_local,
             )
             if not fallback_is_local:
                 required_keys.add(fallback_route.api_key_env)
@@ -1287,6 +1293,10 @@ def validate_provider_configuration() -> None:
                     fallback_route.provider_id,
                     data_categories,
                     Config.PROVIDER_DATA_POLICY,
+                    model_id=(
+                        getattr(fallback_route, "request_model", None)
+                        or "deepseek-v4.1-flash"
+                    ),
                     endpoint_is_local=fallback_is_local,
                 )
                 if not fallback_is_local:
@@ -1304,6 +1314,7 @@ def validate_provider_configuration() -> None:
                 "gemini",
                 data_categories,
                 Config.PROVIDER_DATA_POLICY,
+                model_id="gemini-3.1-flash-lite",
             )
             required_keys.add("GEMINI_API_KEY")
     if Config.JYQF_FALLBACK_ENABLED and not has_jojo_stage:
@@ -1380,6 +1391,7 @@ def validate_final_review_provider_configuration(
         reviewer.provider_id,
         FULL_TRANSLATION_CATEGORIES,
         Config.PROVIDER_DATA_POLICY,
+        model_id=getattr(reviewer, "request_model", None) or model,
         endpoint_is_local=reviewer_is_local,
     )
     required_keys = set()
@@ -1425,6 +1437,7 @@ def validate_translation_rework_provider_configuration(
             rework_route.provider_id,
             ("source_text", "translation_text"),
             Config.PROVIDER_DATA_POLICY,
+            model_id=getattr(rework_route, "request_model", None) or model,
             endpoint_is_local=endpoint_is_local,
         )
         if not endpoint_is_local and not get_api_key(rework_route.api_key_env):
@@ -1471,6 +1484,7 @@ def resolve_openai_client_settings(
     *,
     provider_id: Optional[str] = None,
     data_categories=None,
+    model_id: Optional[str] = None,
     allow_insecure_http: bool = False,
 ) -> Tuple[str, str]:
     resolved_base_url = validate_provider_base_url(
@@ -1481,6 +1495,7 @@ def resolve_openai_client_settings(
         provider_id,
         data_categories,
         Config.PROVIDER_DATA_POLICY,
+        model_id=model_id,
         endpoint_is_local=_is_loopback_url(resolved_base_url),
     )
     if not api_key:
@@ -1496,6 +1511,7 @@ def get_openai_client(
     *,
     provider_id: Optional[str] = None,
     data_categories=None,
+    model_id: Optional[str] = None,
     max_retries: Optional[int] = None,
     allow_insecure_http: bool = False,
 ) -> AsyncOpenAI:
@@ -1504,6 +1520,7 @@ def get_openai_client(
         api_key,
         provider_id=provider_id,
         data_categories=data_categories,
+        model_id=model_id,
         allow_insecure_http=allow_insecure_http,
     )
     http_client = DefaultAsyncHttpxClient(
@@ -1567,6 +1584,7 @@ class UnifiedAgent:
             api_key,
             provider_id=route.provider_id,
             data_categories=self.data_categories,
+            model_id=request_model,
             **client_options,
         )
         messages = [
@@ -1621,6 +1639,7 @@ class UnifiedAgent:
             route.provider_id,
             self.data_categories,
             Config.PROVIDER_DATA_POLICY,
+            model_id=route.request_model or "deepseek-v4.1-flash",
             endpoint_is_local=_is_loopback_url(base_url),
         )
         return await self._call_primary(
@@ -1636,6 +1655,7 @@ class UnifiedAgent:
             "gemini",
             self.data_categories,
             Config.PROVIDER_DATA_POLICY,
+            model_id="gemini-3.1-flash-lite",
         )
         from google import genai
         from google.genai import types

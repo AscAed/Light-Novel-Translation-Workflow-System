@@ -1,5 +1,54 @@
 # 统一 CLI 检查点
 
+## 2026-11-23 当前续接：K5 逐证据审核执行
+
+- 本任务已读取三份引用会话，并以当前代码、测试和工作树核对后续方案；不要把历史快照里的“知识审核未接入”继续当作当前代码状态。
+- 当前 checkout：分支 `codex/translation-workflow-audit-20261117`、HEAD `2f36fe47cbc366f97458a470499f426faf9bb3f1`、本地领先 origin 1 个提交。工作树现有 34 个 tracked 文件修改；另有受保护未跟踪 `downstream_freshness_ai_index_refreshed_2026-11-17.json`（未读取/修改/清理）、既有 `tests/run_aligner.py` 和本轮新文件 `knowledge_extraction_execution.py`、`tests/test_knowledge_extraction_execution.py`。未暂存或提交；续接时重新检查 `git status --short --branch`。
+- `已实现` `/knowledge-review` 连接现有审核预检与显式 Provider 执行：先运行只读 bundle/evidence/tokenizer/budget 预检，再单独确认外发；执行 argv 固定、`shell=False`。执行要求 `--project` 或 `--config`，绑定配置 source/AI roots、source manifest、实际 request model 和 `Knowledge/Candidates/<run-id>` 直接子目录。使用既有 `PROOFREAD_MODEL` route、`source_text`/`book_knowledge` 授权检查、HTTP opt-in 与 SDK `max_retries=0`。
+- `已实现` 每个 review run 持有跨进程锁；每个请求先原子 create-only 保存 `sent_unknown` intent，验证响应决定、证据引用和 token budget 后保存 request-digest checkpoint。匹配 checkpoint 恢复复用；只有 intent 没有 checkpoint 时拒绝自动重发。审核报告不含来源正文、不自动发布，并标记 reviewer 独立性和候选完整性未建立。
+- `已验证` 定向命令：`.venv\Scripts\python.exe -m unittest tests.test_knowledge_ai_review tests.test_knowledge_extraction_execution tests.test_translator_cli -q`，69 项运行、1 项 Windows 能力跳过、0 失败。完整 `.venv\Scripts\python.exe scripts\run_unit_tests.py`，965 项运行、6 项 Windows 能力跳过、0 失败（355.247 秒）。相关 `py_compile`、审核脚本和统一入口 `--help`、实际 line-mode `/help`/`/quit`、`pip check` 均通过；没有真实 Provider 请求或读取私有配置。
+- `部分实现` 本地 K5 生成和审核执行入口已接线；真实 tokenizer/model/context、活动 route/allowlist、调用/费用预算仍待配置所有者核实。未知 intent 没有人工裁决 CLI，先核对 Provider 侧请求状态，保留 candidate 目录。审核不会认证审核者/独立性，亦不证明候选完整或语义正确。逐项处置、reviewed glossary/summary 发布和受控首话真实试译仍待完成。
+- 下一步：由配置所有者提供不含密钥的实际 request model、匹配 tokenizer 来源/路径、context 与 token/call/费用上限，核对活动 route、模型来源资格和两个数据类别 allowlist；之后先跑只读 `/knowledge-review` 预检，只有得到单独确认才可触发实际审核。对已存在 `sent_unknown` intent，必须先人工查询 Provider 侧状态；不要删除 intent、改写 run identity 或自动换 run 重发。入口：`.venv\Scripts\python.exe run_translator.py`，命令 `/knowledge-review`。
+
+## 2026-11-23 当前续接：K5 候选生成与请求恢复
+
+- checkout `codex/translation-workflow-audit-20261117`、HEAD `2f36fe47cbc366f97458a470499f426faf9bb3f1`。工作区保留既有 dirty changes 和未跟踪 `tests/run_aligner.py`；受保护 `downstream_freshness_ai_index_refreshed_2026-11-17.json` 未读取、修改或清理。本任务未暂存或提交。
+- `已实现` 统一 CLI `/knowledge-generate` 先以只读脚本验证 bundle/tokenizer/budget，再给出批次数、模型声明、候选目录和外发类别，并单独确认 Provider 执行。bounded 执行入口要求显式 `--project` 或 `--config`，核对 source root、AI root、manifest、实际 request model、预检 tokenizer SHA 和 `Knowledge/Candidates/<run-id>` 路径。
+- `已实现` `knowledge_extraction_execution.py` 对 full-book/chapter-local 每请求使用 intent/checkpoint、原子 create-only 状态和跨进程锁；模型响应经现有领域验证及 token budget 检查后才持久化。SDK `max_retries=0`；未知 intent 没有 checkpoint 时拒绝重发；已完成且请求摘要一致的响应可复用。草稿字节一致时支持恢复发布。
+- `已验证` `.venv\Scripts\python.exe -m unittest tests.test_knowledge_extraction_execution tests.test_knowledge_extraction_unit tests.test_translator_cli -q`：99 项运行、1 项 Windows 能力跳过、0 失败。相关 `py_compile` 通过。全是合成响应/mock subprocess，没有读取真实 tokenizer、私有配置/凭据或书籍正文，没有 Provider/外网请求。
+- `已验证` 最新工作树完整非 E2E 回归 `.venv\Scripts\python.exe scripts\run_unit_tests.py`：960 项运行、6 项 Windows 能力跳过、0 失败（154.080 秒）；`.venv\Scripts\python.exe tests\run_tests.py`：loopback mock E2E 7 项通过、退出码 0（243.021 秒）。两个入口 `--help`、相关源码/测试 `py_compile`、`pip check` 与 `git diff --check` 通过。E2E 负向 fixture 的 content-filter/段落契约日志是预期输出，不代表真实服务调用。
+- `部分实现` 尚未运行真实 K5 预检/外发；模型匹配 tokenizer/context、费用上限、活动 route/allowlist 与 Provider 能力须由配置所有者核验。全书候选尚未经过逐证据审核、未决升级或发布为当前 bundle-bound reviewed 知识。未知 intent 暂无人工裁决命令；先保留目录并人工核对 Provider 侧状态。真实试译、知识语义质量、Ubuntu/窄终端和部署均未验收。
+- 之后人工可用 `.venv\Scripts\python.exe run_translator.py` 进入 `/knowledge-generate`。真实 Provider 阶段仅在配置所有者核实匹配 tokenizer/context、预算和活动 route/allowlist 后，并由操作者单独确认外发时继续；未知 intent 先核对 Provider 侧状态，不要删除记录或更换 run 身份重发。逐证据审核、未决项处置、reviewed 知识发布和受控首话试译仍待完成。
+
+## 2026-11-23 当前续接：模型级来源登记与完整回归
+
+- checkout 为 `codex/translation-workflow-audit-20261117`，HEAD `2f36fe47cbc366f97458a470499f426faf9bb3f1`；工作区有本任务及此前的未提交修改，没有暂存或提交。受保护未跟踪 `downstream_freshness_ai_index_refreshed_2026-11-17.json` 保持未读取、未修改；未跟踪 `tests/run_aligner.py` 保留。
+- `已实现` legacy direct-provider 来源登记使用 `(provider ID, request model ID)` 两级映射。授权门禁接收实际发出的模型 ID；共享 provider endpoint 的不同模型不能共用来源标签。API pool 槽位和已绑定 embedding 的显式来源仍优先；v5 embedding runtime 附带的来源字段由 embedding parser 校验后参与同一来源/category 双门禁。
+- `已验证` 定向回归 `.venv\Scripts\python.exe -m unittest --buffer tests.test_api_pool tests.test_embedding_provider_unit tests.test_pipeline_contracts.TestProviderDataPolicy tests.test_pipeline_contracts.TestProviderRouting tests.test_knowledge_extraction_unit tests.test_metadata_translation tests.test_knowledge_ai_review -q`：201 项通过（7.043 秒）。完整非 E2E `.venv\Scripts\python.exe scripts\run_unit_tests.py` 退出码 0；同集合缓冲复核为 952 项运行、6 项 Windows 能力跳过、0 失败（116.178 秒）。`.venv\Scripts\python.exe tests\run_tests.py tests.test_e2e --buffer -q`：loopback mock E2E 7 项通过（226.122 秒，退出码 0）。相关源码/脚本/测试 `compileall`、`pip check` 与 `git diff --check` 通过。
+- 本次定向测试先发现知识抽取测试仍按旧 client 调用契约断言；测试已补充实际模型 ID，之后定向及完整测试均通过。没有为测试放宽来源门禁。负向 E2E 日志由预期 mock fixture 产生。
+- `已验证` 本节记录的是 K5 候选执行接线前的状态快照：CLI 当时只传到只读预检，抽取器从 `Config` 取路径且没有持久请求检查点。该缺口已由上方 `2026-11-23 当前续接：K5 候选生成与请求恢复` 处理。
+- `已验证` 全书抽取器没有跨请求持久检查点；批次结果在进程内存中累积，所有生成/综合完成后才写三份草稿。OpenAI 客户端调用未显式传 `max_retries`，本机 SDK 默认值为 2；超时可能导致同一请求重试，整次重跑也会重新发送已成功批次。执行入口接入前须实现并发锁、请求前 intent、逐批响应检查点和 `unknown` 结果禁止重发；现有只读预算预检可继续使用。上述结论来自源码和本机 SDK 签名检查，没有读取配置或发起 Provider 请求。
+- `未验证` 没有读取 `.env`、API profile、Credential Manager、书籍正文或受保护 JSON；没有真实 Provider 请求。配置所有者仍需为实际模型提供可审计生产方来源证据，并核验/显式迁移本地 v1–v4 profile。活动 endpoint、allowlist、TLS/HTTP 选择、模型兼容、tokenizer/context、调用及费用预算和真实译文质量未知。
+- 本节记录形成时，R6 的本地代码、契约测试和回归已完成；后续 K5 本地候选执行增量见本文件顶部。真实预检仍须先取得与实际 model ID 匹配的 tokenizer、context/output/message/safety/call 上限和费用预算，并由配置所有者本机核验活动 route 与 allowlist。缺任一项时停在只读/合成阶段。真实 Provider 试点及项目端到端验收尚未完成。
+- 复验命令：`.venv\Scripts\python.exe scripts\run_unit_tests.py`；`.venv\Scripts\python.exe tests\run_tests.py`。
+
+## 2026-11-23 续接：R6 未分类数据类别门禁
+
+- 当前工作分支：`codex/translation-workflow-audit-20261117`，HEAD 仍为 `2f36fe47cbc366f97458a470499f426faf9bb3f1`；本轮代码/测试/文档修改尚未提交。继续保留原有文档 dirty changes 和受保护未跟踪 `downstream_freshness_ai_index_refreshed_2026-11-17.json`；该 JSON 未读取、修改或清理。
+- 新增 `evaluation_samples` 高暴露默认：类别存在，但无生产调用点、样本组成和脱敏状态未定义；unknown/domestic 即使有类别 grant 或 loopback endpoint 也拒绝，显式 overseas 且授权后可通过。本续接后的当前工作树全量非 E2E runner 为 950 项运行、6 项 Windows 能力跳过、0 失败（127.065 秒）；loopback mock E2E 为 7 项通过（235.338 秒，退出码 0）。
+- 当前字段盘点：M0 metadata schema 中 `work.title/catchphrase/introduction/genre`、`work.tags.*`、`chapter.*.title`、`episode.*.title` 都是自由文本，按 `source_text` 发送；逐项分类均为 high，low whitelist 为空。没有读取真实 metadata 值。新字段默认 high；未来只有稳定 field ID、有验证的值约束/脱敏规则和测试后，才讨论降级。详见[模型/API 字段盘点](../model-provider-configuration-plan.md#当前-metadata-字段暴露盘点)。
+- `已实现` legacy direct-provider 可通过 `TRANSLATORAI_MODEL_ORIGINS` 按 `(provider ID, request model ID)` 显式登记来源证据；未登记组合仍为 unknown，profile 不会自动迁移。请求模型 ID 会贯穿 pipeline、知识和 metadata 的 OpenAI-compatible client gate；v5 embedding 的来源字段可随 runtime JSON 通过配置解析与请求授权检查，不完整字段失败关闭。接口和格式见[模型/API 方案](../model-provider-configuration-plan.md#legacy-direct-provider-来源登记)。
+- `已验证` `.venv\Scripts\python.exe -m unittest tests.test_api_pool tests.test_embedding_provider_unit tests.test_pipeline_contracts.TestProviderDataPolicy -q`：60 项通过（最终复验 2.287 秒）。测试使用合成来源和 mock embedding，不读 `.env`、profile 或凭据。
+- `已验证` `.venv\Scripts\python.exe -m compileall -q api_pool.py embedding_provider.py tests\test_api_pool.py tests\test_embedding_provider_unit.py`、`.venv\Scripts\python.exe -m pip check`、`git diff --check` 和 5 份修改 Markdown 的本地链接目标检查通过。loopback E2E 的 content-filter/段落错配日志来自预期负向 fixture；未连接真实 Provider。
+- 下一步：实际来源证据仍须配置所有者核验并写入 registry/profile；旧 profile 的显式 v5 迁移与本地 endpoint/allowlist 继续未验证。R6 代码入口及本地回归已完成，按依赖推进 K5 tokenizer/context/预算预检。不得推断模型生产方或读取本机私有 profile。
+- R6 当前实现：API profile 升至 v5，生成池与 embedding 记录 `model_origin_class`、生产方、证据和核验日期；高暴露类别仅允许 `overseas`，来源 unknown/domestic/缺失均 fail closed，随后照常检查 Provider category allowlist。local endpoint 也不豁免来源门禁。
+- R6 分类增量历史检查点：`evaluation_samples` 没有生产调用点，且其样本组成/脱敏状态未定义；按路线图未知暴露 fail closed 原则将它归为高暴露，unknown/domestic 即使类别已授权、或使用 loopback 也会拒绝。该前序增量定向回归 195 项通过，metadata route 来源门禁测试 1 项通过，全量非 E2E 946 项运行、6 项跳过；最新总量以本续接的 950 项及 7 项 E2E 记录为准。
+- 兼容和迁移：旧 v1–v4 `load_profile` 结果保持旧结构；v1–v3 显式职责拆分直达 v5，v4 可单独显式升级来源。迁移备份不含 Key，原凭据引用保持有效。仍未读取或迁移本机私有 profile。legacy direct-provider/env route 未登记来源时归为 unknown，不能发送高暴露文本；registry 不依据 Provider alias/URL 猜来源。
+- 本轮修改还包括 E2E 合成来源适配器 `tests/run_pipeline.py`、`tests/run_aligner.py` 与 `tests/test_e2e.py`；生产代码未为通过测试而放宽门禁。完整续验见[2026-11-23 开发记录](../development.md#2026-11-23-r6-legacy-provider-来源登记与-embedding-runtime-修复)；本次 runner 覆盖全部非 E2E 测试和 7 项 loopback mock E2E，负向 fixture 日志属于预期测试输出。
+- 静态检索确认当前 pipeline、embedding 与 metadata Provider 请求出口均经过统一授权门禁；当前 metadata 字段族已全列为 high、low whitelist 为空。未读取用户 profile、凭据或书籍正文，没有 Provider 外发。
+- 下一步：如需将 metadata 字段降级为 low，先由配置所有者批准精确 field ID、内容约束和脱敏/验收标准，再实现白名单门禁；否则保持现状 high。legacy direct-provider 配置入口已实现，仍待配置所有者提供来源证据；profile 核验/迁移同样由配置所有者在本机完成。之后再推进 K5 tokenizer/context/预算输入。不得读取用户 profile 或书籍正文，不得外发内容。当前本地测试可复跑：`.venv\Scripts\python.exe scripts\run_unit_tests.py`，`.venv\Scripts\python.exe tests\run_tests.py`。
+- 已知阻塞：实际模型来源必须由配置所有者提供可审计依据；用户本地 profile、当前 endpoint/allowlist、tokenizer/context、费用预算、真实服务兼容和 Ubuntu TUI 仍未验证。没有新的决策输入要求，本阶段可继续本地合成实施。
+
 ## 目标与依据
 
 继续实施本地统一翻译入口和 API 配置职责拆分。须结合以下已读取资料和当前源码判断，不把旧计划视为现状：
@@ -95,8 +144,8 @@
 ## 续接顺序
 
 1. profile v4 的 API 池、流水线、知识抽取定向测试，完整 878 项非 E2E、7 项 loopback mock E2E、依赖/编译检查均已完成并记录；代码变化后再按影响范围重跑。
-2. 继续统一 CLI：来源/edition、翻译计划审批材料、逐话审核表准备、人工审核结论录入和现有单话 create-only 发布器、K5 预算预检、知识/TM provenance 检查及会话内 `/project` 上下文已接入。AI reviewer/rework 和 Provider 翻译仍需授权、预算与数据政策门槛；路径上下文仅保留到本进程退出，不写跨会话设置。
-3. K5 需要配置所有者提供与模型匹配的 tokenizer 路径/来源、context/output/message/safety/call 上限和费用预算，并在本机确认活动 route 与 allowlist；这些非秘密输入齐备后运行 `scripts/plan_knowledge_extraction.py`。目前没有 bundle-bound reviewed 全书知识或正式翻译 run。
+2. 统一 CLI 已接入 K5 `/knowledge-generate` 路径绑定、双确认和请求账本；本地合成回归结果见本文件顶部。AI reviewer/rework、Provider 翻译、正式知识审核/发布仍未接入；路径上下文仅保留至本进程退出。
+3. K5 真实执行需要配置所有者提供与实际 request model 匹配的 tokenizer 路径/来源、context/output/message/safety/call 上限和费用预算，并在本机确认活动 route 与 allowlist。输入齐备后先用 `/knowledge-generate` 执行只读预检，确认准确候选目录与外发类别后再确认 Provider 调用。目前没有 bundle-bound reviewed 全书知识或正式翻译 run。
 4. 真实 Provider 试点仍需配置所有者核验实际 endpoint 身份、账号授权、模型兼容与预算；使用公网 HTTP 时必须逐 endpoint 显式同意并接受明文传输风险。没有这些当前证据前只做本地/合成工作。
 5. 对 Windows 窄终端、Esc/Ctrl+C、长任务、子进程结束和终端恢复做人验收；有 hosted runner 时再验证 Ubuntu Python 3.14。
 

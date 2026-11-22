@@ -1,5 +1,6 @@
 import hashlib
 import io
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -46,7 +47,15 @@ class TranslatorCliTests(unittest.TestCase):
         )
         self.assertIn(("knowledge-plan", "预检全书知识预算"), translator_cli.MENU_OPTIONS)
         self.assertIn(
+            ("knowledge-generate", "生成全书知识候选"),
+            translator_cli.MENU_OPTIONS,
+        )
+        self.assertIn(
             ("knowledge-review-plan", "预检知识候选审核预算"),
+            translator_cli.MENU_OPTIONS,
+        )
+        self.assertIn(
+            ("knowledge-review", "审核全书知识候选"),
             translator_cli.MENU_OPTIONS,
         )
         self.assertIn(("knowledge-check", "校验知识来源版本"), translator_cli.MENU_OPTIONS)
@@ -68,7 +77,7 @@ class TranslatorCliTests(unittest.TestCase):
             term="xterm",
         )
         with create_pipe_input() as input_stream:
-            input_stream.send_text("\x1b[B" * 19 + "\r")
+            input_stream.send_text("\x1b[B" * 21 + "\r")
             with create_app_session(input=input_stream, output=output):
                 selected = translator_cli.choice(
                     "翻译工作流",
@@ -76,7 +85,7 @@ class TranslatorCliTests(unittest.TestCase):
                     bottom_toolbar="Enter 选择  |  Ctrl+C 退出",
                 )
 
-        self.assertEqual(len(translator_cli.MENU_OPTIONS), 21)
+        self.assertEqual(len(translator_cli.MENU_OPTIONS), 23)
         self.assertEqual(selected, "quit")
         self.assertGreater(len(rendered.getvalue()), 0)
 
@@ -1376,6 +1385,185 @@ class TranslatorCliTests(unittest.TestCase):
         self.assertIn("未启动预检", output.getvalue())
         runner.assert_not_called()
 
+    def test_knowledge_generation_preflights_then_separately_confirms_provider(self):
+        report = {
+            "status": "ready_for_extraction",
+            "episode_count": 88,
+            "paragraph_count": 4100,
+            "extraction_batch_count": 12,
+            "minimum_provider_calls": 13,
+            "max_provider_calls": 40,
+            "tokenizer_sha256": "a" * 64,
+            "book_bundle": {
+                "ai_bundle_relative_path": "collections/ai/book.json",
+            },
+        }
+        runner = Mock(
+            side_effect=[
+                Mock(returncode=0, stdout=json.dumps(report)),
+                Mock(returncode=0),
+            ]
+        )
+        output = io.StringIO()
+        context = {}
+        answers = iter(
+            (
+                "D:\\archive",
+                "catalog.json",
+                "checkpoint.json",
+                "bundle-set.json",
+                "source_manifest.json",
+                "source_editions_manifest.json",
+                "D:\\human",
+                "D:\\ai",
+                "D:\\project\\Knowledge",
+                "sample-project",
+                "",
+                "D:\\tokenizer.json",
+                "request-model",
+                "2000000",
+                "128000",
+                "8192",
+                "4096",
+                "128",
+                "40",
+                "k5-run-01",
+                "yes",
+                "yes",
+            )
+        )
+
+        translator_cli.dispatch(
+            "knowledge-generate",
+            process_runner=runner,
+            input_fn=lambda _: next(answers),
+            output=output,
+            project_context=context,
+        )
+
+        self.assertEqual(runner.call_count, 2)
+        plan_call, execute_call = runner.call_args_list
+        self.assertEqual(
+            plan_call.args[0][1],
+            str(
+                translator_cli.REPO_ROOT
+                / "scripts"
+                / "plan_knowledge_extraction.py"
+            ),
+        )
+        self.assertEqual(plan_call.kwargs["stdout"], translator_cli.subprocess.PIPE)
+        self.assertEqual(plan_call.kwargs["stderr"], translator_cli.subprocess.PIPE)
+        execute_argv = execute_call.args[0]
+        self.assertEqual(
+            execute_argv[1],
+            str(
+                translator_cli.REPO_ROOT
+                / "scripts"
+                / "auto_extract_knowledge.py"
+            ),
+        )
+        self.assertIn("--full-book", execute_argv)
+        self.assertIn("collections/ai/book.json", execute_argv)
+        self.assertIn("--project", execute_argv)
+        self.assertIn("sample-project", execute_argv)
+        self.assertIn("a" * 64, execute_argv)
+        self.assertFalse(execute_call.kwargs["shell"])
+        self.assertIsNone(execute_call.kwargs["stdout"])
+        self.assertIn("88 话，4100 段", output.getvalue())
+        self.assertIn("source_text 和 book_knowledge", output.getvalue())
+        self.assertEqual(
+            context["knowledge_provenance"].replace("\\", "/").split("/")[-1],
+            "KNOWLEDGE_PROVENANCE_draft.json",
+        )
+
+    def test_knowledge_generation_cancels_after_read_only_preflight(self):
+        report = {
+            "status": "ready_for_extraction",
+            "episode_count": 1,
+            "paragraph_count": 1,
+            "extraction_batch_count": 1,
+            "minimum_provider_calls": 1,
+            "max_provider_calls": 5,
+            "tokenizer_sha256": "b" * 64,
+            "book_bundle": {
+                "ai_bundle_relative_path": "collections/ai/book.json",
+            },
+        }
+        runner = Mock(return_value=Mock(returncode=0, stdout=json.dumps(report)))
+        output = io.StringIO()
+        answers = iter(
+            (
+                "D:\\archive",
+                "catalog.json",
+                "checkpoint.json",
+                "bundle-set.json",
+                "",
+                "",
+                "D:\\human",
+                "D:\\ai",
+                "D:\\project\\Knowledge",
+                "sample-project",
+                "",
+                "D:\\tokenizer.json",
+                "request-model",
+                "100000",
+                "64000",
+                "4096",
+                "2048",
+                "64",
+                "5",
+                "run-cancelled",
+                "yes",
+                "no",
+            )
+        )
+        translator_cli.dispatch(
+            "knowledge-generate",
+            process_runner=runner,
+            input_fn=lambda _: next(answers),
+            output=output,
+        )
+        self.assertEqual(runner.call_count, 1)
+        self.assertIn("Provider 未被调用", output.getvalue())
+
+    def test_knowledge_generation_preflight_failure_never_starts_provider(self):
+        runner = Mock(return_value=Mock(returncode=1, stdout="", stderr="private"))
+        output = io.StringIO()
+        answers = iter(
+            (
+                "D:\\archive",
+                "catalog.json",
+                "checkpoint.json",
+                "bundle-set.json",
+                "",
+                "",
+                "D:\\human",
+                "D:\\ai",
+                "D:\\project\\Knowledge",
+                "sample-project",
+                "",
+                "D:\\tokenizer.json",
+                "request-model",
+                "100000",
+                "64000",
+                "4096",
+                "2048",
+                "64",
+                "5",
+                "run-failed",
+                "yes",
+            )
+        )
+        translator_cli.dispatch(
+            "knowledge-generate",
+            process_runner=runner,
+            input_fn=lambda _: next(answers),
+            output=output,
+        )
+        runner.assert_called_once()
+        self.assertIn("未启动 Provider 调用", output.getvalue())
+        self.assertNotIn("private", output.getvalue())
+
     def test_knowledge_review_plan_uses_explicit_read_only_arguments(self):
         runner = Mock(return_value=Mock(returncode=0))
         output = io.StringIO()
@@ -1577,6 +1765,134 @@ class TranslatorCliTests(unittest.TestCase):
 
         self.assertIn("未启动预检", output.getvalue())
         runner.assert_not_called()
+
+    def test_knowledge_review_preflights_then_requires_provider_confirmation(self):
+        plan_report = {
+            "status": "plan_ready",
+            "model_id": "request-model",
+            "model_id_source": "caller_declared_not_verified",
+            "review_candidate_count": 12,
+            "review_batch_count": 3,
+            "minimum_provider_calls": 3,
+            "tokenizer_sha256": "a" * 64,
+        }
+        review_report = {
+            "status": "resolution_required",
+            "output": "KNOWLEDGE_AI_REVIEW_sample.json",
+            "decision_counts": {
+                "approved": 9,
+                "rejected": 1,
+                "escalated": 2,
+            },
+            "automatic_publication": "not_performed",
+        }
+        runner = Mock(
+            side_effect=(
+                Mock(returncode=0, stdout=json.dumps(plan_report), stderr=""),
+                Mock(returncode=0, stdout=json.dumps(review_report), stderr=""),
+            )
+        )
+        output = io.StringIO()
+        context = {}
+        answers = iter(
+            (
+                "D:\\archive",
+                "catalog.json",
+                "checkpoint.json",
+                "bundles\\bundle-set.json",
+                "source_manifest.json",
+                "source_editions_manifest.json",
+                "D:\\human",
+                "D:\\ai",
+                "D:\\project\\Knowledge\\Candidates\\run-01",
+                "sample-project",
+                "",
+                "D:\\tokenizer.json",
+                "request-model",
+                "128000",
+                "8192",
+                "4096",
+                "128",
+                "24",
+                "yes",
+                "yes",
+            )
+        )
+
+        translator_cli.dispatch(
+            "knowledge-review",
+            process_runner=runner,
+            input_fn=lambda _: next(answers),
+            output=output,
+            project_context=context,
+        )
+
+        self.assertEqual(runner.call_count, 2)
+        plan_call, review_call = runner.call_args_list
+        plan_argv = plan_call.args[0]
+        review_argv = review_call.args[0]
+        self.assertEqual(plan_argv[1], review_argv[1])
+        self.assertNotIn("--execute", plan_argv)
+        self.assertIn("--execute", review_argv)
+        self.assertIn("--project", review_argv)
+        self.assertIn("sample-project", review_argv)
+        self.assertIn("--expected-model-id", review_argv)
+        self.assertIn("request-model", review_argv)
+        self.assertFalse(plan_call.kwargs["shell"])
+        self.assertFalse(review_call.kwargs["shell"])
+        self.assertEqual(plan_call.kwargs["stdout"], translator_cli.subprocess.PIPE)
+        self.assertEqual(review_call.kwargs["stdout"], translator_cli.subprocess.PIPE)
+        self.assertIn("12 项候选，3 批", output.getvalue())
+        self.assertIn("未自动发布知识", output.getvalue())
+        self.assertEqual(
+            context["knowledge_review_report"].replace("\\", "/").split("/")[-1],
+            "KNOWLEDGE_AI_REVIEW_sample.json",
+        )
+
+    def test_knowledge_review_cancellation_never_starts_provider(self):
+        plan_report = {
+            "status": "plan_ready",
+            "model_id": "request-model",
+            "model_id_source": "caller_declared_not_verified",
+            "review_candidate_count": 1,
+            "review_batch_count": 1,
+            "minimum_provider_calls": 1,
+            "tokenizer_sha256": "a" * 64,
+        }
+        runner = Mock(return_value=Mock(returncode=0, stdout=json.dumps(plan_report)))
+        output = io.StringIO()
+        answers = iter(
+            (
+                "D:\\archive",
+                "catalog.json",
+                "checkpoint.json",
+                "bundle-set.json",
+                "",
+                "",
+                "D:\\human",
+                "D:\\ai",
+                "D:\\Knowledge\\Candidates\\run-01",
+                "sample-project",
+                "",
+                "D:\\tokenizer.json",
+                "request-model",
+                "64000",
+                "4096",
+                "2048",
+                "64",
+                "10",
+                "yes",
+                "no",
+            )
+        )
+        translator_cli.dispatch(
+            "knowledge-review",
+            process_runner=runner,
+            input_fn=lambda _: next(answers),
+            output=output,
+        )
+        runner.assert_called_once()
+        self.assertIn("Provider 未被调用", output.getvalue())
 
     def test_knowledge_check_uses_explicit_bundle_paths_and_confirms_reads(self):
         runner = Mock(return_value=Mock(returncode=0))

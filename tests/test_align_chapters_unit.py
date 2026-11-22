@@ -33,6 +33,14 @@ from utils import split_paragraphs
 
 
 class TestParagraphAlignmentUnit(unittest.TestCase):
+    def setUp(self):
+        origin_patch = patch(
+            "api_pool.model_origin_class_for_provider",
+            return_value="overseas",
+        )
+        origin_patch.start()
+        self.addCleanup(origin_patch.stop)
+
 
     def test_translator_note_detection(self):
         """Verify that translator notes are correctly identified."""

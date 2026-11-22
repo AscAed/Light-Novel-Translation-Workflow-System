@@ -10,12 +10,21 @@
 - `计划` 真实 103 字段生成仍依赖配置所有者核对活动 route/allowlist、经确认与模型匹配的 tokenizer/context/template，以及可接受的调用/费用预算；metadata 专属持久化 Translator role 仍待定义。Notion live sync 还需 OAuth/页面权限；全书知识审核、真实试译及获准样本质量验收按 K5 继续。目标、验收、风险与回退见[元数据实施工作包](end-to-end-workflow-target.md#元数据实施工作包m0m4)。
 - `未验证` 本机 Provider endpoint/凭据/allowlist、metadata 本次所选模型、tokenizer、价格和 Notion 连接；根 `.env` 存在但未读取，配置所有者状态未核验；本轮未触发外部调用。M0–M4 的实现与验证边界见[开发与验证](development.md#2026-11-22-元数据翻译-m4-freshness-与-epub-消费)。
 
+## 2026-11-23 K5 逐证据审核执行接入
+
+- `已实现` `/knowledge-review` 将现有只读证据/预算预检接到独立 Provider 确认之后；执行脚本显式加载项目/JSON 配置，匹配实际 request model、来源根、AI 根、manifest 与候选运行目录，并检查现有 Provider route 的数据授权。它使用 `PROOFREAD_MODEL` 现有路由，SDK 自动重试关闭。
+- `已实现` 审核请求前写入 create-only `sent_unknown` intent，按 run 加跨进程锁；只有响应通过决定 schema、证据引用和 token budget 校验后才写带 request digest 的 checkpoint。未知结果拒绝自动重发；最终报告不含正文、不自动发布知识，并标明未证明候选完整性和 reviewer 独立性。
+- `已验证` 相关定向 unittest、模型/配置绑定、intent/checkpoint 恢复、同 run 锁、CLI 双确认/取消和脚本编译见[开发记录](development.md#2026-11-23-k5-逐证据审核执行接入)。没有调用真实 Provider、读取私有配置或对试点候选执行审核。
+- `部分实现` K5 本地可恢复候选生成与证据审核入口已具备；真实 route/allowlist、匹配 tokenizer/context、调用和费用预算仍待配置所有者核验，未知 intent 仍需人工裁决，reviewed glossary/summary 发布及受控首话真实试译未完成。
+
 ## 2026-11-22 综合路线图定位
 
-- `已验证` 本次文档复核基线为 `codex/translation-workflow-audit-20261117` 分支、HEAD `352d1e5cea3280ac60641f08590e2ef3acda07c1`；本轮没有运行代码测试或外部服务。
-- `部分实现` 路线图阶段 0–3 均有局部能力但未满足整体验收；阶段 4–5 仍为`计划`。阶段表的证据与关闭条件见[进度快照](#进度快照)，本地结构与 M0–M4 证据见[项目现状](project-status.md#2026-11-22-当前路线图复核基线)。
-- `部分实现` 统一 CLI/TUI 可经根目录 `run_translator.py` 配置 API 池、管理仅存于当前进程的项目路径，并执行来源/版本检查、计划预览及其 create-only 审批材料、知识预算/provenance 与 TM provenance 检查、单话审核表准备/结论记录/完成批准及受审核发布。写动作采用固定 argv、`shell=False`、范围摘要和显式确认；审核决策受 policy、candidate hash、当前来源及 run 状态约束；批准回执要求八项检查全部通过并独立确认，发布前再由既有 publisher 校验并 create-only 写入。reviewer 标签是未认证声明。知识候选生成、Provider 驱动的正式知识审核/翻译、AI reviewer/rework、批量审核发布、EPUB 与跨平台完整 TUI 验收仍未完成。阶段 5 不因此关闭，详见[统一 CLI 计划](unified-interactive-cli-plan.md#2026-11-22-单话审核结论与受控发布接入)及[API 职责拆分记录](model-provider-configuration-plan.md#2026-11-22-独立职责路由实施)。
-- `计划` 近期按依赖先完成 K5：确认模型 ID、匹配 tokenizer/context 与调用预算，运行只读知识预检；再生成、审核并发布当前 bundle 绑定的 reviewed 全书知识；最后开展受控首话真实试译。任何一步缺少真实服务条件时，只关闭其可独立验证的合成子项，不提升整体阶段状态。细节见[K5 当前状态](#2026-11-21-k5-结构审阅后续状态)及[项目现状](project-status.md#2026-11-22-k5-输入复核与当前阻塞)。
+本节是 2026-11-22 的路线图快照；K5 候选生成入口的后续状态以 [2026-11-23 K5 接入记录](unified-interactive-cli-plan.md#2026-11-23-k5-候选生成与可恢复执行接入)为准。
+
+- `已验证` 最新文档复核基线为 `codex/translation-workflow-audit-20261117` 分支、HEAD `2f36fe47cbc366f97458a470499f426faf9bb3f1`；定向运行 CLI/API 池测试 88 项、1 项跳过、0 失败，未调用外部服务。原 `352d1e5` 文档复核是较早快照，见[项目现状历史基线](project-status.md#2026-11-22-当前路线图复核基线)。
+- `部分实现` 路线图阶段 0–3 均有局部能力但未满足整体验收；阶段 4 为`计划`，阶段 5 因本地统一入口已实现而为`部分实现`，其部署和完整交互验收仍未完成。阶段表的证据与关闭条件见[进度快照](#进度快照)。
+- `部分实现` 统一 CLI/TUI 可经根目录 `run_translator.py` 配置 API 池、管理仅存于当前进程的项目路径，并执行来源/版本检查、计划预览及其 create-only 审批材料、知识预算/provenance 与 TM provenance 检查、K5 双确认候选生成、单话审核表准备/结论记录/完成批准及受审核发布。K5 执行有请求账本和未知响应不重发约束；该日期快照中该入口尚未接入。其他写动作采用固定 argv、`shell=False`、范围摘要和显式确认；审核决策受 policy、candidate hash、当前来源及 run 状态约束；批准回执要求八项检查全部通过并独立确认，发布前再由既有 publisher 校验并 create-only 写入。reviewer 标签是未认证声明。逐证据知识审核与发布、Provider 翻译、AI reviewer/rework、批量审核发布、EPUB 与跨平台完整 TUI 验收仍未完成。阶段 5 不因此关闭，详见[统一 CLI 计划](unified-interactive-cli-plan.md#2026-11-23-k5-候选生成与可恢复执行接入)、[单话审核结论与受控发布](unified-interactive-cli-plan.md#2026-11-22-单话审核结论与受控发布接入)及[API 职责拆分记录](model-provider-configuration-plan.md#2026-11-22-独立职责路由实施)。
+- `计划` 下一步按依赖完成 K5：由配置所有者核对活动模型 ID、匹配 tokenizer/context、数据类别授权、调用与费用预算，运行只读预检；满足条件并单独确认外发后生成候选，再逐证据审核、处置未决项并发布当前 bundle 绑定的 reviewed 全书知识；之后开展受控首话真实试译。条件缺失时只完成可独立验证的本地子项，不提升整体阶段状态。细节见[K5 当前状态](#2026-11-21-k5-结构审阅后续状态)及[项目现状](project-status.md#2026-11-23-k5-可恢复候选执行接入)。
 
 ## 2026-11-22 翻译工作流实施顺序
 
@@ -24,13 +33,14 @@
 | 阶段 | 目标、依赖与交付物 | 验收标准与验证 | 风险与回退 | 状态 |
 | --- | --- | --- | --- | --- |
 | 0 基线与交接 | 读取三份参考会话、当前代码/测试/数据契约和未提交状态；交付 source-grounded 基线、旧方案差异及检查点。 | 会话目标与实际调用点可相互定位；不明配置、真实 route、试点知识和预算明确标未知；`git status`/diff 界定受保护文件。 | 历史材料可能过时；冲突时以当前代码和可复现命令为准，保留旧记录并补日期快照。 |
-| 1 职责契约与 profile v4 | 依赖阶段 0；独立标注、知识、初译、校对、反思、润色绑定；保留 v1–v3 兼容；交付类别矩阵、升级向导、非秘密备份及合成契约测试。 | 旧 profile 加载行为不变；显式迁移前确认新增授权，拒绝确认时原 profile 不变；每种职责请求使用选定路由。定向 222 项、完整非 E2E 878 项（5 项 Windows 能力跳过）和 mock E2E 7 项通过；Ubuntu CI 与真实样本质量仍未验收。 | 误路由或迁移可能改变数据接收方；拒绝升级继续旧 profile，升级前保留备份，不要求重输旧 Key。真实试点需另核当前接收方与实际配置。 |
-| 2 统一入口接入 | 依赖阶段 1；沿用现有 API 向导、业务 CLI 和发布器；接入进程内路径上下文、只读来源/知识/TM 检查、预算预检、计划审批材料、单话审核表准备/结论记录/八项清单批准和已审核译文发布。交付共享命令/菜单路由、参数表单、读写摘要及会话路径复用。 | 写动作展示范围并显式确认，冲突不覆盖；记录绑定 candidate/policy；最终批准要求当前 checklist 八项通过、reviewer 独立确认并生成 create-only 回执；发布器重新核验来源/run/candidate/review。合成串接、CLI/领域测试及当前 Windows 全量回归通过；跨平台 TUI 人工验收仍待完成。 | reviewer 标签不认证身份；任何失败/未决检查都不能产出批准回执；保持 AI reviewer/rework 与批量操作未接入。领域规则留在现有服务，CLI 使用固定 argv/`shell=False`；不确定写入后先检查状态再重试。 |
-| 3 K5 全书知识 | 依赖当前 88 话有效 bundle、阶段 1 route、获准类别及匹配 tokenizer/context/message/output/call/费用预算；交付全书候选、逐证据审核结果和当前 bundle-bound reviewed 知识。 | 先用 `scripts/plan_knowledge_extraction.py` 只读预检；预算通过后生成候选，覆盖与证据复核通过才用现有 create-only 发布器；不确定项升级。 | tokenizer/route/allowlist/费用未证实则停在预检；候选失败或来源变动时不发布，使用新计划/候选而不覆写旧 artifact。当前因上述非秘密配置与预算输入缺失而阻塞。 |
-| 4 受控首话与端到端质量 | 依赖阶段 3、计划审批、当前 route 与调用预算；从第 1 话受控 run 草稿开始，覆盖标注、初译、校对、润色、复审/返工、人工升级、发布及 TM/日志恢复。 | mock E2E 覆盖故障/重试/重复调用/权限/持久化；真实试点单独记录逐职责质量、费用、输出目标与人工语义验收；只有发布门禁通过才进入正式译文目录。 | 失败保留 run 草稿、审核证据与按现行规则生成的 TM 候选；是否可检索仍受 reviewed TM 快照门禁控制。来源、候选或授权漂移即停止。HTTP 安全政策和真实 endpoint 未确认前不得发送书籍数据。 |
+| 1 职责契约与 profile v4 | 依赖阶段 0；独立标注、知识、初译、校对、反思、润色绑定；保留 v1–v3 兼容；交付类别矩阵、升级向导、非秘密备份及合成契约测试。 | 旧 profile 加载行为不变；显式迁移前确认新增授权，拒绝确认时原 profile 不变；每种职责请求使用选定路由。历史增量测试证据见开发记录；真实样本质量仍未验收。 | 误路由或迁移可能改变数据接收方；拒绝升级继续旧 profile，升级前保留备份，不要求重输旧 Key。真实试点需另核当前接收方与实际配置。 |
+| 1a R6 来源资格门禁与 profile v5 | 依赖阶段 1 的 Provider/category 契约；为生成池/embedding 保存生产方来源、证据和日期；对高暴露文本实施请求前资格门禁；显式迁移 v1–v3、v4 并保留非秘密备份；legacy direct-provider 通过 `(provider ID, request model ID)` 来源 registry 显式登记。涉及 `api_pool_store.py`、`api_pool.py`、`utils.py`、配置向导和 Provider 测试。 | `source_text`/`translation_text`/`book_knowledge` 和当前组成未定义的 `evaluation_samples` 只有显式 `overseas` 可发送；`domestic`/`unknown`/缺失来源拒绝；远端类别 allowlist 仍须通过；local endpoint 和 embedding 不绕过来源门禁。模型级来源登记定向 201 项通过；当前全量非 E2E 952 项运行、6 项 Windows 能力跳过、0 失败，loopback mock E2E 7 项通过，详见[2026-11-23 开发记录](development.md#2026-11-23-r6-legacy-provider-来源登记与-embedding-runtime-修复)。当前 metadata 字段族已明确归为 high，low whitelist 为空。 | registry 提供显式配置路径，但实际来源证据须由配置所有者核验；profile 实际迁移未完成。证据不足继续 `unknown`；回退代码不删除 v5 profile 或备份。 | `部分实现` |
+| 2 统一入口接入 | 依赖阶段 1；沿用现有 API 向导、业务 CLI 和发布器；接入进程内路径上下文、只读来源/知识/TM 检查、预算预检、计划审批材料、单话审核表准备/结论记录/八项清单批准和已审核译文发布。交付共享命令/菜单路由、参数表单、读写摘要及会话路径复用。 | 写动作展示范围并显式确认，冲突不覆盖；记录绑定 candidate/policy；最终批准要求当前 checklist 八项通过、reviewer 独立确认并生成 create-only 回执；发布器重新核验来源/run/candidate/review。合成串接、CLI/领域测试及当前 Windows 全量回归通过；跨平台 TUI 人工验收仍待完成。 | reviewer 标签不认证身份；任何失败/未决检查都不能产出批准回执；译文 AI reviewer/rework 与批量操作仍未完整接入。领域规则留在现有服务，CLI 使用固定 argv/`shell=False`；不确定写入后先检查状态再重试。 |
+| 3 K5 全书知识 | 依赖当前 88 话有效 bundle、获准类别、匹配 tokenizer/context/message/output/call/费用预算；交付路径绑定的候选、逐证据审核结果和当前 bundle-bound reviewed 知识。 | `/knowledge-generate` 与 `/knowledge-review` 均先只读预检再单独确认 Provider；两脚本绑定项目来源与实际 request model。抽取和审核均采用 create-only intent/checkpoint、跨进程锁、SDK `max_retries=0`，有效 checkpoint 可复用、未知请求拒绝重发。审核决定通过证据/schema/budget 验证后报告不含正文，也不自动发布。 | 本地执行入口和合成契约已实现；真实 tokenizer/route/allowlist/费用核验及 Provider 执行未验证；未知 intent 仍需人工核对 Provider 状态。审核没有证明候选完整性或 reviewer 独立性；reviewed 知识发布、人工处置、受控首话真实试译仍未完成。有冲突时保留 run/artifact，不覆盖或静默换目录。 | `部分实现` |
+| 4 受控首话与端到端质量 | 依赖阶段 3、计划审批、当前 route 与调用预算；从第 1 话受控 run 草稿开始，覆盖标注、初译、校对、润色、复审/返工、人工升级、发布及 TM/日志恢复。 | mock E2E 覆盖故障/重试/重复调用/权限/持久化；真实试点单独记录逐职责质量、费用、输出目标与人工语义验收；只有发布门禁通过才进入正式译文目录。 | 失败保留 run 草稿、审核证据与按现行规则生成的 TM 候选；是否可检索仍受 reviewed TM 快照门禁控制。来源、候选或授权漂移即停止。真实 endpoint、数据授权及适用的 HTTP 逐端点确认未满足前不得发送书籍数据。 |
 | 5 扩展体验与交付 | 依赖阶段 4 对用户价值、隐私及运行方式的确认；补齐 AI 审阅/返工、批量发布、TM/EPUB CLI/TUI 工作流及适用部署/打包方案。 | 全部适用命令/菜单有加载、空数据、失败、取消、恢复及窄窗口验证；部署声明须有对应 artifact 和运行证据。 | 未确定用户规模、托管边界或运维责任时不引入云服务；保持本地 CLI。`部分实现`：已有单话人工审核记录和受审核发布入口；AI reviewer/rework、批量操作、EPUB、跨平台 TUI 验收和部署仍未完成。 |
 
-各阶段以独立可验证交付推进；阶段 1 的代码增量不代表阶段 3–5 的真实试点、语义验收或部署条件已经满足。API 模型目录、协议适配与推理强度仍按[模型配置 P0–P5](model-provider-configuration-plan.md#分阶段实施与验收)另行依赖推进。
+各阶段以独立可验证交付推进；阶段 1/1a 的代码增量不代表阶段 3–5 的真实试点、语义验收或部署条件已经满足。R6 当前生产 Provider 出口已完成静态门禁调用点核对；当前 M0 metadata 字段族已逐项归为 high，low whitelist 明确为空，尚无经过批准的字段降级规则。legacy direct-provider 已提供显式来源 registry，但真实来源证据和本机旧 profile 迁移仍待配置所有者核验；未配置来源的高暴露请求继续 fail closed。模型复杂度路由、协议适配与推理强度仍按[模型配置 R7–R11](model-provider-configuration-plan.md#统一配置契约与实施路线)另行依赖推进。
 
 ## 2026-11-21 K5 结构审阅后续状态
 
@@ -53,6 +63,8 @@
 
 > `计划` 2026-11-20 用户要求细分 AI 职责，并在统一向导中配置生成与嵌入端点、模型、凭据及逐 Provider 数据授权；按现有模型配置 M1–M6 细化为 R1–R5，涉及阶段 0–3，详见[职责细分与统一嵌入规划](model-provider-configuration-plan.md#2026-11-20-职责细分与统一嵌入规划)。这些工作包不改变项目阶段完成状态。用户已同意 AI 模型接收履行职责所需数据；旧日期中更窄的 JOJO/JYQF 授权及本机状态为历史快照，当前 Key、运行时 allowlist、渠道可用性与服务政策未在本轮核验。Notion 等非 AI 接收方不因该决定自动获授权。
 
+> `计划` 2026-11-22 用户进一步确定按模型生产方来源区分高/低审查资格：R18 高暴露内容只路由到海外来源模型，低暴露可使用国内或海外模型；并希望适用职责配置必需常规模型及可选复杂任务模型。需与任务复杂度正交判定，当前 API 池尚无该资格矩阵或双模型槽位。GPT/Claude/Gemini 与 Qwen/GLM/DeepSeek 的候选来源标签、Gemini Embedding 2/Decision 1 的官方 SDK 适配目标及验收见[联合路由计划](model-provider-configuration-plan.md#2026-11-22-r18-暴露度与复杂度联合路由计划)。此项细化不改变阶段 3 `部分实现` 状态；真实模型策略效果未测。
+
 2026-11-20 API 池增量：schema v3 可配置可选 `FINAL_REVIEW_MODEL`，与初译端点/模型身份区分并在保存/静态预检中验证全类别授权；v1/v2 与原三职责行为保留。该增量只建立路由槽，不表示自动审核、质量阈值或自动发布已实现。当前验证见[开发记录](development.md#2026-11-20-api-池可选终审角色)。
 
 2026-11-20 K4 AI 终审增量：新增 `ai_translation_review.py` 与 `scripts/review_translation_candidate.py`。同一候选由配置的 final reviewer 连续评估两次；策略 code、候选/来源摘要和最终 gate 绑定到决策 schema v4。两次三阶段全 pass、两次八项检查全 pass 且优化潜力均为 none/low 时，终审快照交由现有 create-only 发布器。预算默认 2，可在初审设置；不通过不会发布。当前 none/low 是定性收敛代理，失败不自动生成返工稿；没有真实 Provider 或语义质量证据。终审/发布定向测试 91 项通过；完整非 E2E 740 项（736 通过、4 项平台能力跳过），本地 mock E2E 7 项通过。详见[开发记录](development.md#2026-11-20-k4-ai-终审执行器)。
@@ -71,7 +83,7 @@
 
 2026-11-20 R2/R4 配置增量：API 池现保存 schema v2，支持单独可选的 Gemini/OpenAI-compatible embedding Provider；旧 v1 profile 经操作者确认后备份并原子迁移，旧凭据不自动删除。RAG、TM 写入与章节对齐共享适配器，OpenAI-compatible 向量身份绑定 Provider/model/endpoint 摘要/维度；未知或不兼容旧向量仍保留且不参与检索。非破坏性 TM embedding 候选重建 CLI 已实现，可接入现有逐对人工审核/发布流程；本机 profile 未读取/迁移，本机 TM 未重建/切换，也未验证真实 API、费用、语义质量或部署。R2/R4 仍未全验收。验证见[开发与验证](development.md#2026-11-20-api-池-v2-与可配置-embedding)。
 
-> 历史基线：2026-11-18 文档复核的分支为 `codex/translation-workflow-audit-20261117`，HEAD 为 `7ea8e1012878a7d9ea7ad8302b3666b5bf114115`；当时阶段 0–3 为 `部分实现`、阶段 4–5 为 `计划`。此状态已由下方 dated increments 推进，当前 checkout 阶段摘要见[项目现状](project-status.md#2026-11-22-当前路线图复核基线)。历史 88/88 公开目录采集、来源哈希及本地测试范围仍仅适用于其记载的时间和输入。
+> 历史基线：2026-11-18 文档复核的分支为 `codex/translation-workflow-audit-20261117`，HEAD 为 `7ea8e1012878a7d9ea7ad8302b3666b5bf114115`；当时阶段 0–3 为 `部分实现`、阶段 4–5 为 `计划`。此状态已由后续增量推进，当前 checkout 阶段摘要见[项目现状](project-status.md#2026-11-22-当前提交复核)。历史 88/88 公开目录采集、来源哈希及本地测试范围仍仅适用于其记载的时间和输入。
 
 2026-11-19 K3 审计增量：正式 run 的哈希轨迹现分项记录校对、反思重译和润色的每次调用，并将失败关联到具体子阶段；它不增加独立语义审核、评分或质量门槛。定向与全量验证结果见[开发与验证](development.md#2026-11-19-正式项目校对反思润色分项轨迹)。
 
@@ -104,9 +116,9 @@
 | 0 环境与安全基线 | 部分实现 | 用户确认试点作品处理权利及 Kakuyomu 普通公开 URL 路径；历史 88 话采集和 2026-11-21 当前计划绑定的结构审阅/审批回执均有记录。结构审阅验证映射、来源 lineage、AI/人读文件字节与 profile，不证明语义保真或阅读器视觉效果。 | 对抽样和不确定项补充语义/视觉质量证据；正文/元数据变化后的知识失效传播；当前 Provider profile/端点与预算、真实翻译质量；依赖版本策略、Notion OAuth/页面权限及部署状态。Notion 默认产物范围已由用户指定为完整正式产物，但产品配置和外部授权尚未实现/验证；用户决定不代表平台背书、法律结论或公开分发授权；旧凭据按用户指示视为已轮换，未独立验证供应商状态。 |
 | 1 流水线契约与质量门禁 | 部分实现 | 已验证本地响应 schema、段落/引号门禁、输出/TM 行为和空输入失败；I1 `source_manifest.py` 校验版本 DAG；I2 checkpoint v5 绑定来源/额度指纹和逐话版本，新增 HTML replay validator 可核验页面解析与当前 raw source 一致；试点 88/88 replay、source manifest 356/356、合并 manifest 532/532 通过。I3 从同一 raw source 生成 AI/人读 profile 并保存内容寻址版本，采集后自动生成双版；翻译映射的 `source_input_file` 指向 `RAWs_AI/`，运行时正文直接从 AI 镜像读取，归档只读取 manifest 元数据核对 `source_version_id`、lineage 和登记 digest，不读取归档章节正文；归档实字节由显式 validator 校验。I4 有来源版本绑定和新鲜度快照；manifest-bound TM provenance 缺 `source_version_id` 时现报告 `unverified`，无 manifest 的旧式 hash-only 兼容审计保留；完整编排与项目采集可追加快照，但不回写消费者或自动重建下游。AI 输入路径核验见[定向验证](development.md#2026-11-17-raws-ai-作为默认翻译输入)，I4 复核见[开发记录](development.md#2026-11-20-i4-manifest-bound-tm-lineage)。 | I2 上限不是物理磁盘配额；D-11 不提供多进程锁/断电持久性；checkpoint 和审批回执均未签名；正式翻译要求 AI 来源绑定的 approved 全书概要及匹配审批；显式 JSON 兼容配置仍可指定其他来源；人工格式验收、真实 API 和翻译质量未验证；消费者状态自动传播、下游自动重建及清单生命周期治理未实现。 |
 | 2 书籍知识审核闭环 | 部分实现 | 抽取候选有结构/字段/冲突校验和来源清单；术语与概要可生成绑定候选哈希的本地审核回执并发布 approved-only bundle；TM 可生成逐原译对回执并排他发布来源核验过的快照；RAG 默认只检索该快照，未配置时不检索候选。全书抽取可按预算分批并综合，正式入口要求 approved 全书概要覆盖当前 AI 章节映射。 | 当前试点尚无 reviewed 全书概要/术语快照；真实 tokenizer/context/template 与候选语义未验证；综合输出即使引用合法也可能语义错误。人物知识、风险分层/升级、更正/废弃、审核效果评估仍未完成；本地回执不认证审核者身份，`ALLOW_UNREVIEWED_TM=true` 是兼容路径例外。 |
-| 3 可替换 Provider 与工作流边界 | 部分实现 | 集中管理 Sakura/Qwen/DeepSeek 及显式 JOJO/JYQF 别名的 URL/Key 解析；`gpt-6-luna*` 指向 JOJO，精确的 `deepseek-v4.1-flash` 指向 JYQF，通用 `deepseek-flash` 保留 DeepSeek 路由；未知模型名、默认未授权的公网 HTTP 和无效 base URL 在读取章节前拒绝。统一向导可按 endpoint 单独确认公网 HTTP，仅在当前进程允许，profile 不保存同意位；明文传输风险仍在。生成流程按标注/初译 `source_text + book_knowledge`、校对/润色三类全集、严格反思三类全集做阶段预检；阶段模型可由环境变量覆盖 JSON 配置；本机试点忽略配置已按用户授权为 JOJO/JYQF 配置最小类别和有限回退。`PROVIDER_DATA_POLICY` 代码默认仍为空并拒绝远端数据；本机无凭据、端点/模型兼容及真实翻译未验证 | 尚无通用 Provider 抽象、模型能力目录、独立阶段模型 UI、限流/用量管理或第二站点 adapter；回退未实接真实端点且可能重复计费；`CODING_PLAN_*` 暂不作为独立 Provider 支持；需安全配置凭据并完成真实端点、翻译质量验收 |
+| 3 可替换 Provider 与工作流边界 | 部分实现 | 现有路由支持显式 Provider 别名及 API 池；向导支持六项职责独立绑定、可选终审和独立 embedding。R6 已实现高暴露类别的显式模型来源资格门禁；API pool/profile v5 和 legacy direct-provider registry 均可承载来源证据，unknown/domestic 被拒绝，overseas 仍须通过类别 allowlist。当前 metadata 字段族全部为 high，low whitelist 为空。用户确认所选渠道可信、传输安全，作为运行前提；本轮未检查实际 endpoint/网络路径，代码仍对字面公网 HTTP 要求逐端点确认。当前只有每职责单个模型槽；校对与定向返工共用 `PROOFREAD_MODEL`，元数据模型仍是单次命令参数；没有 Gemini Decision 1 调用。用户报告已保存 API 池和 Windows 凭据，本次未读取私有配置或核验端点。 | 通用多协议适配、模型能力目录、上游模型发现及用量管理仍待推进；按字段/职责支持可验证 low 暴露策略、常规/复杂双模型槽、元数据/返工/知识审核职责拆分及 Decision API adapter 均待实施；真实来源证据、profile 迁移、端点/模型兼容和翻译质量未验收。`CODING_PLAN_*` 暂不作为独立 Provider 支持；须核验当前路由、授权及调用条件。 |
 | 4 通用化评估 | 计划 | 当前场景为日译中轻小说 | 需选择第二个语言/文本场景和验收样本 |
-| 5 交互与部署 | 计划 | 仓库仍没有 UI、容器或云部署清单；CI 只自动验证代码和本地 mock。Notion 方案已选择默认关闭、显式启用后自动备份（可切手动）、本地正式产物自动推送、远端变更逐批授权及冲突合并策略 | 实现统一入口的 OAuth/MCP 浏览器授权、凭据保护和同步账本；重新确认 Notion 页面权限、协议能力与 Windows 撤权/恢复路径，并完成双向冲突和隔离恢复验收 |
+| 5 交互与部署 | 部分实现 | 本地统一 CLI/TUI 已提供菜单、`/api`、来源和知识检查及单话审核发布入口；现有 CI 与本地 mock 不能证明真实部署。Notion 备份仍为计划。 | 接入剩余知识/翻译/批量与 EPUB 工作流，完成跨平台 TUI、真实服务和部署验收；Notion 需另行实现授权、同步账本、冲突处理和恢复验证。 |
 
 验证命令与限制见[开发与验证](development.md)；此表只汇总阶段状态，不替代阶段验收。
 
@@ -234,10 +246,10 @@ Provider 配置、职责分配、模型目录、协议和推理策略见[模型�
 - 目标：仅在用户体验和运行需求明确后评估批量任务、交互界面或托管部署。
 - 前置调查：确认用户规模、隐私边界、运行预算、任务持久化、部署责任和运维要求。
 - 交付物：经人类决策批准的产品/部署方案和运行手册。
-- 验证命令：当前仓库没有部署/启动命令；选定平台后将其实际健康检查和启动命令写入运行手册，并运行 `python tests/run_tests.py` 做本地回归。
+- 验证命令：本地统一入口为 `python run_translator.py`；其他部署形态尚无部署命令。选定平台后将其实际健康检查和启动命令写入运行手册，并运行 `python tests/run_tests.py` 做本地回归。
 - 验收：在明确环境完成备份、恢复、权限、日志脱敏和端到端用户验收。
-- 当前状态：仓库未提供 UI、容器或云部署清单；hosted CI 已验证 Ubuntu/Windows Python 3.14 测试矩阵。不预选应用框架或部署服务，不把该阶段描述为当前可直接实施。
-- `计划` 用户已明确提出本地常驻统一 CLI/TUI 目标。本地交互层实施路线、脚本适配契约、安全与验收标准见[统一交互 CLI/TUI 开发计划](unified-interactive-cli-plan.md)；该计划不启动 Web/桌面/云部署，也不改变阶段 5 的整体状态。
+- 当前状态：`部分实现`。本地常驻 CLI/TUI 及部分业务入口已接入；仓库未提供应用容器或云部署清单。历史 hosted CI 验证 Ubuntu/Windows Python 3.14 测试矩阵，不代表跨平台交互或部署验收。
+- 本地交互层实施路线、脚本适配契约、安全与验收标准见[统一交互 CLI/TUI 开发计划](unified-interactive-cli-plan.md)；该计划不自动启动 Web/桌面/云部署。
 
 ## 状态记录格式
 

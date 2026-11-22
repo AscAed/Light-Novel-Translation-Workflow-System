@@ -102,12 +102,14 @@ def _load_execution_route(model_id: str):
         api_key,
         provider_id=route.provider_id,
         data_categories=categories,
+        model_id=route.request_model or model_id,
     )
     client = get_openai_client(
         route.base_url,
         api_key,
         provider_id=route.provider_id,
         data_categories=categories,
+        model_id=route.request_model or model_id,
         max_retries=0,
     )
     from ai_translation_review import _provider_fingerprint

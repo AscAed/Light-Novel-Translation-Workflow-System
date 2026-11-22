@@ -2,12 +2,28 @@
 
 ## 文档状态与基线
 
-- 状态：`部分实现`（统一入口、API 配置、来源/edition、知识与 TM 检查、进程内项目上下文、翻译计划审批材料、单话人工审核记录/清单批准及受审核发布已接入；知识生成/审核、AI reviewer/rework 和 Provider 翻译执行仍待实施）
-- 调查日期：2026-11-22
+- 状态：`部分实现`（统一入口、API 配置、来源/edition、知识与 TM 检查、进程内项目上下文、翻译计划审批材料、单话人工审核记录/清单批准、受审核发布、K5 候选生成和独立确认的证据审核执行入口已接入；真实知识审核、reviewed 知识发布、译文 AI reviewer/rework 和 Provider 翻译执行仍未验收）
+- 调查日期：2026-11-23
+- 当前复核基线：分支 `codex/translation-workflow-audit-20261117`，HEAD `2f36fe47cbc366f97458a470499f426faf9bb3f1`；此前 `352d1e5` 的工作树增量已进入当前提交。当前功能和本轮验证见[项目现状](project-status.md#2026-11-23-k5-可恢复候选执行接入)。
 - 原计划基线：分支 `codex/translation-workflow-audit-20261117`，HEAD `b0a4f3d24fc5809e133a824ff81d03d7ea773a82`。2026-11-21 复核基线：同分支，HEAD `006b1c5cf4b32b49a4b74cbf1e096be60b95e39c`。
 - 2026-11-22 实施基线：同分支，HEAD `352d1e5cea3280ac60641f08590e2ef3acda07c1`；本轮新增统一 CLI 文件和依赖声明，保留工作区中原有 API 池及文档修改。
 - 本文记录后续实现计划和已完成增量；未标为已验证的阶段仍不代表完成。
 - 2026-11-21 复核时工作区无 tracked 修改，只有既有未跟踪文件 `downstream_freshness_ai_index_refreshed_2026-11-17.json`；本轮未打开或改动该文件。后续工作必须重新检查 Git 状态，不得覆盖或清理用户现有变更。
+
+## 2026-11-23 K5 候选生成与可恢复执行接入
+
+- `已实现` 新增 `/knowledge-generate`。它收集同一轮预检/执行所需的来源、bundle、tokenizer、模型、预算、项目/配置和候选运行 ID；先运行 `plan_knowledge_extraction.py`，输出通过后再单独要求 Provider 外发确认。执行使用固定 argv 和 `shell=False`，声明类别 `source_text` 与 `book_knowledge`，未确认时不启动执行脚本。
+- `已实现` bounded 脚本现在要求显式 `--project` 或 `--config`，并在提取前核对 `RAW_DIR`、`AI_EDITION_ROOT`、`SOURCE_MANIFEST_PATH`、实际 Provider request model、plan tokenizer SHA-256 和候选目录。候选路径必须是已选项目 `Knowledge/Candidates/<run-id>` 的直接子项；软链接/junction 和其他路径均拒绝。`CHAPTER_MAP` digest、当前 verified bundle identity、provider ID/endpoint digest、类别和完整预算写入 run identity，提示词只参与请求摘要计算、不写入 intent。
+- `已实现` `knowledge_extraction_execution.py` 为每个请求在网络调用前原子新建 intent；取得并通过当前批次 schema、evidence、来源覆盖与 token budget 校验后，原子保存 response checkpoint。跨进程锁覆盖每个请求及其 Provider 调用；bounded 客户端将 `max_retries=0`。同一 run 的有效 checkpoint 可复用，intent 存在而 checkpoint 缺失时拒绝重发。三份草稿采用原子 create-only；恢复时只有字节完全相同才复用，全部完成后写 `complete.json`。
+- `已验证` `.venv\Scripts\python.exe -m unittest tests.test_knowledge_extraction_execution tests.test_knowledge_extraction_unit tests.test_translator_cli -q`：99 项运行、1 项平台能力跳过、0 失败。合成覆盖有效检查点复用、未知响应不重发、并发锁、批次失败恢复边界、项目/模型路径绑定、CLI 固定 argv 和两段确认。`py_compile` 通过；没有真实 Provider 调用、真实 tokenizer 预检或真实作品文件读取。
+- `部分实现` 阶段 3 的候选执行入口已接线，但阶段目标还包括逐证据审核、未决问题处置和当前 bundle-bound reviewed 知识发布，尚未完成。未知 intent 没有 CLI 重置/裁决动作；必须先人工核对 Provider 侧状态，不能自动换新 run 重发。没有经过匹配 tokenizer/model/context、活动 route/allowlist 和费用输入的真实预检或外发。
+
+## 2026-11-23 K5 逐证据审核执行接入
+
+- `已实现` 新增 `/knowledge-review`，复用现有审核脚本的只读预检，并在有效预算报告后单独确认 Provider 外发。命令固定收集候选目录、当前 verified bundle、AI/人读来源、tokenizer、实际 request model、预算和项目/JSON 配置；执行使用固定 argv、`shell=False`，只把状态、决定计数和报告路径写入终端。
+- `已实现` `scripts/review_knowledge_candidates.py --execute` 要求显式 `--project` 或 `--config`，核对配置的 source root、AI root、manifest、实际 Provider request model 和 `Knowledge/Candidates/<run-id>` 直接子目录。执行复用现有 `PROOFREAD_MODEL` 路由，检查 `source_text` 与 `book_knowledge` 授权，保留 endpoint 的 HTTP opt-in，并将 SDK `max_retries` 设为 0。
+- `已实现` 每个审核 run 有跨进程文件锁；每批发送前 create-only 保存 `sent_unknown` intent，审核决定通过结构/预算校验后写入含 request SHA-256 的 checkpoint。匹配 checkpoint 可恢复；intent 存在而 checkpoint 缺失时失败关闭、不自动重发。最终报告仍不自动发布知识，且明确 `candidate_completeness_assessed=false`、`independent_reviewer_established=false`。
+- `部分实现` 审核调用代码和菜单已接入；尚无真实候选/Provider 审核结果、未知 intent 人工裁决命令或 reviewed glossary/summary 发布串接。tokenizer/model/context、实际 route/allowlist/费用和 reviewer 独立性需另行核验；不能把 AI 报告本身当作独立审核或知识批准。
 
 ## 2026-11-22 首批入口实施记录
 
@@ -15,11 +31,21 @@
 
 - **阶段 0：`部分实现`**。当前 Windows Python 3.14.7 虚拟环境安装 `prompt_toolkit 3.0.53`；本机交互终端已实测方向键移动、Enter 选择、中文菜单、命令输入和返回菜单。Ubuntu Python 3.14、窄窗口、Ctrl+C 中断和其他终端仿真器尚未验证。
 - **阶段 1：`部分实现`**。新增根入口 `run_translator.py`；菜单与 slash 命令共用 `translator_cli.py` 注册路由，现有动作有 `/api`、`/status`、`/help`、`/menu`、`/quit`。无 TTY 或显式 `--line-mode` 时使用逐行菜单。
-- **阶段 2：`部分实现`**。`/status` 仅检查本地 API profile 文件是否存在，不读取其内容、不读取凭据，也不验证端点。`/project` 与 `/project-clear` 设置或清除当前进程内的路径上下文；后续表单显示这些值作为默认项，允许单次动作覆盖，退出时丢弃。`/source-check` 核验显式来源根目录下 manifest 列出的文件哈希；`/editions-check` 收集归档、catalog、人读版、AI 版路径及可覆盖的 manifest/index，原文读取上限默认为 128 MiB；`/translation-plan` 只读预览 AI 话目映射；`/translation-plan-save` 通过底层 `--plan-only --plan-output` create-only 保存计划；`/translation-review-template` 读取计划和已索引人读版文件并生成全为 `pending` 的内容无关模板；`/translation-plan-approve` 验证已完成人读映射审核、展示映射并要求输入完整计划 SHA-256 后 create-only 写本地回执。三个写动作分别显示读取范围和唯一输出路径，拒绝已有目标，要求输入 `yes`，采用固定 argv 与 `shell=False`；输出目录可由底层脚本创建，失败/中断后须检查目标是否已生成。后两者及审批脚本不调用 Provider/网络，但审核模板会读取人读版索引列出的本地内容；回执 reviewer 字段是未经认证的声明。`/knowledge-plan` 显式收集 bundle、tokenizer、模型声明、可覆盖的 manifests 和调用预算，调用离线 K5 预算预检；`/knowledge-review-plan` 显式收集完整 verified bundle、候选目录、tokenizer、调用者声明的审核模型及预算，调用现有知识候选审核的默认只读预检分支；`/knowledge-check` 先核对当前完整 bundle identity，再按 AI edition 来源映射审计知识草稿；`/tm-check` 用显式路径和已验证 AI index 审计 TM 来源及段落映射，不加载项目配置。知识候选生成、正式知识审核、正式翻译、译文审阅/发布及 EPUB 动作仍未接入。
+- **阶段 2：`部分实现`**。`/status` 仅检查本地 API profile 文件是否存在，不读取其内容、不读取凭据，也不验证端点。`/project` 与 `/project-clear` 设置或清除当前进程内的路径上下文；后续表单显示这些值作为默认项，允许单次动作覆盖，退出时丢弃。`/source-check` 核验显式来源根目录下 manifest 列出的文件哈希；`/editions-check` 收集归档、catalog、人读版、AI 版路径及可覆盖的 manifest/index，原文读取上限默认为 128 MiB；`/translation-plan` 只读预览 AI 话目映射；`/translation-plan-save` 通过底层 `--plan-only --plan-output` create-only 保存计划；`/translation-review-template` 读取计划和已索引人读版文件并生成全为 `pending` 的内容无关模板；`/translation-plan-approve` 验证已完成人读映射审核、展示映射并要求输入完整计划 SHA-256 后 create-only 写本地回执。三个写动作分别显示读取范围和唯一输出路径，拒绝已有目标，要求输入 `yes`，采用固定 argv 与 `shell=False`；输出目录可由底层脚本创建，失败/中断后须检查目标是否已生成。后两者及审批脚本不调用 Provider/网络，但审核模板会读取人读版索引列出的本地内容；回执 reviewer 字段是未经认证的声明。`/knowledge-plan` 显式收集 bundle、tokenizer、模型声明、可覆盖的 manifests 和调用预算；`/knowledge-review-plan` 做只读证据/预算预检；`/knowledge-generate` 和 `/knowledge-review` 在只读预检后分别要求独立 Provider 确认；`/knowledge-check` 与 `/tm-check` 核验当前来源和段落映射，不加载项目配置。K5 真实 Provider 执行、reviewed 知识发布、正式翻译、译文 AI reviewer/rework 及 EPUB 动作仍未验收。
 - **阶段 3：`部分实现`**。菜单和 `/api` 调用原有 `scripts/configure_api_pool.py`，通过固定脚本路径和 argv 启动子进程，继承标准输入/输出/错误流，保持隐藏 Key 提示与现有凭据边界。为保护已保存配置，本轮只以路由测试验证调用契约，没有实际重新运行向导或发出 Provider 请求。
-- **2026-11-22 API 职责增量：`部分实现`**。现有向导可由用户明确选择，将 v1–v3 profile 升级为 v4 独立职责绑定；迁移复用已保存 Key 引用、先备份旧 profile，并对新增数据类别逐 Provider 确认。向导仍不连接 Provider；详情与定向验证见[职责拆分开发记录](development.md#2026-11-22-api-池职责拆分-v4)。
+- **2026-11-22 API 职责/来源增量：`部分实现`**。profile v5 增加模型生产方来源证据；v1–v3 可显式拆分职责并升级到 v5，v4 可显式只升级来源字段。迁移备份不含 Key，复用凭据引用；旧 profile 未迁移时高暴露调用按 unknown 拦截。向导不连接 Provider；来源规则和定向验证见[R6 开发记录](development.md#2026-11-22-r6-来源分类与高暴露门禁)。
 - 定向验证：`tests.test_translator_cli tests.test_source_manifest tests.test_source_editions tests.test_knowledge_extraction_plan` 联合运行 73 项通过；覆盖固定 argv、空格/Unicode 路径、拒绝确认、取消/中断、预算参数校验和底层来源/预算契约。`py_compile`、两个来源/知识预检 CLI 的 `--help` 和 `git diff --check` 通过。没有用真实 tokenizer 对书籍 bundle 执行预检。较早的 API 池/流水线回归及本机菜单交互证据见[开发与验证](development.md#2026-11-22-统一入口首批实施)及[检查点](handoffs/2026-11-22-unified-cli.md)。
 - 全功能项目/来源/知识/翻译/审阅/发布/TM/EPUB 菜单、确认摘要、跨平台 CI、真实终端完整人工验收和真实 Provider 验收尚未完成。
+
+## K5 执行接入前置验收（2026-11-22 快照）
+
+本节记录候选执行接入前的状态，已由本文顶部 2026-11-23 接入记录更新。以下仍适用的预算、授权、未知 intent 与语义审核边界以最新记录为准。
+
+- `已实现` `/knowledge-plan` 与 `/knowledge-review-plan` 只读预算预检；它们不调用 Provider，也不写候选。
+- `已实现` 执行入口核对选定配置的源/AI 根、source manifest、章节 map digest、实际 request model、预检 tokenizer SHA 和候选路径；候选目录需位于 `Knowledge/Candidates/` 下，允许同一身份的 run 恢复。
+- `已实现` 每个 Provider 请求使用请求级跨进程锁和 create-only intent；经过 schema/evidence/source/token-budget 校验的响应写入 checkpoint。未知响应不自动重发，完全匹配的已完成请求恢复复用；三份候选草稿完整且内容相同时可恢复补齐。
+- 当时验收结果：合成测试覆盖路径/模型错配、并发拒绝、有效 checkpoint 复用、未知响应不重发和草稿恢复约束；未运行实际 tokenizer 预检、Provider route/allowlist 核验或真实候选生成。逐证据审核和 reviewed 知识发布仍是阶段 3 的后续交付。
+- 回退/处置：未解决 intent 时保留整个候选运行目录，先由操作人核对 Provider 侧是否收到请求。目前没有重置未知请求的命令；不得删除 intent、改写 run identity 或换目录静默重跑。其他配置/来源变化使用新的预检，不覆盖已存在候选。
 
 ## 2026-11-22 知识与 TM provenance 只读接入
 
@@ -27,7 +53,7 @@
 - `已实现` `/tm-check` 使用明确输入的 TM 文件、来源归档、译文目录、AI 版目录和 source manifest；借助 `verify_ai_edition_index` 验证当前 AI 来源并构造 TM 审计所需映射。统一 CLI 不使用原 validator 的 `--project`/`--config` 分支，因为它通过 `Config.load_config` 加载配置。
 - 两个动作都是本地只读检查；TM 及译文检查会读取源文和译文来核对正文哈希/段落映射，知识检查会验证完整本地 bundles/edition。摘要声明数据读取范围，不输出正文，不读凭据、不联网、不写文件，只有 `yes` 才启动。
 - 定向验证：`.venv\Scripts\python.exe -m unittest tests.test_translator_cli tests.test_knowledge_provenance_audit tests.test_tm_provenance_unit tests.test_source_pipeline_linkage tests.test_source_editions tests.test_book_bundles -q` 为 102 项通过；相关 Python 文件编译、两项 validator `--help` 与 `git diff --check` 通过。调用项目路径、真实知识/TM、Provider 和配置的实际检查未执行。
-- 阶段 2 仍为`部分实现`：会话级路径上下文已经接入；知识候选生成与审核、翻译/审阅/发布和 EPUB 表单未接入；窄终端/取消恢复与 Ubuntu TUI 尚未人工验收。K5 实际预算预检/Provider 执行仍取决于已匹配 tokenizer、模型、授权与费用预算。
+- 本段为 2026-11-22 时点状态：当时知识候选生成与 Provider 审核执行尚未接入。当前菜单状态见本文顶部 2026-11-23 两个 K5 接入记录；真实知识审核、reviewed 发布、翻译和 EPUB 仍未验收，窄终端/Ubuntu TUI 也尚未人工验收。
 
 ## 2026-11-22 现有翻译计划只读预览接入
 
@@ -39,9 +65,10 @@
 ## 2026-11-22 会话内项目路径上下文
 
 - `已实现` `/project` 收集来源归档、catalog、checkpoint、bundle-set、来源/edition manifests、人读版、AI 版、可选 Knowledge 根目录、译文根目录及可选知识 provenance/TM 路径；应用前展示路径并要求输入 `yes`。拒绝或中断保留原上下文。
-- `已实现` `/source-check`、`/editions-check`、`/translation-plan`、`/knowledge-plan`、`/knowledge-review-plan`、`/knowledge-check` 与 `/tm-check` 会将已确认路径作为表单默认值；`knowledge_root` 在 `/project` 中可选，已保存的路径作为默认值，动作内输入其他值只覆盖单次操作。`/project-clear` 清空当前上下文，退出进程自动丢弃；不写持久配置或历史。
+- `已实现` `/source-check`、`/editions-check`、`/translation-plan`、`/knowledge-plan`、`/knowledge-review-plan`、`/knowledge-review`、`/knowledge-check` 与 `/tm-check` 会将已确认路径作为表单默认值；`knowledge_root` 在 `/project` 中可选，已保存的路径作为默认值，动作内输入其他值只覆盖单次操作。`/project-clear` 清空当前上下文，退出进程自动丢弃；不写持久配置或历史。
 - `已实现` `/knowledge-review-plan` 调用 `scripts/review_knowledge_candidates.py` 且省略 `--execute`；它读取当前 verified AI bundle、全书知识候选和 tokenizer，输出审核候选/批次及 token 预算，不读取凭据、不联网、不写文件或输出来源段落。模型 ID 仅是调用者声明，不验证模型与 tokenizer 的匹配。
-- 阶段 2 仍为`部分实现`：候选生成、Provider 驱动的正式知识审核、正式翻译、审阅/发布和 EPUB 工作流未接入；跨平台 TUI 及完整人工恢复验收未完成。
+- `已实现` `/knowledge-review` 在只读预检后可显式进入 Provider 执行，执行脚本要求匹配配置/实际 request model，检查数据类别授权，关闭 SDK 自动重试并用 intent/checkpoint/跨进程锁保护恢复。此功能已用 mock route 验证调用契约，不等于真实语义审核或 reviewer 独立性。
+- 阶段 2 仍为`部分实现`：真实知识审核、reviewed 发布、正式翻译、译文 AI reviewer/rework 和 EPUB 工作流未完成；跨平台 TUI 及完整人工恢复验收未完成。
 
 ## 2026-11-22 翻译计划本地审批材料链
 
@@ -95,11 +122,11 @@
 | --- | --- | --- |
 | 技术栈与交付 | `已实现` | 项目为 Python 本地 CLI。入口、数据流和模块职责见[架构与边界](architecture.md#当前结构)及[模块职责](architecture.md#模块职责)。 |
 | 功能入口 | `已实现` | `scripts/` 中有多个独立入口，包括 `run_kakuyomu_workflow.py`、`run_ai_translation_workflow.py`、`configure_api_pool.py`、来源/清单验证、知识抽取、审阅发布、TM 和 EPUB candidate。多数脚本提供 `main()` 并自行解析参数；具体调用关系以[架构与边界](architecture.md#模块职责)为准。 |
-| API 配置 | `部分实现` | `run_translator.py` 的 `/api` 与菜单动作调用 `scripts/configure_api_pool.py`；向导提供隐藏 Key 输入、schema v4 六项职责绑定、按角色授权、可选 embedding 配置、Windows 用户凭据持久化及 v1–v3 的显式职责升级。向导仍可独立使用；保存配置本身不验证真实端点、模型兼容性或质量。见[模型与 API 配置方案](model-provider-configuration-plan.md)及该脚本。 |
-| 常驻界面 | `部分实现` | `run_translator.py` 和 `translator_cli.py` 已提供方向键菜单、slash 命令与逐行回退；当前接入 API/会话路径、来源与版本检查、计划预览及审批材料、知识/TM provenance 检查、K5 知识及候选审核预算预检、单话人工审核表/结论/批准回执和受审核发布。知识候选生成、Provider 驱动的正式知识审核/翻译、AI reviewer/rework、批量发布、EPUB CLI 和跨平台完整 TUI 验收仍未完成。当前合成串接和回归证据见[单话审核闭环开发记录](development.md#2026-11-22-单话审核结论与受控发布-cli-接入)。 |
+| API 配置 | `部分实现` | `run_translator.py` 的 `/api` 与菜单动作调用 `scripts/configure_api_pool.py`；向导提供隐藏 Key 输入、schema v5 六项职责绑定与显式模型来源字段、按角色授权、可选 embedding 配置、Windows 用户凭据持久化及旧 profile 的显式升级。v1–v3 可升级职责并进入 v5，v4 可单独升级来源；来源未知时高暴露请求拒绝。向导仍可独立使用；保存配置本身不验证真实端点、模型兼容性或质量，当前用户 profile 未核验/迁移。见[模型与 API 配置方案](model-provider-configuration-plan.md)及该脚本。 |
+| 常驻界面 | `部分实现` | `run_translator.py` 和 `translator_cli.py` 已提供方向键菜单、slash 命令与逐行回退；当前接入 API/会话路径、来源与版本检查、计划预览及审批材料、知识/TM provenance 检查、K5 双确认候选生成与证据审核执行、单话人工审核表/结论/批准回执和受审核发布。K5 真实 Provider 审核及 reviewed 发布、Provider 翻译、译文 AI reviewer/rework、批量发布、EPUB CLI 和跨平台完整 TUI 验收仍未完成。K5 合成证据见[候选执行记录](#2026-11-23-k5-候选生成与可恢复执行接入)和[逐证据审核记录](#2026-11-23-k5-逐证据审核执行接入)。 |
 | 依赖与打包 | `部分实现` | `requirements.txt` 现有依赖上增加 `prompt_toolkit>=3.0.53,<4`；当前 `.venv` 使用 Python 3.14.7 并已安装 3.0.53。未发现 `pyproject.toml`、`setup.py` 或打包入口；Ubuntu Python 3.14 的安装和交互尚未验证。 |
 | 部署与验证 | `部分实现` | 没有应用容器、云服务或独立服务部署清单。GitHub Actions 在 Ubuntu/Windows Python 3.14 执行依赖检查、`scripts/run_unit_tests.py` 和 loopback mock E2E；CI 不验证真实服务或翻译质量。见[开发与验证](development.md#持续集成)。 |
-| 路线图关系 | `计划` | [路线图阶段 5](roadmap.md#阶段-5交互与部署条件阶段) 原为条件阶段。本计划将其范围收敛到用户已明确提出的本地统一 CLI/TUI；不据此启动其他部署形态。 |
+| 路线图关系 | `部分实现` | [路线图阶段 5](roadmap.md#阶段-5交互与部署条件阶段) 已包含本地统一 CLI/TUI 的局部实现；全功能、跨平台及部署验收仍未完成，不据此启动其他部署形态。 |
 
 ### 事实边界
 

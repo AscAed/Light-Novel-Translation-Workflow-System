@@ -1,6 +1,6 @@
 # 知识库治理
 
-> 全局知识分层、语义审核 AI、风险升级及翻译中知识变更闭环仍为`计划`；2026-11-18 已将全书 bundle 校验接入分批知识抽取，并将 bundle 身份绑定到概要和翻译入口。该增量不代表真实书籍知识已经生成或批准；跨系统契约见[全书到单话翻译目标方案](end-to-end-workflow-target.md#知识模型与审核)。
+> `部分实现` 全书知识候选生成与逐证据 AI 审核执行已接入统一 CLI，并使用当前 bundle、证据、预算和请求恢复门禁；目前只有合成验证，没有真实 Provider 审核结果。全局知识分层、独立审核者/语义质量验收、风险人工裁决及翻译中知识变更闭环仍为`计划`。2026-11-18 的 bundle 校验增量将 bundle 身份绑定到概要和翻译入口，但不代表真实书籍知识已生成或批准；跨系统契约见[全书到单话翻译目标方案](end-to-end-workflow-target.md#知识模型与审核)。
 
 > `计划` 知识候选、已批准快照、来源变更和 TM 隔离的分步任务与验收见[知识库与翻译闭环实施计划](end-to-end-workflow-target.md#知识库与翻译闭环实施计划)。读取当前批准快照不要求每次重新人工审核；写入/更正先形成候选并审核的完整闭环尚未实现。
 
@@ -15,6 +15,7 @@
 | 故事概要 | `Knowledge/STORY_SUMMARY.md` | 按章节裁剪上下文 | 文件存在；来源和审核流程未定义 |
 | 翻译记忆 | `Knowledge/translation_memory.json` | 段落向量检索与 few-shot | 运行时自动写入候选并原子替换；默认只检索来源核验过的审核快照，未配置快照时不注入 TM 示例；`ALLOW_UNREVIEWED_TM=true` 仅显式兼容调用可用，正式项目会拒绝；新条目有可选文件哈希/段落映射，旧条目无回填 |
 | 自动提取草稿 | 全书草稿位于 `Knowledge/`；单话草稿按来源版本与 bundle key 放在 `Knowledge/ChapterDrafts/` | 候选来源核查；单话候选可经人工回执发布并按当前章节进入翻译上下文 | 草稿不构成批准；概要审核、可选术语审核、bundle/source 绑定和翻译前全章节预检已接入。语义质量与审核者身份仍未验证 |
+| 全书候选与证据审核 | `Knowledge/Candidates/<run-id>/` | `/knowledge-generate` 生成绑定 verified bundle 的候选；`/knowledge-review` 逐项审核 claim/glossary 证据 | 本地入口、请求 intent/checkpoint、并发锁和未知结果拒绝重发已实现；只有合成验证。审核报告不发布 reviewed 知识；候选完整性、reviewer 独立性、语义质量和真实 Provider 均未验证 |
 
 ## 风险
 
@@ -32,13 +33,13 @@
 
 以下结论来自当前实现与已有验证记录，不代表已发生过具体知识污染事故：
 
-- 外部模型数据发送由 `PROVIDER_DATA_POLICY` 明确控制，默认空策略并拒绝远端请求。请求类别为 `source_text`、`translation_text`、`book_knowledge`、`evaluation_samples`；只要该调用包含的任一类别未获对应 Provider 授权，调用就在客户端边界失败。用户已授权 JOJO/JYQF 接收其职责所需的最小类别；默认空策略表示尚未在运行配置中显式启用，不是待用户补充授权。该决定不包括 Gemini embedding、Notion 或其他接收方。loopback OpenAI-compatible endpoint 与 RAG 直接使用的本地 HTTP mock 不属于外发授权判定；Gemini SDK 调用始终检查授权，E2E runner 为合成 fixture 显式配置测试 grant。
+- 外部模型数据发送由 `PROVIDER_DATA_POLICY` 明确控制，默认空策略并拒绝未授权远端请求。请求类别为 `source_text`、`translation_text`、`book_knowledge`、`evaluation_samples`；前三类书籍数据和组成未定义的评测样本按高暴露处理，仅显式 `overseas` 来源可通过来源门禁。非 loopback 请求还须通过对应 Provider 的类别 allowlist。loopback OpenAI-compatible endpoint 免类别 grant，但仍执行高暴露来源门禁；embedding 路径始终检查类别 grant，mock runner 注入的 Gemini grant 只适用于合成测试。当前没有生产调用点使用 `evaluation_samples`，低暴露字段白名单尚未定义。用户已授权 JOJO/JYQF 接收其职责所需的最小类别；该决定不包括 Gemini embedding、Notion 或其他接收方。
 - 流水线完成模型阶段并通过当前格式检查后会自动更新候选 TM；当前门禁拒绝空/非文本段落、段落数错配及逐段 `「」『』` 数量或顺序变化。未通过时不写译文或 TM。候选 TM 默认不参与检索；只有已加载的来源核验审核快照可进入提示词。通过格式门禁仍不等同于人工批准，也不能证明译文语义正确。
 - 正式新 run 中，只有共享 `TM_PATH` 存在某个稳定 `tm_key`、但当前 run 的 Drafts 没有对应输出时，该 TM 项不再被当成已提交章节；工作流可重新生成译文，并由逐章事务在成功提交时替换该键。若本 run 已有输出但来源/TM 不匹配，仍保留文件并停止。此规则解决跨 run 旧键阻塞，不提供 TM 历史版本；无法从旧输出恢复的孤立 TM 词对可能在成功重译时被替换。
 - 章节对齐使用启发式方法。对齐结果需要保留来源并可审查；仅仅成功生成向量或写入 JSON，不构成高质量双语样本的验收。
 - `auto_extract_knowledge.py` 生成的是实验性草稿：写入前校验响应结构、必填字段和同一原词的冲突译名，并拒绝覆盖既有草稿。`KNOWLEDGE_PROVENANCE_draft.json` 记录实际输入章节范围/哈希、tokenizer 与每批输入/响应哈希、段落覆盖、术语精确匹配和概要/设定/叙述候选的段落级来源指针。启用 `--full-book` 时，CLI 还要求当前 catalog、checkpoint、bundle-set、对应 AI bundle 和 human root；授权预检通过后复核 bundle 身份与逐话映射，再从 AI bundle 读取正文。`book_bundle` provenance 绑定来源快照 ID、AI bundle ID、bundle-set/AI 文件路径与哈希及 episode 数；摘要和翻译入口必须匹配当前同一组身份。全书 `input_coverage` 仍只证明已验证配置章节集覆盖，不证明其超出平台声明目录的完整性。来源指针证明模型引用了哪段输入，不证明语义主张正确；其他知识和历史 TM 条目仍可能缺来源、置信度或审核状态。不得因结构校验或来源命中就将模型建议提升为已批准知识。2026-11-18 试点 bundle loader 与合成消费路径通过；没有向真实 Provider 发送本书正文或生成真实候选。
 - 候选生成前可运行 `scripts/plan_knowledge_extraction.py`，只做本地 verified bundle、章节和 tokenizer/context/call-budget 预检，不调用 `Config.load_config`、不读取 `.env` 或 Provider key、不联网/写文件。命令要求显式传入当前 catalog、checkpoint、bundle-set、AI/人读根及本地 tokenizer；`--model-id` 是操作者声明，预检不验证 tokenizer 是否匹配该模型或端点模板。输出不含章节路径/正文；`minimum_provider_calls` 是已知下限，多批综合可能需要更多请求，价格未知时不估算费用。工具需在内存读取完整已验证 AI bundle 以复用真实批次规则；它不生成候选、检查服务可用性或审核语义。
-- 候选生成后可运行 `scripts/review_knowledge_candidates.py` 做证据绑定审核预检；它重新加载当前 verified AI bundle，并核验 `Glossary_draft.json`、`STORY_SUMMARY_draft.md`、`KNOWLEDGE_PROVENANCE_draft.json` 的哈希、全书覆盖、章节 map、段落 ID 和 claim/glossary evidence。默认不加载配置、不读 key、不联网/写文件；`--execute` 才加载 `PROOFREAD_MODEL`、检查 `source_text` 与 `book_knowledge` 授权并按批调用。每项必须得到 `approved`、`rejected` 或 `escalated`，`approved` 必须引用当前候选证据；理由不得复述来源原文，文本校验会归一化大小写/空白/标点并拒绝短证据整段复现及连续 16 个以上字母/数字字符的原文片段。该启发式不能阻止语义改写泄漏。批次 checkpoint 和最终报告不复制原文段落，绑定候选/bundle/model/tokenizer/预算并支持恢复。该报告不自动创建 reviewed glossary/summary，全部批准也仍须使用现有发布器和回执门禁。
+- 候选生成后可运行 `scripts/review_knowledge_candidates.py` 做证据绑定审核预检；它重新加载当前 verified AI bundle，并核验 `Glossary_draft.json`、`STORY_SUMMARY_draft.md`、`KNOWLEDGE_PROVENANCE_draft.json` 的哈希、全书覆盖、章节 map、段落 ID 和 claim/glossary evidence。默认不加载配置、不读 key、不联网/写文件；`--execute` 才按显式 `--project` 或 `--config` 加载项目配置，使用当前 `PROOFREAD_MODEL` 路由，绑定预检声明的实际 request model、来源根、AI 根、source manifest 和 `Knowledge/Candidates/<run-id>` 目录，并检查 `source_text` 与 `book_knowledge` 授权。SDK 自动重试关闭；每批请求前 create-only 写 `sent_unknown` intent，同一 run 由跨进程锁串行化；通过决定 schema 和 token budget 校验的响应写入带请求摘要的 checkpoint。完整匹配 checkpoint 可复用；只有 intent 而没有 checkpoint 时拒绝自动重发，需先人工核对 Provider 侧状态。统一入口 `/knowledge-review` 先做只读预检，再单独确认外发。每项必须得到 `approved`、`rejected` 或 `escalated`，`approved` 必须引用当前候选证据；理由不得复述来源原文，文本校验会归一化大小写/空白/标点并拒绝短证据整段复现及连续 16 个以上字母/数字字符的原文片段。该启发式不能阻止语义改写泄漏。批次 checkpoint 和最终报告不复制原文段落，绑定候选/bundle/model/tokenizer/预算并支持恢复。该报告不自动创建 reviewed glossary/summary；reviewer 独立性、候选完整性和语义质量均未证明，全部批准也仍须使用现有发布器和回执门禁。
 
 示例（从仓库根目录运行，所有路径需替换为当前已核验输入）：
 
@@ -75,10 +76,13 @@
   --context-window-tokens <positive-integer> `
   --max-output-tokens <positive-integer> `
   --safety-margin-tokens <positive-integer> `
-  --message-overhead-tokens <positive-integer>
+  --message-overhead-tokens <positive-integer> `
+  --expected-model-id <actual-request-model-id> `
+  --project <project-name> `
+  --execute
 ```
 
-`--execute` 仅在确认 `PROOFREAD_MODEL`、Provider 路由、`source_text`/`book_knowledge` allowlist、tokenizer/context 和费用预算后追加；它不会自动发布 reviewed glossary 或 summary。
+只有在确认 `PROOFREAD_MODEL` 实际路由、Provider 来源/类别授权、匹配 tokenizer/context 和费用预算后，才通过 `/knowledge-review` 的第二次确认执行；直接脚本执行也必须显式传入与预检相同的 `--model-id`、`--expected-model-id` 和项目配置。它不会自动发布 reviewed glossary 或 summary。当前没有未知 intent 的自动重置命令。
 - 2026-11-15 新增运行时 fail-closed 子项：`RAGEngine` 拒绝将精确命名为 `Glossary_draft.json` 的文件作为术语输入；翻译流水线启动时拒绝将 `Glossary_draft.json` 或 `STORY_SUMMARY_draft.md` 配置为正式输入，且在读取项目知识前失败。现有 `Glossary.json`、`STORY_SUMMARY.md` 和旧项目格式保持兼容。该检查仅基于抽取脚本的约定文件名；改名后的草稿仍可能被当作正式文件，不构成审核记录、批准 schema 或完整知识状态机。
 - 流水线与章节对齐器新写 TM 时在顶层可选 `source_provenance` 中按章节记录原文/译文文本哈希及每个 TM 对应的 1-based 段落序号；哈希针对读取后的 Unicode 文本重新编码为 UTF-8（文本 I/O 会统一换行），不是原始文件字节哈希。显式 `source_version_id` 的原始字节完整性由来源 manifest 的 `content_sha256` 独立验证。对齐无法精确映射时记录 `partial`/`unmatched`，不伪造引用。覆盖章节但未提供新索引时会移除该章旧索引，保留其他章节索引，避免元数据误指向新条目。旧 TM 不迁移，既有无来源条目仍不可追溯。
 - Mock 和单元测试可验证本地数据流、格式与失败行为，不能验证真实模型输出或知识正确性。任何知识发布标准都应分别说明自动测试证据与人工/真实样本验收证据。

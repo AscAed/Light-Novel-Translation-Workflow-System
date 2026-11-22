@@ -21,6 +21,7 @@ from api_pool_store import (
     provider_model_identity,
     required_categories_for_role,
     save_profile,
+    upgrade_profile_model_origins,
     upgrade_profile_roles,
 )
 from pipeline import (
@@ -43,6 +44,46 @@ ALL_CATEGORIES = ("source_text", "translation_text", "book_knowledge")
 
 def _ask(prompt, default=""):
     return input(prompt).strip() or default
+
+
+def _collect_model_origin(label):
+    origin_class = _ask(
+        f"{label}的模型生产方来源 [overseas/domestic/unknown，默认 unknown]：",
+        "unknown",
+    ).lower()
+    if origin_class not in {"overseas", "domestic", "unknown"}:
+        raise ValueError("模型来源必须是 overseas、domestic 或 unknown。")
+    if origin_class == "unknown":
+        return {
+            "model_origin_class": "unknown",
+            "model_producer": "",
+            "model_origin_evidence": "",
+            "model_origin_verified_at": "",
+        }
+    producer = _ask(f"{label}的模型生产方名称：")
+    evidence = _ask(f"{label}的来源依据（不含密钥）：")
+    verified_at = _ask(f"{label}来源核验日期（YYYY-MM-DD）：")
+    origin = {
+        "model_origin_class": origin_class,
+        "model_producer": producer,
+        "model_origin_evidence": evidence,
+        "model_origin_verified_at": verified_at,
+    }
+    if not producer or not evidence or not verified_at:
+        raise ValueError("模型来源分类必须填写生产方、依据和核验日期。")
+    return origin
+
+
+def _collect_model_origins(pool, embedding=None):
+    origins = {
+        slot: _collect_model_origin(f"API {slot}")
+        for slot in sorted(pool)
+    }
+    if embedding is not None:
+        origins["embedding"] = _collect_model_origin(
+            f"Embedding {embedding['provider']}/{embedding['model']}"
+        )
+    return origins
 
 
 def _persistent_profile_path():
@@ -151,6 +192,10 @@ def configure():
         raise ValueError("备用 API 必须存在且不同于所有已选择的主 API。")
     grants = {}
     used = set(assignments.values()) | ({fallback} if fallback else set())
+    active_pool = {slot: pool[slot] for slot in sorted(used)}
+    origins = _collect_model_origins(active_pool)
+    for slot, origin in origins.items():
+        active_pool[slot].update(origin)
     for slot in sorted(used):
         key = getpass.getpass(f"API {slot} 的 Key（不显示）：")
         if not key:
@@ -166,7 +211,6 @@ def configure():
         if _ask("确认授权这些类别用于相应职责？输入 yes 确认：").lower() != "yes":
             raise PermissionError("未获明确授权，未启用 API 池。")
         grants[f"pool-{slot}"] = sorted(categories)
-    active_pool = {slot: pool[slot] for slot in sorted(used)}
     embedding = _configure_embedding()
     return active_pool, assignments, fallback, grants, keys, embedding
 
@@ -222,6 +266,9 @@ def _configure_embedding():
     if _ask("确认授权该 Provider 处理原文文本？输入 yes 确认：").lower() != "yes":
         raise PermissionError("未获明确授权，未启用嵌入 Provider。")
     embedding["grants"] = ["source_text"]
+    embedding.update(
+        _collect_model_origin(f"Embedding {embedding['provider']}/{embedding['model']}")
+    )
     embedding["api_key"] = getpass.getpass("嵌入 API Key（不显示）：")
     if not embedding["api_key"]:
         raise ValueError("嵌入 API Key 不能为空。")
@@ -315,6 +362,7 @@ def _upgrade_saved_profile_roles(path, settings):
     if _ask("确认保存职责拆分？输入 yes：").lower() != "yes":
         print("未更改已保存配置。")
         return settings, None
+    model_origins = _collect_model_origins(pool, embedding)
 
     def authorize(provider, categories):
         print(f"{provider} 将新增接收类别：{', '.join(categories)}。")
@@ -336,8 +384,36 @@ def _upgrade_saved_profile_roles(path, settings):
             embedding is not None
             and embedding.get("allow_insecure_http") is True
         ),
+        model_origins=model_origins,
     )
-    print(f"已升级到职责配置 v4；旧 profile 备份为 {backup_path.name}。")
+    print(f"已升级到 API 池 v5；旧 profile 备份为 {backup_path.name}。")
+    return upgraded, backup_path
+
+
+def _upgrade_saved_profile_origins(path, settings):
+    pool, assignments, fallback, grants, keys, embedding = settings
+    origins = _collect_model_origins(pool, embedding)
+    print("模型来源分类（依据由配置者填写；不会按模型名或 endpoint 推断）：")
+    for slot, origin in origins.items():
+        print(f"  {slot}: {origin['model_origin_class']}")
+    if _ask("确认保存模型来源分类？输入 yes：").lower() != "yes":
+        print("未更改已保存配置。")
+        return settings, None
+    upgraded, backup_path = upgrade_profile_model_origins(
+        origins,
+        validate_url=validate_provider_base_url,
+        path=path,
+        allow_insecure_http_slots={
+            slot
+            for slot, entry in pool.items()
+            if entry.get("allow_insecure_http") is True
+        },
+        allow_insecure_http_embedding=(
+            embedding is not None
+            and embedding.get("allow_insecure_http") is True
+        ),
+    )
+    print(f"已升级到 API 池 v5；旧 profile 备份为 {backup_path.name}。")
     return upgraded, backup_path
 
 
@@ -436,6 +512,13 @@ def main(argv=None):
                 "是否将旧配置的职责拆分为 v4 独立角色？旧路由会作为默认值，并保留不含 Key 的旧 profile 备份。[y/N]："
             ).lower() in {"y", "yes"}:
                 settings, _ = _upgrade_saved_profile_roles(
+                    profile_path,
+                    settings,
+                )
+            elif version == 4 and _ask(
+                "是否将 v4 profile 升级为 v5 模型来源分类？未知来源会保留为 unknown，高暴露请求将被拒绝。[y/N]："
+            ).lower() in {"y", "yes"}:
+                settings, _ = _upgrade_saved_profile_origins(
                     profile_path,
                     settings,
                 )

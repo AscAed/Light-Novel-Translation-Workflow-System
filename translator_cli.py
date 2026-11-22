@@ -103,10 +103,22 @@ COMMANDS = (
         "knowledge-plan",
     ),
     Command(
+        "knowledge-generate",
+        "生成全书知识候选",
+        "先执行只读预算预检，再单独确认 Provider 调用。",
+        "knowledge-generate",
+    ),
+    Command(
         "knowledge-review-plan",
         "预检知识候选审核预算",
         "只读核验全书知识候选并计算审核批次预算。",
         "knowledge-review-plan",
+    ),
+    Command(
+        "knowledge-review",
+        "审核全书知识候选",
+        "先只读预检，再单独确认 Provider 证据审核。",
+        "knowledge-review",
     ),
     Command(
         "knowledge-check",
@@ -1260,6 +1272,11 @@ def _project_default(
     return value or fallback
 
 
+def _is_reparse_point(path: Path) -> bool:
+    is_junction = getattr(path, "is_junction", None)
+    return path.is_symlink() or (callable(is_junction) and is_junction())
+
+
 def _prompt_path(
     input_fn: Callable[[str], str],
     prompt: str,
@@ -1581,6 +1598,333 @@ def _run_knowledge_plan(
     )
 
 
+def _run_knowledge_generation(
+    process_runner: Callable[..., subprocess.CompletedProcess],
+    input_fn: Callable[[str], str],
+    output: TextIO,
+    project_context: dict[str, str] | None = None,
+) -> None:
+    try:
+        source_root = _prompt_path(
+            input_fn,
+            "来源归档根目录",
+            _project_default(project_context, "source_root"),
+        )
+        catalog = _prompt_path(
+            input_fn,
+            "原始 catalog 相对来源根目录路径",
+            _project_default(project_context, "catalog"),
+        )
+        checkpoint = _prompt_path(
+            input_fn,
+            "当前完整 checkpoint 相对来源根目录路径",
+            _project_default(project_context, "checkpoint"),
+        )
+        bundle_set = _prompt_path(
+            input_fn,
+            "已验证 bundle-set 相对来源根目录路径",
+            _project_default(project_context, "bundle_set"),
+        )
+        manifest = _text_with_default(
+            input_fn,
+            "来源 manifest 相对路径",
+            _project_default(project_context, "manifest", "source_manifest.json"),
+        )
+        edition_manifest = _text_with_default(
+            input_fn,
+            "双版本 manifest 相对路径",
+            _project_default(
+                project_context,
+                "edition_manifest",
+                "source_editions_manifest.json",
+            ),
+        )
+        human_root = _prompt_path(
+            input_fn,
+            "人读版目录",
+            _project_default(project_context, "human_root"),
+        )
+        ai_root = _prompt_path(
+            input_fn,
+            "AI 版目录",
+            _project_default(project_context, "ai_root"),
+        )
+        knowledge_root = _prompt_path(
+            input_fn,
+            "项目 Knowledge 目录",
+            _project_default(project_context, "knowledge_root"),
+        )
+        project = input_fn("项目名（与 JSON 配置二选一）> ").strip()
+        config_file = input_fn("JSON 配置文件路径（与项目名二选一）> ").strip()
+        tokenizer_json = input_fn("匹配模型的 tokenizer.json 路径 > ").strip()
+        model_id = input_fn("计划使用的实际请求模型 ID > ").strip()
+        max_input_characters = _positive_integer(
+            input_fn("最大输入字符数 > ").strip()
+        )
+        context_window_tokens = _positive_integer(
+            input_fn("context window tokens > ").strip()
+        )
+        max_output_tokens = _positive_integer(
+            input_fn("每次最大输出 tokens > ").strip()
+        )
+        safety_margin_tokens = _positive_integer(
+            input_fn("安全余量 tokens > ").strip()
+        )
+        message_overhead_tokens = _positive_integer(
+            input_fn("每请求消息开销 tokens > ").strip()
+        )
+        max_provider_calls = _positive_integer(
+            _text_with_default(
+                input_fn,
+                "最大 Provider 调用数（1-100）",
+                "100",
+            ),
+            maximum=100,
+        )
+        candidate_id = input_fn(
+            "Knowledge/Candidates 下的运行 ID（可用于恢复）> "
+        ).strip()
+    except KeyboardInterrupt:
+        print("已取消全书知识候选生成。", file=output)
+        return
+    except ValueError:
+        print("预算参数必须是允许范围内的正整数；未启动预检。", file=output)
+        return
+
+    if not all(
+        (
+            source_root,
+            catalog,
+            checkpoint,
+            bundle_set,
+            manifest,
+            edition_manifest,
+            human_root,
+            ai_root,
+            knowledge_root,
+            tokenizer_json,
+            model_id,
+            candidate_id,
+        )
+    ):
+        print("必填路径为空，已取消全书知识候选生成。", file=output)
+        return
+    if bool(project) == bool(config_file):
+        print("请只填写项目名或 JSON 配置文件其中一项。", file=output)
+        return
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", candidate_id):
+        print("运行 ID 格式无效；未启动预检。", file=output)
+        return
+
+    candidate_root = Path(knowledge_root) / "Candidates"
+    requested_candidate_dir = candidate_root / candidate_id
+    if (
+        _is_reparse_point(Path(knowledge_root))
+        or _is_reparse_point(candidate_root)
+        or _is_reparse_point(requested_candidate_dir)
+    ):
+        print("候选运行目录不能通过符号链接或 junction 指向其他路径。", file=output)
+        return
+    candidate_dir = requested_candidate_dir.resolve(strict=False)
+    if candidate_dir.parent != candidate_root.resolve(strict=False):
+        print("候选运行目录必须是 Knowledge/Candidates 的直接子目录。", file=output)
+        return
+
+    plan_arguments = [
+        "--source-root",
+        source_root,
+        "--catalog",
+        catalog,
+        "--checkpoint",
+        checkpoint,
+        "--bundle-set",
+        bundle_set,
+        "--manifest",
+        manifest,
+        "--edition-manifest",
+        edition_manifest,
+        "--human-root",
+        human_root,
+        "--ai-root",
+        ai_root,
+        "--tokenizer-json",
+        tokenizer_json,
+        "--model-id",
+        model_id,
+        "--max-input-characters",
+        str(max_input_characters),
+        "--context-window-tokens",
+        str(context_window_tokens),
+        "--max-output-tokens",
+        str(max_output_tokens),
+        "--safety-margin-tokens",
+        str(safety_margin_tokens),
+        "--message-overhead-tokens",
+        str(message_overhead_tokens),
+        "--max-provider-calls",
+        str(max_provider_calls),
+    ]
+    print(
+        "只读预检将核验当前 verified AI bundle 和 tokenizer，并计算请求预算；"
+        "不读取凭据、不联网、不写文件，也不会输出来源正文。",
+        file=output,
+    )
+    try:
+        confirmation = input_fn("开始只读预检？输入 yes 确认 > ").strip().casefold()
+    except KeyboardInterrupt:
+        print("已取消；未读取项目来源。", file=output)
+        return
+    if confirmation != "yes":
+        print("已取消；未读取项目来源。", file=output)
+        return
+
+    plan_script = REPO_ROOT / "scripts" / "plan_knowledge_extraction.py"
+    try:
+        plan_result = process_runner(
+            [
+                sys.executable,
+                str(plan_script),
+                *plan_arguments,
+            ],
+            cwd=str(REPO_ROOT),
+            check=False,
+            shell=False,
+            stdin=None,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    except (KeyboardInterrupt, OSError, ValueError, subprocess.SubprocessError):
+        print("知识预算预检未完成；未启动 Provider 调用。", file=output)
+        return
+    if plan_result.returncode:
+        print(
+            f"知识预算预检未通过（退出码：{plan_result.returncode}）；"
+            "未启动 Provider 调用。",
+            file=output,
+        )
+        return
+    try:
+        report = json.loads(plan_result.stdout)
+        if (
+            not isinstance(report, dict)
+            or report.get("status") != "ready_for_extraction"
+            or not isinstance(report.get("tokenizer_sha256"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", report["tokenizer_sha256"])
+            or not isinstance(report.get("book_bundle"), dict)
+            or not isinstance(
+                report["book_bundle"].get("ai_bundle_relative_path"),
+                str,
+            )
+        ):
+            raise ValueError
+    except (TypeError, json.JSONDecodeError, ValueError):
+        print("知识预算预检未返回有效报告；未启动 Provider 调用。", file=output)
+        return
+
+    print(
+        "预检通过："
+        f"{report['episode_count']} 话，{report['paragraph_count']} 段，"
+        f"{report['extraction_batch_count']} 个抽取批次，至少 "
+        f"{report['minimum_provider_calls']} 次、最多 "
+        f"{report['max_provider_calls']} 次请求。"
+        f"\n模型声明：{model_id}；tokenizer SHA-256：{report['tokenizer_sha256']}"
+        f"\n候选目录：{candidate_dir}"
+        "\n下一步会把日文来源文本与提取出的知识候选发送给所选 Provider，"
+        "类别为 source_text 和 book_knowledge。端点、实际费用及 tokenizer/模型兼容性"
+        "仍需项目配置与服务方核实；单次未知响应会留下 intent 并阻止自动重发。",
+        file=output,
+    )
+    try:
+        confirmation = input_fn(
+            "确认调用 Provider 并创建或恢复此候选运行？输入 yes 确认 > "
+        ).strip().casefold()
+    except KeyboardInterrupt:
+        print("已取消；Provider 未被调用。", file=output)
+        return
+    if confirmation != "yes":
+        print("已取消；Provider 未被调用。", file=output)
+        return
+
+    execution_arguments = [
+        "--full-book",
+        "--max-input-characters",
+        str(max_input_characters),
+        "--tokenizer-json",
+        tokenizer_json,
+        "--context-window-tokens",
+        str(context_window_tokens),
+        "--max-output-tokens",
+        str(max_output_tokens),
+        "--safety-margin-tokens",
+        str(safety_margin_tokens),
+        "--message-overhead-tokens",
+        str(message_overhead_tokens),
+        "--max-provider-calls",
+        str(max_provider_calls),
+        "--catalog",
+        catalog,
+        "--checkpoint",
+        checkpoint,
+        "--bundle-set",
+        bundle_set,
+        "--book-bundle",
+        report["book_bundle"]["ai_bundle_relative_path"],
+        "--human-root",
+        human_root,
+        "--source-manifest",
+        manifest,
+        "--edition-manifest",
+        edition_manifest,
+        "--project" if project else "--config",
+        project or config_file,
+        "--candidate-dir",
+        str(candidate_dir),
+        "--expected-source-root",
+        source_root,
+        "--expected-ai-root",
+        ai_root,
+        "--expected-manifest",
+        manifest,
+        "--expected-model-id",
+        model_id,
+        "--expected-tokenizer-sha256",
+        report["tokenizer_sha256"],
+    ]
+    try:
+        result = process_runner(
+            [
+                sys.executable,
+                str(REPO_ROOT / "scripts" / "auto_extract_knowledge.py"),
+                *execution_arguments,
+            ],
+            cwd=str(REPO_ROOT),
+            check=False,
+            shell=False,
+            stdin=None,
+            stdout=None,
+            stderr=None,
+        )
+    except (KeyboardInterrupt, OSError, ValueError, subprocess.SubprocessError):
+        print(
+            "知识候选执行未完成；请检查候选运行目录的 intent、checkpoint 和草稿后再恢复。",
+            file=output,
+        )
+        return
+    if result.returncode:
+        print(
+            f"知识候选执行未通过（退出码：{result.returncode}）；"
+            "请检查候选运行目录的恢复状态。",
+            file=output,
+        )
+        return
+    if project_context is not None:
+        project_context["knowledge_provenance"] = str(
+            candidate_dir / "KNOWLEDGE_PROVENANCE_draft.json"
+        )
+    print("知识候选草稿已生成；草稿仍需人工审核。", file=output)
+
+
 def _run_knowledge_review_plan(
     process_runner: Callable[..., subprocess.CompletedProcess],
     input_fn: Callable[[str], str],
@@ -1743,6 +2087,298 @@ def _run_knowledge_review_plan(
         process_runner,
         input_fn,
         output,
+    )
+
+
+def _run_knowledge_review(
+    process_runner: Callable[..., subprocess.CompletedProcess],
+    input_fn: Callable[[str], str],
+    output: TextIO,
+    project_context: dict[str, str] | None = None,
+) -> None:
+    try:
+        source_root = _prompt_path(
+            input_fn,
+            "来源归档根目录",
+            _project_default(project_context, "source_root"),
+        )
+        catalog = _prompt_path(
+            input_fn,
+            "当前 catalog 相对来源根目录路径",
+            _project_default(project_context, "catalog"),
+        )
+        checkpoint = _prompt_path(
+            input_fn,
+            "当前完整 checkpoint 相对来源根目录路径",
+            _project_default(project_context, "checkpoint"),
+        )
+        bundle_set = _prompt_path(
+            input_fn,
+            "当前 verified bundle-set 相对来源根目录路径",
+            _project_default(project_context, "bundle_set"),
+        )
+        manifest = _text_with_default(
+            input_fn,
+            "来源 manifest 相对路径",
+            _project_default(project_context, "manifest", "source_manifest.json"),
+        )
+        edition_manifest = _text_with_default(
+            input_fn,
+            "双版本 manifest 相对路径",
+            _project_default(
+                project_context,
+                "edition_manifest",
+                "source_editions_manifest.json",
+            ),
+        )
+        human_root = _prompt_path(
+            input_fn,
+            "人读版目录",
+            _project_default(project_context, "human_root"),
+        )
+        ai_root = _prompt_path(
+            input_fn,
+            "AI 版目录",
+            _project_default(project_context, "ai_root"),
+        )
+        knowledge_root = _prompt_path(
+            input_fn,
+            "Knowledge/Candidates 下的候选运行目录",
+            _project_default(project_context, "knowledge_candidate_dir"),
+        )
+        project = input_fn("项目名（与 JSON 配置二选一）> ").strip()
+        config_file = input_fn("JSON 配置文件路径（与项目名二选一）> ").strip()
+        tokenizer_json = input_fn("匹配实际请求模型的 tokenizer.json 路径 > ").strip()
+        model_id = input_fn("实际请求模型 ID > ").strip()
+        context_window_tokens = _positive_integer(
+            input_fn("context window tokens > ").strip()
+        )
+        max_output_tokens = _positive_integer(
+            input_fn("每次最大输出 tokens > ").strip()
+        )
+        safety_margin_tokens = _positive_integer(
+            input_fn("安全余量 tokens > ").strip()
+        )
+        message_overhead_tokens = _positive_integer(
+            input_fn("每请求消息开销 tokens > ").strip()
+        )
+        max_provider_calls = _positive_integer(
+            _text_with_default(
+                input_fn,
+                "最大 Provider 调用数（1-100）",
+                "100",
+            ),
+            maximum=100,
+        )
+    except KeyboardInterrupt:
+        print("已取消知识候选审核。", file=output)
+        return
+    except ValueError:
+        print("预算参数必须是允许范围内的正整数；未启动预检。", file=output)
+        return
+
+    if not all(
+        (
+            source_root,
+            catalog,
+            checkpoint,
+            bundle_set,
+            human_root,
+            ai_root,
+            knowledge_root,
+            tokenizer_json,
+            model_id,
+        )
+    ):
+        print("必填路径为空，已取消知识候选审核。", file=output)
+        return
+    if bool(project) == bool(config_file):
+        print("请只填写项目名或 JSON 配置文件其中一项。", file=output)
+        return
+
+    arguments = [
+        "--knowledge-root",
+        knowledge_root,
+        "--source-root",
+        source_root,
+        "--manifest",
+        manifest,
+        "--edition-manifest",
+        edition_manifest,
+        "--catalog",
+        catalog,
+        "--checkpoint",
+        checkpoint,
+        "--bundle-set",
+        bundle_set,
+        "--human-root",
+        human_root,
+        "--ai-root",
+        ai_root,
+        "--tokenizer-json",
+        tokenizer_json,
+        "--model-id",
+        model_id,
+        "--context-window-tokens",
+        str(context_window_tokens),
+        "--max-output-tokens",
+        str(max_output_tokens),
+        "--safety-margin-tokens",
+        str(safety_margin_tokens),
+        "--message-overhead-tokens",
+        str(message_overhead_tokens),
+        "--max-provider-calls",
+        str(max_provider_calls),
+    ]
+    script = REPO_ROOT / "scripts" / "review_knowledge_candidates.py"
+    print(
+        "只读预检将核验当前 verified AI bundle、候选证据和 tokenizer，"
+        "计算批次与 token 预算；不加载配置或凭据，不联网、不写文件，"
+        "也不输出来源段落或候选正文。",
+        file=output,
+    )
+    try:
+        confirmation = input_fn("开始只读预检？输入 yes 确认 > ").strip().casefold()
+    except KeyboardInterrupt:
+        print("已取消；未读取候选或来源。", file=output)
+        return
+    if confirmation != "yes":
+        print("已取消；未读取候选或来源。", file=output)
+        return
+
+    try:
+        plan_result = process_runner(
+            [
+                sys.executable,
+                str(script),
+                *arguments,
+            ],
+            cwd=str(REPO_ROOT),
+            check=False,
+            shell=False,
+            stdin=None,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    except (KeyboardInterrupt, OSError, ValueError, subprocess.SubprocessError):
+        print("知识审核预检未完成；未启动 Provider 调用。", file=output)
+        return
+    if plan_result.returncode:
+        print(
+            f"知识审核预检未通过（退出码：{plan_result.returncode}）；"
+            "未启动 Provider 调用。",
+            file=output,
+        )
+        return
+    try:
+        report = json.loads(plan_result.stdout)
+        if (
+            not isinstance(report, dict)
+            or report.get("status") != "plan_ready"
+            or report.get("model_id") != model_id
+            or report.get("model_id_source") != "caller_declared_not_verified"
+            or type(report.get("review_candidate_count")) is not int
+            or type(report.get("review_batch_count")) is not int
+            or type(report.get("minimum_provider_calls")) is not int
+            or not isinstance(report.get("tokenizer_sha256"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", report["tokenizer_sha256"])
+        ):
+            raise ValueError
+    except (TypeError, json.JSONDecodeError, ValueError):
+        print("知识审核预检未返回有效报告；未启动 Provider 调用。", file=output)
+        return
+
+    print(
+        "预检通过："
+        f"{report['review_candidate_count']} 项候选，"
+        f"{report['review_batch_count']} 批，至少 "
+        f"{report['minimum_provider_calls']} 次请求。"
+        f"\n模型声明：{model_id}；tokenizer SHA-256：{report['tokenizer_sha256']}"
+        f"\n候选目录：{knowledge_root}"
+        "\n下一步会将候选知识及其引用的 AI 版证据段落发送到配置所选 Provider，"
+        "类别为 source_text 和 book_knowledge。此命令只生成审核报告，不发布知识；"
+        "模型/tokenizer 匹配、远端授权、endpoint 和费用仍须核实。未知响应会留下"
+        " intent 并阻止自动重发。",
+        file=output,
+    )
+    try:
+        confirmation = input_fn(
+            "确认向配置的 Provider 发送审核输入？输入 yes 确认 > "
+        ).strip().casefold()
+    except KeyboardInterrupt:
+        print("已取消；Provider 未被调用。", file=output)
+        return
+    if confirmation != "yes":
+        print("已取消；Provider 未被调用。", file=output)
+        return
+
+    execution_arguments = [
+        *arguments,
+        "--execute",
+        "--expected-model-id",
+        report["model_id"],
+        "--project" if project else "--config",
+        project or config_file,
+    ]
+    try:
+        result = process_runner(
+            [
+                sys.executable,
+                str(script),
+                *execution_arguments,
+            ],
+            cwd=str(REPO_ROOT),
+            check=False,
+            shell=False,
+            stdin=None,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    except (KeyboardInterrupt, OSError, ValueError, subprocess.SubprocessError):
+        print(
+            "知识审核执行状态不确定；请检查候选目录中的 intent、checkpoint 和报告，"
+            "不要直接重发未完成批次。",
+            file=output,
+        )
+        return
+    if result.returncode:
+        print(
+            f"知识审核未通过（退出码：{result.returncode}）；请检查候选目录中的 "
+            "intent、checkpoint 和报告；未自动重发或发布知识。",
+            file=output,
+        )
+        return
+    try:
+        execution_report = json.loads(result.stdout)
+        counts = execution_report["decision_counts"]
+        report_name = execution_report["output"]
+        status = execution_report["status"]
+        if (
+            status not in {"all_candidates_approved", "resolution_required", "already_reviewed"}
+            or not isinstance(report_name, str)
+            or not isinstance(counts, dict)
+            or any(type(counts.get(key)) is not int for key in ("approved", "rejected", "escalated"))
+            or execution_report.get("automatic_publication") != "not_performed"
+        ):
+            raise ValueError
+    except (KeyError, TypeError, json.JSONDecodeError, ValueError):
+        print(
+            "知识审核已返回但报告格式无法确认；请检查候选目录中的审核报告和 checkpoint。",
+            file=output,
+        )
+        return
+    if project_context is not None:
+        project_context["knowledge_review_report"] = str(
+            Path(knowledge_root) / report_name
+        )
+    print(
+        f"知识审核完成：{status}；approved={counts['approved']}，"
+        f"rejected={counts['rejected']}，escalated={counts['escalated']}。"
+        f"\n报告：{Path(knowledge_root) / report_name}"
+        "\n未自动发布知识；请按现有回执门禁处理明确批准项。",
+        file=output,
     )
 
 
@@ -2059,8 +2695,22 @@ def dispatch(
             output,
             project_context,
         )
+    elif name == "knowledge-generate":
+        _run_knowledge_generation(
+            process_runner,
+            input_fn,
+            output,
+            project_context,
+        )
     elif name == "knowledge-review-plan":
         _run_knowledge_review_plan(
+            process_runner,
+            input_fn,
+            output,
+            project_context,
+        )
+    elif name == "knowledge-review":
+        _run_knowledge_review(
             process_runner,
             input_fn,
             output,

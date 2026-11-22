@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import hashlib
 import json
+import os
 import re
 import sys
 from datetime import datetime, timezone
@@ -28,6 +29,7 @@ from knowledge_batching import (  # noqa: E402
     plan_paragraph_batches,
     validate_batch_budget,
 )
+from knowledge_extraction_execution import lock_knowledge_review  # noqa: E402
 from scripts.apply_knowledge_review import (  # noqa: E402
     _MAX_INPUT_BYTES,
     _read_json_child,
@@ -121,6 +123,72 @@ def _bundle_identity(bundle: dict) -> dict:
             raise ValueError("Verified book bundle identity is incomplete.")
         identity[field] = value
     return identity
+
+
+def _same_resolved_path(left, right) -> bool:
+    try:
+        return os.path.normcase(
+            str(Path(left).resolve(strict=False))
+        ) == os.path.normcase(str(Path(right).resolve(strict=False)))
+    except (OSError, RuntimeError, ValueError, TypeError):
+        return False
+
+
+def _is_reparse_point(path: Path) -> bool:
+    is_junction = getattr(path, "is_junction", None)
+    return path.is_symlink() or (callable(is_junction) and is_junction())
+
+
+def _validate_execution_bindings(args, actual_model_id: str, config) -> None:
+    workspace = Path(config.WORKSPACE_DIR)
+    source_root = Path(config.RAW_DIR)
+    ai_root = Path(config.AI_EDITION_ROOT or "")
+    configured_manifest = config.SOURCE_MANIFEST_PATH
+    candidate_root = Path(args.knowledge_root)
+    knowledge_root = workspace / "Knowledge"
+    candidates_parent = workspace / "Knowledge" / "Candidates"
+    if (
+        not config.WORKSPACE_DIR
+        or not config.RAW_DIR
+        or not config.AI_EDITION_ROOT
+        or not isinstance(configured_manifest, str)
+        or not configured_manifest.strip()
+        or any(
+            _is_reparse_point(path)
+            for path in (
+                workspace,
+                source_root,
+                ai_root,
+                knowledge_root,
+                candidates_parent,
+                candidate_root,
+            )
+        )
+    ):
+        raise ValueError("Configured knowledge review paths are incomplete or linked.")
+    if not _same_resolved_path(source_root, args.source_root):
+        raise ValueError("Configured source root differs from the review input.")
+    if not _same_resolved_path(ai_root, args.ai_root):
+        raise ValueError("Configured AI edition root differs from the review input.")
+    expected_manifest = Path(args.manifest)
+    if not expected_manifest.is_absolute():
+        expected_manifest = source_root / expected_manifest
+    configured_manifest_path = Path(configured_manifest)
+    if not configured_manifest_path.is_absolute():
+        configured_manifest_path = source_root / configured_manifest_path
+    if not _same_resolved_path(configured_manifest_path, expected_manifest):
+        raise ValueError("Configured source manifest differs from the review input.")
+    candidates_parent = candidates_parent.resolve(strict=False)
+    candidate_root = candidate_root.resolve(strict=False)
+    if (
+        candidate_root.parent != candidates_parent
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", candidate_root.name)
+    ):
+        raise ValueError(
+            "Knowledge review input must be a named child of Knowledge/Candidates."
+        )
+    if actual_model_id != args.expected_model_id:
+        raise ValueError("Configured request model differs from the review preflight.")
 
 
 def _load_current_review_inputs(
@@ -395,6 +463,9 @@ def _run_identity(
         "provider_id": provider_id,
         "provider_fingerprint": provider_fingerprint,
         "tokenizer_sha256": plan["tokenizer_sha256"],
+        "review_system_prompt_sha256": hashlib.sha256(
+            KNOWLEDGE_REVIEW_SYSTEM_PROMPT.encode("utf-8")
+        ).hexdigest(),
         "context_window_tokens": plan["context_window_tokens"],
         "max_output_tokens_per_request": plan["max_output_tokens_per_request"],
         "safety_margin_tokens": plan["safety_margin_tokens"],
@@ -406,6 +477,43 @@ def _run_identity(
 
 def _checkpoint_filename(run_id: str, batch_index: int) -> str:
     return f".knowledge-ai-review-{run_id}-batch-{batch_index:04d}.json"
+
+
+def _intent_filename(run_id: str, batch_index: int) -> str:
+    return f".knowledge-ai-review-{run_id}-batch-{batch_index:04d}.intent.json"
+
+
+def _request_sha256(
+    *,
+    run_id: str,
+    batch_index: int,
+    batch_input_sha256: str,
+    provider_id: str,
+    model_id: str,
+    plan: dict,
+) -> str:
+    return hashlib.sha256(
+        _canonical_json(
+            {
+                "run_id": run_id,
+                "batch_index": batch_index,
+                "batch_input_sha256": batch_input_sha256,
+                "provider_id": provider_id,
+                "model_id": model_id,
+                "tokenizer_sha256": plan["tokenizer_sha256"],
+                "max_input_tokens_per_request": plan[
+                    "max_input_tokens_per_request"
+                ],
+                "max_output_tokens_per_request": plan[
+                    "max_output_tokens_per_request"
+                ],
+                "system_prompt_sha256": hashlib.sha256(
+                    KNOWLEDGE_REVIEW_SYSTEM_PROMPT.encode("utf-8")
+                ).hexdigest(),
+                "response_format": {"type": "json_object"},
+            }
+        )
+    ).hexdigest()
 
 
 def _review_budget(plan: dict) -> dict:
@@ -425,6 +533,95 @@ def _review_budget(plan: dict) -> dict:
     }
 
 
+def _load_intent(
+    knowledge_root: str,
+    filename: str,
+    *,
+    run_id: str,
+    batch_index: int,
+    batch_input_sha256: str,
+    provider_id: str,
+    model_id: str,
+    tokenizer_sha256: str,
+    estimated_input_tokens: int,
+    request_sha256: str,
+) -> dict | None:
+    path = resolve_child_path(knowledge_root, filename, allow_missing=True)
+    if not path.exists() and not path.is_symlink():
+        return None
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("Knowledge review intent must be a regular file.")
+    _, intent = _read_json_child(knowledge_root, filename)
+    expected_fields = {
+        "schema_version",
+        "run_id",
+        "batch_index",
+        "batch_input_sha256",
+        "provider_id",
+        "model_id",
+        "tokenizer_sha256",
+        "estimated_input_tokens",
+        "request_sha256",
+        "status",
+        "created_at_utc",
+    }
+    if (
+        set(intent) != expected_fields
+        or type(intent.get("schema_version")) is not int
+        or intent["schema_version"] != 1
+        or intent.get("run_id") != run_id
+        or type(intent.get("batch_index")) is not int
+        or intent.get("batch_index") != batch_index
+        or intent.get("batch_input_sha256") != batch_input_sha256
+        or intent.get("provider_id") != provider_id
+        or intent.get("model_id") != model_id
+        or intent.get("tokenizer_sha256") != tokenizer_sha256
+        or type(intent.get("estimated_input_tokens")) is not int
+        or intent.get("estimated_input_tokens") != estimated_input_tokens
+        or intent.get("request_sha256") != request_sha256
+        or intent.get("status") != "sent_unknown"
+        or not isinstance(intent.get("created_at_utc"), str)
+    ):
+        raise ValueError("Knowledge review intent identity does not match.")
+    return intent
+
+
+def _write_intent(knowledge_root: str, filename: str, intent: dict) -> None:
+    content = _canonical_json(intent)
+    if len(content) > _MAX_REVIEW_ARTIFACT_BYTES:
+        raise ValueError("Knowledge review intent exceeds the size limit.")
+    write_new_child_bytes_atomically(knowledge_root, filename, content)
+
+
+def _validate_checkpoint_intent(
+    knowledge_root: str,
+    checkpoint: dict,
+    *,
+    run_id: str,
+    batch_index: int,
+    batch_input_sha256: str,
+    provider_id: str,
+    plan: dict,
+    request_sha256: str,
+) -> None:
+    if checkpoint["schema_version"] == 1:
+        return
+    intent = _load_intent(
+        knowledge_root,
+        _intent_filename(run_id, batch_index),
+        run_id=run_id,
+        batch_index=batch_index,
+        batch_input_sha256=batch_input_sha256,
+        provider_id=provider_id,
+        model_id=plan["model_id"],
+        tokenizer_sha256=plan["tokenizer_sha256"],
+        estimated_input_tokens=checkpoint["estimated_input_tokens"],
+        request_sha256=request_sha256,
+    )
+    if intent is None:
+        raise ValueError("Knowledge review checkpoint has no matching request intent.")
+
+
 def _load_checkpoint(
     knowledge_root: str,
     filename: str,
@@ -438,6 +635,7 @@ def _load_checkpoint(
     expected_input_tokens: int,
     max_input_tokens: int,
     candidates: list[dict],
+    expected_request_sha256: str,
 ) -> dict | None:
     path = resolve_child_path(knowledge_root, filename, allow_missing=True)
     if not path.exists() and not path.is_symlink():
@@ -445,7 +643,7 @@ def _load_checkpoint(
     if path.is_symlink() or not path.is_file():
         raise ValueError("Knowledge review checkpoint must be a regular file.")
     _, checkpoint = _read_json_child(knowledge_root, filename)
-    expected_fields = {
+    base_fields = {
         "schema_version",
         "run_id",
         "batch_index",
@@ -458,10 +656,18 @@ def _load_checkpoint(
         "response_sha256",
         "decisions",
     }
+    schema_version = checkpoint.get("schema_version")
+    expected_fields = (
+        base_fields
+        if schema_version == 1
+        else base_fields | {"request_sha256"}
+        if schema_version == 2
+        else set()
+    )
     if (
         set(checkpoint) != expected_fields
         or type(checkpoint.get("schema_version")) is not int
-        or checkpoint["schema_version"] != 1
+        or schema_version not in {1, 2}
         or checkpoint.get("run_id") != run_id
         or isinstance(checkpoint.get("batch_index"), bool)
         or not isinstance(checkpoint.get("batch_index"), int)
@@ -484,6 +690,10 @@ def _load_checkpoint(
         )
         or not isinstance(checkpoint.get("response_sha256"), str)
         or not _SHA256_PATTERN.fullmatch(checkpoint["response_sha256"])
+        or (
+            schema_version == 2
+            and checkpoint.get("request_sha256") != expected_request_sha256
+        )
     ):
         raise ValueError("Knowledge review checkpoint identity does not match.")
     decisions = validate_knowledge_review_decisions(
@@ -549,6 +759,14 @@ def _validate_existing_report(
         batch_input_sha256 = hashlib.sha256(
             batch["user_text"].encode("utf-8")
         ).hexdigest()
+        request_sha256 = _request_sha256(
+            run_id=run_id,
+            batch_index=batch_index,
+            batch_input_sha256=batch_input_sha256,
+            provider_id=provider_id,
+            model_id=plan["model_id"],
+            plan=plan,
+        )
         checkpoint = _load_checkpoint(
             knowledge_root,
             _checkpoint_filename(run_id, batch_index),
@@ -561,11 +779,22 @@ def _validate_existing_report(
             expected_input_tokens=batch["input_tokens"],
             max_input_tokens=plan["max_input_tokens_per_request"],
             candidates=batch_candidates,
+            expected_request_sha256=request_sha256,
         )
         if checkpoint is None:
             raise ValueError(
                 "Existing knowledge review output has no matching checkpoint."
             )
+        _validate_checkpoint_intent(
+            knowledge_root,
+            checkpoint,
+            run_id=run_id,
+            batch_index=batch_index,
+            batch_input_sha256=batch_input_sha256,
+            provider_id=provider_id,
+            plan=plan,
+            request_sha256=request_sha256,
+        )
         checkpoint_decisions.extend(checkpoint["decisions"])
         expected_batches.append(
             {
@@ -696,6 +925,36 @@ async def _execute_review(
         provider_id=provider_id,
         provider_fingerprint=provider_fingerprint,
     )
+    with lock_knowledge_review(knowledge_root, run_id):
+        return await _execute_review_locked(
+            knowledge_root=knowledge_root,
+            plan=plan,
+            candidates=candidates,
+            bundle_identity=bundle_identity,
+            glossary_bytes=glossary_bytes,
+            summary_bytes=summary_bytes,
+            provenance_bytes=provenance_bytes,
+            provider_id=provider_id,
+            provider_fingerprint=provider_fingerprint,
+            client=client,
+            run_id=run_id,
+        )
+
+
+async def _execute_review_locked(
+    *,
+    knowledge_root: str,
+    plan: dict,
+    candidates: list[dict],
+    bundle_identity: dict,
+    glossary_bytes: bytes,
+    summary_bytes: bytes,
+    provenance_bytes: bytes,
+    provider_id: str,
+    provider_fingerprint: str,
+    client,
+    run_id: str,
+) -> dict:
     output_filename = f"KNOWLEDGE_AI_REVIEW_{run_id[:24]}.json"
     output_path = resolve_child_path(
         knowledge_root,
@@ -739,6 +998,14 @@ async def _execute_review(
         batch_input_sha256 = hashlib.sha256(
             batch["user_text"].encode("utf-8")
         ).hexdigest()
+        request_sha256 = _request_sha256(
+            run_id=run_id,
+            batch_index=batch_index,
+            batch_input_sha256=batch_input_sha256,
+            provider_id=provider_id,
+            model_id=plan["model_id"],
+            plan=plan,
+        )
         checkpoint_filename = _checkpoint_filename(run_id, batch_index)
         checkpoint = _load_checkpoint(
             knowledge_root,
@@ -752,8 +1019,55 @@ async def _execute_review(
             expected_input_tokens=batch["input_tokens"],
             max_input_tokens=plan["max_input_tokens_per_request"],
             candidates=batch_candidates,
+            expected_request_sha256=request_sha256,
         )
+        if checkpoint is not None:
+            _validate_checkpoint_intent(
+                knowledge_root,
+                checkpoint,
+                run_id=run_id,
+                batch_index=batch_index,
+                batch_input_sha256=batch_input_sha256,
+                provider_id=provider_id,
+                plan=plan,
+                request_sha256=request_sha256,
+            )
         if checkpoint is None:
+            intent_filename = _intent_filename(run_id, batch_index)
+            existing_intent = _load_intent(
+                knowledge_root,
+                intent_filename,
+                run_id=run_id,
+                batch_index=batch_index,
+                batch_input_sha256=batch_input_sha256,
+                provider_id=provider_id,
+                model_id=plan["model_id"],
+                tokenizer_sha256=plan["tokenizer_sha256"],
+                estimated_input_tokens=batch["input_tokens"],
+                request_sha256=request_sha256,
+            )
+            if existing_intent is not None:
+                raise ValueError(
+                    "Knowledge review has an unresolved provider request; "
+                    "automatic resend is refused."
+                )
+            _write_intent(
+                knowledge_root,
+                intent_filename,
+                {
+                    "schema_version": 1,
+                    "run_id": run_id,
+                    "batch_index": batch_index,
+                    "batch_input_sha256": batch_input_sha256,
+                    "provider_id": provider_id,
+                    "model_id": plan["model_id"],
+                    "tokenizer_sha256": plan["tokenizer_sha256"],
+                    "estimated_input_tokens": batch["input_tokens"],
+                    "request_sha256": request_sha256,
+                    "status": "sent_unknown",
+                    "created_at_utc": datetime.now(timezone.utc).isoformat(),
+                },
+            )
             response = await client.chat.completions.create(
                 model=plan["model_id"],
                 messages=[
@@ -796,7 +1110,7 @@ async def _execute_review(
                     "Provider-reported review input exceeds the configured context budget."
                 )
             checkpoint = {
-                "schema_version": 1,
+                "schema_version": 2,
                 "run_id": run_id,
                 "batch_index": batch_index,
                 "batch_input_sha256": batch_input_sha256,
@@ -804,6 +1118,7 @@ async def _execute_review(
                 "model_id": plan["model_id"],
                 "tokenizer_sha256": plan["tokenizer_sha256"],
                 "estimated_input_tokens": batch["input_tokens"],
+                "request_sha256": request_sha256,
                 "reported_prompt_tokens": reported_prompt_tokens,
                 "response_sha256": hashlib.sha256(
                     response_text.encode("utf-8")
@@ -832,9 +1147,20 @@ async def _execute_review(
                     expected_input_tokens=batch["input_tokens"],
                     max_input_tokens=plan["max_input_tokens_per_request"],
                     candidates=batch_candidates,
+                    expected_request_sha256=request_sha256,
                 )
                 if checkpoint is None:
                     raise
+                _validate_checkpoint_intent(
+                    knowledge_root,
+                    checkpoint,
+                    run_id=run_id,
+                    batch_index=batch_index,
+                    batch_input_sha256=batch_input_sha256,
+                    provider_id=provider_id,
+                    plan=plan,
+                    request_sha256=request_sha256,
+                )
                 calls_reused += 1
             else:
                 calls_made += 1
@@ -938,6 +1264,10 @@ def _make_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ai-root", required=True)
     parser.add_argument("--tokenizer-json", required=True)
     parser.add_argument("--model-id")
+    parser.add_argument("--expected-model-id")
+    config_group = parser.add_mutually_exclusive_group()
+    config_group.add_argument("--project")
+    config_group.add_argument("--config")
     parser.add_argument("--context-window-tokens", type=int, required=True)
     parser.add_argument("--max-output-tokens", type=int, required=True)
     parser.add_argument("--safety-margin-tokens", type=int, required=True)
@@ -968,21 +1298,31 @@ def main(argv: list[str] | None = None) -> int:
                 resolve_openai_client_settings,
             )
 
-            Config.load_config()
+            if not (args.project or args.config):
+                raise ValueError("--execute requires --project or --config.")
+            if not args.expected_model_id or not args.model_id:
+                raise ValueError(
+                    "--execute requires the model ID confirmed by preflight."
+                )
+            Config.load_config(project=args.project, config_file=args.config)
             configured_model = Config.PROOFREAD_MODEL
             if (
                 not isinstance(configured_model, str)
                 or not configured_model.strip()
-                or (
-                    model_id is not None
-                    and model_id != configured_model
-                )
             ):
                 raise ValueError(
-                    "Execution model must match the configured PROOFREAD_MODEL."
+                    "Configured PROOFREAD_MODEL is unavailable."
                 )
-            model_id = configured_model
-            route = get_primary_provider_route(model_id)
+            route = get_primary_provider_route(configured_model)
+            actual_model_id = route.request_model or configured_model
+            if (
+                model_id != args.expected_model_id
+                or actual_model_id != args.expected_model_id
+            ):
+                raise ValueError(
+                    "Configured request model differs from the review preflight."
+                )
+            _validate_execution_bindings(args, actual_model_id, Config)
             api_key = get_api_key(route.api_key_env)
             categories = {"source_text", "book_knowledge"}
             resolve_openai_client_settings(
@@ -990,18 +1330,23 @@ def main(argv: list[str] | None = None) -> int:
                 api_key,
                 provider_id=route.provider_id,
                 data_categories=categories,
+                model_id=actual_model_id,
+                allow_insecure_http=route.allow_insecure_http,
             )
             client = get_openai_client(
                 route.base_url,
                 api_key,
                 provider_id=route.provider_id,
                 data_categories=categories,
+                model_id=actual_model_id,
+                max_retries=0,
+                allow_insecure_http=route.allow_insecure_http,
             )
             from ai_translation_review import _provider_fingerprint
 
             provider_id = route.provider_id
-            provider_fingerprint = _provider_fingerprint(model_id)
-            model_id = route.request_model or configured_model
+            provider_fingerprint = _provider_fingerprint(configured_model)
+            model_id = actual_model_id
         elif not isinstance(model_id, str) or not model_id.strip():
             raise ValueError("--model-id is required unless --execute is used.")
 

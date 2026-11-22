@@ -948,6 +948,71 @@ class MetadataTranslationTests(unittest.TestCase):
                 + "\n",
             )
 
+    def test_metadata_execution_route_enforces_source_text_origin_gate(self):
+        import pipeline
+        from scripts.generate_metadata_translation_candidate import (
+            _load_execution_route,
+        )
+
+        route = SimpleNamespace(
+            base_url="https://provider.test/v1",
+            api_key_env="SYNTHETIC_PROVIDER_KEY",
+            provider_id="synthetic-provider",
+            request_model="synthetic-request-model",
+        )
+        policy = {
+            "synthetic-provider": frozenset({"source_text"}),
+        }
+        with patch.object(pipeline.Config, "load_config"), patch.object(
+            pipeline.Config,
+            "PROVIDER_DATA_POLICY",
+            policy,
+        ), patch(
+            "pipeline.get_primary_provider_route",
+            return_value=route,
+        ), patch(
+            "pipeline.get_api_key",
+            return_value="synthetic-key",
+        ), patch(
+            "api_pool.model_origin_class_for_provider",
+            return_value="unknown",
+        ), patch(
+            "pipeline.get_openai_client",
+        ) as client_factory:
+            with self.assertRaisesRegex(PermissionError, "origin is unknown"):
+                _load_execution_route("synthetic-model")
+            client_factory.assert_not_called()
+
+        fake_client = object()
+        with patch.object(pipeline.Config, "load_config"), patch.object(
+            pipeline.Config,
+            "PROVIDER_DATA_POLICY",
+            policy,
+        ), patch(
+            "pipeline.get_primary_provider_route",
+            return_value=route,
+        ), patch(
+            "pipeline.get_api_key",
+            return_value="synthetic-key",
+        ), patch(
+            "api_pool.model_origin_class_for_provider",
+            return_value="overseas",
+        ), patch(
+            "pipeline.get_openai_client",
+            return_value=fake_client,
+        ) as client_factory, patch(
+            "ai_translation_review._provider_fingerprint",
+            return_value="a" * 64,
+        ):
+            result = _load_execution_route("synthetic-model")
+
+        self.assertEqual(result[0], "synthetic-provider")
+        self.assertIs(result[3], fake_client)
+        self.assertEqual(
+            client_factory.call_args.kwargs["data_categories"],
+            {"source_text"},
+        )
+
     def test_generation_cli_default_mode_does_not_load_provider_or_write(self):
         plan = create_metadata_translation_plan(self._verified_bundle())
         with tempfile.TemporaryDirectory() as temporary:

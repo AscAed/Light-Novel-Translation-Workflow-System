@@ -2,6 +2,7 @@ import asyncio
 import os
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -10,6 +11,12 @@ sys.path.insert(0, str(PROJECT_ROOT))
 from mock_genai import install_mock_genai
 
 install_mock_genai()
+
+_mock_origin_patch = patch(
+    "api_pool.model_origin_class_for_provider",
+    return_value="overseas",
+)
+_mock_origin_patch.start()
 
 import pipeline
 

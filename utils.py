@@ -16,6 +16,17 @@ KNOWLEDGE_DRAFT_FILENAMES = frozenset(
 )
 
 
+def _reject_duplicate_json_object_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(
+                "PROVIDER_DATA_POLICY contains duplicate JSON object keys."
+            )
+        result[key] = value
+    return result
+
+
 def reject_knowledge_draft_path(path, role: str) -> None:
     """Prevent generated candidate files from being used as reviewed inputs."""
     if not path:
@@ -45,7 +56,10 @@ def parse_provider_data_policy(value) -> dict[str, frozenset[str]]:
     """Parse explicit per-provider grants for book-data categories."""
     if isinstance(value, str):
         try:
-            value = json.loads(value)
+            value = json.loads(
+                value,
+                object_pairs_hook=_reject_duplicate_json_object_keys,
+            )
         except json.JSONDecodeError as exc:
             raise ValueError("PROVIDER_DATA_POLICY must be a JSON object.") from exc
     if not isinstance(value, dict):
@@ -54,7 +68,7 @@ def parse_provider_data_policy(value) -> dict[str, frozenset[str]]:
     policy = {}
     for provider, categories in value.items():
         if not isinstance(provider, str) or not re.fullmatch(
-            r"[A-Za-z0-9_-]+", provider
+            r"[A-Za-z0-9_.-]+", provider
         ):
             raise ValueError("PROVIDER_DATA_POLICY contains an invalid provider ID.")
         provider_id = provider.lower()
@@ -85,15 +99,10 @@ def require_provider_data_authorized(
     data_categories,
     policy: dict[str, frozenset[str]],
     *,
+    model_id: Optional[str] = None,
     endpoint_is_local: bool = False,
 ) -> None:
     """Block external provider calls unless every data category is authorized."""
-    if endpoint_is_local:
-        return
-    if not provider_id:
-        raise PermissionError(
-            "External provider calls require a provider ID and explicit data categories."
-        )
     if isinstance(data_categories, str):
         requested_categories = {data_categories}
     elif data_categories is None:
@@ -103,16 +112,38 @@ def require_provider_data_authorized(
         if any(not isinstance(category, str) for category in category_values):
             raise ValueError("Provider data categories must be text values.")
         requested_categories = set(category_values)
-    if not requested_categories:
-        raise PermissionError(
-            f"External provider '{provider_id}' requires declared data categories."
-        )
+
+    high_exposure_categories = {
+        "source_text",
+        "translation_text",
+        "book_knowledge",
+        "evaluation_samples",
+    }
     unknown_categories = requested_categories - PROVIDER_DATA_CATEGORIES
     if unknown_categories:
         raise ValueError(
             "Unknown provider data categories: "
             + ", ".join(sorted(unknown_categories))
             + "."
+        )
+    if requested_categories & high_exposure_categories:
+        from api_pool import model_origin_class_for_provider
+
+        origin_class = model_origin_class_for_provider(provider_id, model_id)
+        if origin_class != "overseas":
+            raise PermissionError(
+                "High-exposure book data requires a model explicitly classified "
+                f"as overseas; configured model origin is {origin_class}."
+            )
+    if endpoint_is_local:
+        return
+    if not provider_id:
+        raise PermissionError(
+            "External provider calls require a provider ID and explicit data categories."
+        )
+    if not requested_categories:
+        raise PermissionError(
+            f"External provider '{provider_id}' requires declared data categories."
         )
 
     granted_categories = policy.get(provider_id.lower(), frozenset())

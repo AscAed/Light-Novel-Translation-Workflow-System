@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import tempfile
@@ -8,7 +9,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from openai import APIConnectionError
 
-from api_pool import POOL_ENV, resolve_pool_route
+from api_pool import (
+    MODEL_ORIGINS_ENV,
+    POOL_ENV,
+    model_origin_class_for_provider,
+    resolve_pool_route,
+)
 from pipeline import (
     Config,
     ContentBlockedError,
@@ -31,10 +37,12 @@ from api_pool_store import (
     load_profile,
     migrate_v1_profile,
     save_profile,
+    upgrade_profile_model_origins,
     upgrade_profile_roles,
 )
 from pipeline import validate_provider_base_url
 from windows_credentials import CredentialStoreError, delete_secret, read_secret, write_secret
+from utils import parse_provider_data_policy, require_provider_data_authorized
 
 
 def _write_v1_profile(path, vault):
@@ -83,6 +91,7 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
             *("main" for _ in ROLES),
             "",
             "",
+            "unknown",
             "yes",
             "no",
         ]
@@ -169,6 +178,307 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(route["provider_id"], f"pool-{slot}")
         self.assertEqual(route["model"], "gpt-6-luna")
         self.assertEqual(route["key_env"], f"TRANSLATORAI_POOL_KEY_{slot.upper()}")
+        self.assertEqual(
+            parse_provider_data_policy(
+                {route["provider_id"]: ["source_text"]}
+            ),
+            {route["provider_id"].lower(): frozenset({"source_text"})},
+        )
+
+    def test_pool_origin_is_bound_to_the_configured_request_model(self):
+        pool = {
+            "main": {
+                "base_url": "https://provider.test/v1",
+                "model": "model-a",
+                "model_origin_class": "overseas",
+                "model_producer": "Synthetic Provider",
+                "model_origin_evidence": "synthetic fixture",
+                "model_origin_verified_at": "2026-11-23",
+            },
+        }
+        with patch.dict(
+            os.environ,
+            {POOL_ENV: json.dumps(pool)},
+            clear=True,
+        ):
+            self.assertEqual(
+                model_origin_class_for_provider("pool-main", "model-a"),
+                "overseas",
+            )
+            self.assertEqual(
+                model_origin_class_for_provider("pool-main", "model-b"),
+                "unknown",
+            )
+            self.assertEqual(
+                model_origin_class_for_provider("pool-main"),
+                "unknown",
+            )
+            with self.assertRaisesRegex(PermissionError, "origin is unknown"):
+                require_provider_data_authorized(
+                    "pool-main",
+                    {"source_text"},
+                    {"pool-main": frozenset({"source_text"})},
+                    model_id="model-b",
+                )
+
+    def test_runtime_pool_rejects_duplicate_json_identifiers(self):
+        duplicate_pool = (
+            '{"main":{"base_url":"https://one.test/v1","model":"model-a"},'
+            '"main":{"base_url":"https://two.test/v1","model":"model-b"}}'
+        )
+        with patch.dict(os.environ, {POOL_ENV: duplicate_pool}, clear=True):
+            with self.assertRaisesRegex(ValueError, "Invalid API pool"):
+                resolve_pool_route("pool:main")
+
+    def test_pool_route_rejects_incomplete_origin_metadata(self):
+        invalid_entries = (
+            {
+                "model_origin_class": "unknown",
+                "model_producer": [],
+            },
+            {
+                "model_origin_class": "overseas",
+                "model_producer": "Synthetic Provider",
+                "model_origin_evidence": "synthetic fixture",
+                "model_origin_verified_at": "2026-W01-1",
+            },
+            {"model_origin_class": []},
+        )
+        for origin in invalid_entries:
+            with self.subTest(origin=origin), patch.dict(
+                os.environ,
+                {
+                    POOL_ENV: json.dumps({
+                        "main": {
+                            "base_url": "https://provider.test/v1",
+                            "model": "model-a",
+                            **origin,
+                        },
+                    }),
+                },
+                clear=True,
+            ):
+                with self.assertRaises(ValueError):
+                    resolve_pool_route("pool:main")
+
+    def test_direct_provider_origin_registry_requires_explicit_valid_evidence(self):
+        overseas_origin = {
+            "model_origin_class": "overseas",
+            "model_producer": "Synthetic Provider",
+            "model_origin_evidence": "synthetic fixture",
+            "model_origin_verified_at": "2026-11-23",
+        }
+        with patch.dict(
+            os.environ,
+            {
+                MODEL_ORIGINS_ENV: json.dumps({
+                    "jojo": {"gpt-6-luna": overseas_origin},
+                }),
+            },
+            clear=True,
+        ):
+            route = get_primary_provider_route("gpt-6-Luna")
+            self.assertEqual(route.provider_id, "jojo")
+            self.assertEqual(
+                model_origin_class_for_provider(route.provider_id, "gpt-6-Luna"),
+                "overseas",
+            )
+            self.assertEqual(
+                model_origin_class_for_provider("jyqf", "deepseek-v4.1-flash"),
+                "unknown",
+            )
+            policy = {
+                "jojo": frozenset({"source_text"}),
+                "jyqf": frozenset({"source_text"}),
+            }
+            require_provider_data_authorized(
+                "jojo",
+                {"source_text"},
+                policy,
+                model_id="gpt-6-Luna",
+            )
+            with self.assertRaisesRegex(PermissionError, "origin is unknown"):
+                require_provider_data_authorized(
+                    "jyqf",
+                    {"source_text"},
+                    policy,
+                    model_id="deepseek-v4.1-flash",
+                )
+
+        invalid_registries = (
+            {"jojo": {"gpt-6-luna": {"model_origin_class": "overseas"}}},
+            {
+                "jojo": {"gpt-6-luna": overseas_origin},
+                "JOJO": {"gpt-6-luna": overseas_origin},
+            },
+            {
+                "jojo": {
+                    "gpt-6-luna": overseas_origin,
+                    "GPT-6-LUNA": overseas_origin,
+                },
+            },
+            {
+                "jojo": {
+                    "gpt-6-luna": {
+                        **overseas_origin,
+                        "model_origin_verified_at": "2026-W01-1",
+                    },
+                },
+            },
+        )
+        for registry in invalid_registries:
+            with self.subTest(registry=registry), patch.dict(
+                os.environ,
+                {MODEL_ORIGINS_ENV: json.dumps(registry)},
+                clear=True,
+            ):
+                with self.assertRaises(ValueError):
+                    model_origin_class_for_provider("jojo", "gpt-6-luna")
+
+        duplicate_origin = json.dumps(overseas_origin)
+        duplicate_registry = (
+            '{"jojo":{"gpt-6-luna":'
+            + duplicate_origin
+            + ',"gpt-6-luna":'
+            + duplicate_origin
+            + "}}"
+        )
+        with patch.dict(
+            os.environ,
+            {MODEL_ORIGINS_ENV: duplicate_registry},
+            clear=True,
+        ), self.assertRaisesRegex(ValueError, "Invalid model origin registry"):
+            model_origin_class_for_provider("jojo", "gpt-6-luna")
+
+    def test_direct_provider_origins_are_bound_to_provider_and_model(self):
+        origins = {
+            "model-a": {
+                "model_origin_class": "overseas",
+                "model_producer": "Synthetic A",
+                "model_origin_evidence": "synthetic fixture",
+                "model_origin_verified_at": "2026-11-23",
+            },
+            "model-b": {
+                "model_origin_class": "domestic",
+                "model_producer": "Synthetic B",
+                "model_origin_evidence": "synthetic fixture",
+                "model_origin_verified_at": "2026-11-23",
+            },
+        }
+        with patch.dict(
+            os.environ,
+            {MODEL_ORIGINS_ENV: json.dumps({"sakura": origins})},
+            clear=True,
+        ):
+            self.assertEqual(
+                model_origin_class_for_provider("sakura", "model-a"),
+                "overseas",
+            )
+            self.assertEqual(
+                model_origin_class_for_provider("sakura", "model-b"),
+                "domestic",
+            )
+            self.assertEqual(
+                model_origin_class_for_provider("sakura", "unregistered-model"),
+                "unknown",
+            )
+            with self.assertRaisesRegex(PermissionError, "origin is domestic"):
+                require_provider_data_authorized(
+                    "sakura",
+                    {"source_text"},
+                    {"sakura": frozenset({"source_text"})},
+                    model_id="model-b",
+                )
+
+    def test_embedding_origin_does_not_apply_to_other_models_from_same_provider(self):
+        embedding = {
+            "provider": "gemini",
+            "protocol": "google-genai",
+            "model": "gemini-embedding-2",
+            "model_origin_class": "overseas",
+            "model_producer": "Synthetic Embedding Producer",
+            "model_origin_evidence": "synthetic fixture",
+            "model_origin_verified_at": "2026-11-23",
+        }
+        generation_origin = {
+            "model_origin_class": "domestic",
+            "model_producer": "Synthetic Generation Producer",
+            "model_origin_evidence": "synthetic fixture",
+            "model_origin_verified_at": "2026-11-23",
+        }
+        with patch.dict(
+            os.environ,
+            {
+                "TRANSLATORAI_EMBEDDING_CONFIG": json.dumps(embedding),
+                MODEL_ORIGINS_ENV: json.dumps({
+                    "gemini": {
+                        "gemini-3.1-flash-lite": generation_origin,
+                    },
+                }),
+            },
+            clear=True,
+        ):
+            self.assertEqual(
+                model_origin_class_for_provider("gemini", "gemini-embedding-2"),
+                "overseas",
+            )
+            self.assertEqual(
+                model_origin_class_for_provider("gemini", "gemini-3.1-flash-lite"),
+                "domestic",
+            )
+            self.assertEqual(
+                model_origin_class_for_provider("gemini", "unregistered-model"),
+                "unknown",
+            )
+
+    def test_pipeline_preflight_uses_the_model_bound_legacy_origin(self):
+        categories = frozenset(
+            {"source_text", "translation_text", "book_knowledge"}
+        )
+        overseas_origin = {
+            "model_origin_class": "overseas",
+            "model_producer": "Synthetic Provider",
+            "model_origin_evidence": "synthetic fixture",
+            "model_origin_verified_at": "2026-11-23",
+        }
+        registry = {"sakura": {"sakura": overseas_origin}}
+        with (
+            patch.dict(
+                os.environ,
+                {MODEL_ORIGINS_ENV: json.dumps(registry)},
+                clear=True,
+            ),
+            patch.object(Config, "INITIAL_MODEL", "sakura"),
+            patch.object(Config, "ANNOTATION_MODEL", "sakura"),
+            patch.object(Config, "PROOFREAD_MODEL", "sakura"),
+            patch.object(Config, "STYLE_MODEL", "sakura"),
+            patch.object(Config, "STRICT_REFLECTION_MODE", False),
+            patch.object(Config, "JYQF_FALLBACK_ENABLED", False),
+            patch.object(Config, "GEMINI_FALLBACK_ENABLED", False),
+            patch.object(Config, "PROVIDER_DATA_POLICY", {"sakura": categories}),
+            patch.object(Config, "SAKURA_BASE_URL", "https://sakura.test/v1"),
+            patch("pipeline.get_base_url", side_effect=lambda url: url),
+            patch("pipeline.get_api_key", return_value="synthetic-key"),
+        ):
+            validate_provider_configuration()
+            with patch.object(Config, "INITIAL_MODEL", "qwen3.6-plus"):
+                with self.assertRaisesRegex(PermissionError, "origin is unknown"):
+                    validate_provider_configuration()
+
+    def test_direct_provider_origin_is_not_inferred_from_provider_id(self):
+        with patch.dict(
+            os.environ,
+            {MODEL_ORIGINS_ENV: "{}"},
+            clear=True,
+        ):
+            self.assertEqual(
+                model_origin_class_for_provider("jojo", "gpt-6-luna"),
+                "unknown",
+            )
+            self.assertEqual(
+                model_origin_class_for_provider("deepseek", "deepseek-flash"),
+                "unknown",
+            )
 
     def test_api_slot_over_64_characters_is_rejected(self):
         slot = "A" + "x" * 64
@@ -429,7 +739,10 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
             "backup", "https://backup.test/v1", "model-b",
             "unused", "https://unused.test/v1", "model-unused", "",
             "main", "main", "main", "main", "main", "main",
-            "", "backup", "yes", "yes",
+            "", "backup",
+            "overseas", "Synthetic Main Provider", "synthetic fixture", "2026-11-22",
+            "overseas", "Synthetic Backup Provider", "synthetic fixture", "2026-11-22",
+            "yes", "yes",
             "no",
         ])
         with tempfile.TemporaryDirectory() as directory, \
@@ -467,7 +780,7 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
             "main", "https://main.test/v1", "translation-model",
             "review", "https://review.test/v1", "review-model", "",
             "main", "main", "main", "main", "main", "main", "review", "",
-            "yes", "yes", "no",
+            "unknown", "unknown", "yes", "yes", "no",
         ])
         with patch("builtins.input", side_effect=lambda _: next(answers)), \
              patch("getpass.getpass", side_effect=["translation-key", "review-key"]):
@@ -496,7 +809,10 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
             answers.extend(
                 [slot, f"https://{slot}.test/v1", f"model-{index}"]
             )
-        answers.extend(["", *slots, "", "", *("yes" for _ in slots), "no"])
+        answers.extend([
+            "", *slots, "", "", *("unknown" for _ in slots),
+            *("yes" for _ in slots), "no",
+        ])
         answer_iter = iter(answers)
         with patch(
             "builtins.input",
@@ -635,18 +951,29 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
         ), patch.object(Config, "INITIAL_MODEL", "pool:translator"), \
              patch.object(Config, "FINAL_REVIEW_MODEL", "pool:reviewer"), \
              patch.object(Config, "PROVIDER_DATA_POLICY", policy):
-            validate_final_review_provider_configuration()
-
-            with patch.object(
-                Config,
-                "PROVIDER_DATA_POLICY",
-                {"pool-reviewer": frozenset({"source_text", "book_knowledge"})},
-            ), self.assertRaises(PermissionError):
+            with self.assertRaisesRegex(PermissionError, "origin is unknown"):
                 validate_final_review_provider_configuration()
 
-            with patch.object(Config, "INITIAL_MODEL", "pool:reviewer"), \
-                 self.assertRaisesRegex(ValueError, "different endpoint"):
+            for entry in runtime_pool.values():
+                entry.update({
+                    "model_origin_class": "overseas",
+                    "model_producer": "Example Overseas Provider",
+                    "model_origin_evidence": "synthetic test fixture",
+                    "model_origin_verified_at": "2026-11-22",
+                })
+            with patch.dict(os.environ, {POOL_ENV: json.dumps(runtime_pool)}):
                 validate_final_review_provider_configuration()
+
+                with patch.object(
+                    Config,
+                    "PROVIDER_DATA_POLICY",
+                    {"pool-reviewer": frozenset({"source_text", "book_knowledge"})},
+                ), self.assertRaises(PermissionError):
+                    validate_final_review_provider_configuration()
+
+                with patch.object(Config, "INITIAL_MODEL", "pool:reviewer"), \
+                     self.assertRaisesRegex(ValueError, "different endpoint"):
+                    validate_final_review_provider_configuration()
 
     def test_v4_role_upgrade_keeps_backup_credentials_and_clears_them(self):
         pool = {
@@ -743,7 +1070,11 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
                 )
 
                 upgraded = json.loads(path.read_text(encoding="utf-8"))
-                self.assertEqual(upgraded["version"], 4)
+                self.assertEqual(upgraded["version"], 5)
+                self.assertEqual(
+                    upgraded["pool"]["translator"]["model_origin_class"],
+                    "unknown",
+                )
                 self.assertEqual(settings[1], assignments)
                 self.assertEqual(
                     settings[3]["pool-translator"],
@@ -850,6 +1181,233 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(list(Path(directory).glob("*.backup.json")), [])
                 self.assertEqual(len(vault), 2)
 
+    def test_v5_profile_persists_origin_evidence_and_enforces_it_for_pool_and_embedding(self):
+        origin_fields = {
+            "model_origin_class": "overseas",
+            "model_producer": "Synthetic Overseas Provider",
+            "model_origin_evidence": "synthetic test fixture",
+            "model_origin_verified_at": "2026-11-22",
+        }
+        pool = {
+            "main": {
+                "base_url": "https://provider.test/v1",
+                "model": "model-a",
+                **origin_fields,
+            },
+        }
+        assignments = {
+            role: "main"
+            for role in (
+                "ANNOTATION_MODEL",
+                "KNOWLEDGE_MODEL",
+                "INITIAL_MODEL",
+                "PROOFREAD_MODEL",
+                "REFLECTION_MODEL",
+                "STYLE_MODEL",
+            )
+        }
+        grants = {
+            "pool-main": [
+                "book_knowledge",
+                "source_text",
+                "translation_text",
+            ],
+        }
+        embedding = {
+            "provider": "embed_primary",
+            "protocol": "openai-compatible",
+            "base_url": "https://embed.test/v1",
+            "model": "embedding-model",
+            "grants": ["source_text"],
+            "api_key": "synthetic-embedding-key",
+            "model_origin_class": "domestic",
+            "model_producer": "Synthetic Domestic Provider",
+            "model_origin_evidence": "synthetic test fixture",
+            "model_origin_verified_at": "2026-11-22",
+        }
+        vault = {}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "api-pool.json"
+            with patch(
+                "api_pool_store.write_secret",
+                side_effect=lambda ref, value: vault.update({ref: value}),
+            ), patch(
+                "api_pool_store.read_secret",
+                side_effect=lambda ref: vault[ref],
+            ):
+                save_profile(
+                    pool,
+                    assignments,
+                    "",
+                    grants,
+                    {"main": "synthetic-generation-key"},
+                    validate_provider_base_url,
+                    embedding=embedding,
+                    path=path,
+                )
+                profile = json.loads(path.read_text(encoding="utf-8"))
+                settings = load_profile(validate_provider_base_url, path=path)
+
+            self.assertEqual(profile["version"], 5)
+            self.assertEqual(
+                {
+                    field: profile["pool"]["main"][field]
+                    for field in origin_fields
+                },
+                origin_fields,
+            )
+            self.assertEqual(
+                settings[0]["main"]["model_origin_class"],
+                "overseas",
+            )
+            self.assertEqual(
+                settings[5]["model_origin_class"],
+                "domestic",
+            )
+
+            with patch.dict(os.environ, {}, clear=True):
+                activate(*settings)
+                self.assertEqual(
+                    resolve_pool_route("pool:main")["model_origin_class"],
+                    "overseas",
+                )
+                self.assertEqual(
+                    model_origin_class_for_provider(
+                        "embed_primary",
+                        "embedding-model",
+                    ),
+                    "domestic",
+                )
+                policy = {
+                    "pool-main": frozenset(
+                        {"source_text", "translation_text", "book_knowledge"}
+                    ),
+                    "embed_primary": frozenset({"source_text"}),
+                }
+                require_provider_data_authorized(
+                    "pool-main",
+                    {"source_text", "translation_text", "book_knowledge"},
+                    policy,
+                    model_id="model-a",
+                )
+                with self.assertRaisesRegex(
+                    PermissionError,
+                    "origin is domestic",
+                ):
+                    require_provider_data_authorized(
+                        "embed_primary",
+                        {"source_text"},
+                        policy,
+                        model_id="embedding-model",
+                    )
+
+    def test_v4_origin_migration_backs_up_profile_and_preserves_existing_keys(self):
+        pool = {
+            "translator": {
+                "base_url": "https://translation.test/v1",
+                "model": "translation-model",
+            },
+            "reviewer": {
+                "base_url": "https://review.test/v1",
+                "model": "review-model",
+            },
+        }
+        legacy_assignments = {
+            "INITIAL_MODEL": "translator",
+            "PROOFREAD_MODEL": "translator",
+            "STYLE_MODEL": "translator",
+            "FINAL_REVIEW_MODEL": "reviewer",
+        }
+        grants = {
+            f"pool-{slot}": [
+                "book_knowledge",
+                "source_text",
+                "translation_text",
+            ]
+            for slot in pool
+        }
+        vault = {}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "api-pool.json"
+            with patch(
+                "api_pool_store.write_secret",
+                side_effect=lambda ref, value: vault.update({ref: value}),
+            ), patch(
+                "api_pool_store.read_secret",
+                side_effect=lambda ref: vault[ref],
+            ):
+                save_profile(
+                    pool,
+                    legacy_assignments,
+                    "",
+                    grants,
+                    {
+                        "translator": "synthetic-translation-key",
+                        "reviewer": "synthetic-review-key",
+                    },
+                    validate_provider_base_url,
+                    path=path,
+                )
+
+                profile = json.loads(path.read_text(encoding="utf-8"))
+                profile["version"] = 4
+                profile["assignments"] = {
+                    "ANNOTATION_MODEL": "translator",
+                    "KNOWLEDGE_MODEL": "translator",
+                    "INITIAL_MODEL": "translator",
+                    "PROOFREAD_MODEL": "translator",
+                    "REFLECTION_MODEL": "translator",
+                    "STYLE_MODEL": "translator",
+                    "FINAL_REVIEW_MODEL": "reviewer",
+                }
+                digest = hashlib.sha256(
+                    json.dumps(
+                        profile,
+                        sort_keys=True,
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    ).encode("utf-8")
+                ).hexdigest()
+                for entry in profile["pool"].values():
+                    vault[entry["credential_ref"]] = json.dumps({
+                        "profile_sha256": digest,
+                        "key": json.loads(vault[entry["credential_ref"]])["key"],
+                    })
+                path.write_text(
+                    json.dumps(profile, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+                original_profile = json.loads(path.read_text(encoding="utf-8"))
+                origins = {
+                    slot: {
+                        "model_origin_class": "overseas",
+                        "model_producer": f"Synthetic {slot} Provider",
+                        "model_origin_evidence": "synthetic test fixture",
+                        "model_origin_verified_at": "2026-11-22",
+                    }
+                    for slot in pool
+                }
+                origins["embedding"] = {
+                    "model_origin_class": "unknown",
+                    "model_producer": "",
+                    "model_origin_evidence": "",
+                    "model_origin_verified_at": "",
+                }
+                settings, backup_path = upgrade_profile_model_origins(
+                    {slot: origin for slot, origin in origins.items() if slot != "embedding"},
+                    validate_url=validate_provider_base_url,
+                    path=path,
+                )
+
+            upgraded = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(upgraded["version"], 5)
+            self.assertEqual(json.loads(backup_path.read_text()), original_profile)
+            self.assertEqual(settings[4], {
+                "translator": "synthetic-translation-key",
+                "reviewer": "synthetic-review-key",
+            })
+            self.assertEqual(len(vault), 4)
+
     def test_saved_profile_wizard_offers_explicit_v4_role_upgrade(self):
         pool = {
             "main": {
@@ -902,7 +1460,10 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
                     path=path,
                 )
                 answer_iter = iter(
-                    ["yes", "yes", "", "", "", "", "", "", "", "yes"]
+                    [
+                        "yes", "yes", "", "", "", "", "", "", "", "yes",
+                        "", "",
+                    ]
                 )
                 with patch(
                     "scripts.configure_api_pool._persistent_profile_path",
@@ -918,7 +1479,7 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result, 0)
                 get_key.assert_not_called()
                 upgraded = json.loads(path.read_text(encoding="utf-8"))
-                self.assertEqual(upgraded["version"], 4)
+                self.assertEqual(upgraded["version"], 5)
                 self.assertEqual(upgraded["assignments"]["ANNOTATION_MODEL"], "main")
                 self.assertEqual(upgraded["assignments"]["KNOWLEDGE_MODEL"], "main")
                 self.assertEqual(upgraded["assignments"]["REFLECTION_MODEL"], "main")
@@ -1259,6 +1820,7 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
                 "https://embed.test/v1",
                 "embed-model",
                 "yes",
+                 "unknown",
             ],
         ), patch("getpass.getpass", return_value="synthetic-embedding-key") as get_key:
             embedding = _configure_embedding()
@@ -1271,6 +1833,10 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
                 "base_url": "https://embed.test/v1",
                 "model": "embed-model",
                 "grants": ["source_text"],
+                "model_origin_class": "unknown",
+                "model_producer": "",
+                "model_origin_evidence": "",
+                "model_origin_verified_at": "",
                 "api_key": "synthetic-embedding-key",
             },
         )
@@ -1287,6 +1853,7 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
                 "yes",
                 "embed-model",
                 "yes",
+                 "unknown",
             ],
         ), patch("getpass.getpass", return_value="synthetic-embedding-key") as get_key:
             embedding = _configure_embedding()

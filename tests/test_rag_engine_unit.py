@@ -23,6 +23,12 @@ class TestRAGEngineUnit(unittest.TestCase):
 
     def setUp(self):
         """Set up a temporary directory and default paths for RAGEngine testing."""
+        origin_patch = patch(
+            "api_pool.model_origin_class_for_provider",
+            return_value="overseas",
+        )
+        origin_patch.start()
+        self.addCleanup(origin_patch.stop)
         self.test_dir = tempfile.mkdtemp()
         self.tm_path = os.path.join(self.test_dir, "translation_memory.json")
         self.glossary_path = os.path.join(self.test_dir, "Glossary.json")

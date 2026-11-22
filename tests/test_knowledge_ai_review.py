@@ -19,6 +19,7 @@ from knowledge_batching import SourceParagraph
 from scripts.review_knowledge_candidates import (
     _execute_review,
     _review_plan,
+    _validate_execution_bindings,
     main as review_main,
 )
 
@@ -236,6 +237,44 @@ class KnowledgeAIReviewTests(unittest.TestCase):
         self.assertEqual(plan["max_provider_calls"], 10)
         self.assertEqual(len(plan["batches"]), 1)
 
+    def test_execution_bindings_require_matching_project_sources_model_and_candidate_root(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            workspace = root / "workspace"
+            source_root = root / "source"
+            ai_root = root / "ai"
+            candidate_root = (
+                workspace / "Knowledge" / "Candidates" / "run-01"
+            )
+            candidate_root.mkdir(parents=True)
+            source_root.mkdir()
+            ai_root.mkdir()
+            args = SimpleNamespace(
+                knowledge_root=str(candidate_root),
+                source_root=str(source_root),
+                ai_root=str(ai_root),
+                manifest="source_manifest.json",
+                expected_model_id="actual-request-model",
+            )
+            config = SimpleNamespace(
+                WORKSPACE_DIR=str(workspace),
+                RAW_DIR=str(source_root),
+                AI_EDITION_ROOT=str(ai_root),
+                SOURCE_MANIFEST_PATH="source_manifest.json",
+            )
+
+            _validate_execution_bindings(args, "actual-request-model", config)
+            with self.assertRaisesRegex(ValueError, "request model"):
+                _validate_execution_bindings(args, "different-model", config)
+
+            args.knowledge_root = str(workspace / "Knowledge")
+            with self.assertRaisesRegex(ValueError, "named child"):
+                _validate_execution_bindings(
+                    args,
+                    "actual-request-model",
+                    config,
+                )
+
     def test_review_execution_checkpoints_batches_and_resumes_without_calls(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -312,6 +351,20 @@ class KnowledgeAIReviewTests(unittest.TestCase):
             )
             self.assertFalse(report["candidate_completeness_assessed"])
             self.assertNotIn("Alice said hello.", report_path.read_text(encoding="utf-8"))
+            checkpoint_path = next(
+                path
+                for path in root.iterdir()
+                if "-batch-" in path.name
+                and path.name.endswith(".json")
+                and not path.name.endswith(".intent.json")
+            )
+            checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+            self.assertEqual(checkpoint["schema_version"], 2)
+            self.assertRegex(checkpoint["request_sha256"], r"^[0-9a-f]{64}$")
+            intent_path = next(root.glob("*.intent.json"))
+            intent = json.loads(intent_path.read_text(encoding="utf-8"))
+            self.assertEqual(intent["status"], "sent_unknown")
+            self.assertEqual(intent["request_sha256"], checkpoint["request_sha256"])
 
             original_report = report_path.read_bytes()
             tampered_report = json.loads(original_report.decode("utf-8"))
@@ -335,6 +388,11 @@ class KnowledgeAIReviewTests(unittest.TestCase):
             self.assertEqual(resumed["provider_calls_reused"], 1)
             create.assert_not_awaited()
             self.assertTrue(report_path.is_file())
+            report_path.unlink()
+            checkpoint_path.unlink()
+            with self.assertRaisesRegex(ValueError, "automatic resend is refused"):
+                asyncio.run(_execute_review(**arguments))
+            create.assert_not_awaited()
 
     def test_cli_preflight_is_provider_free_and_content_free(self):
         bundle_identity = {
@@ -407,6 +465,158 @@ class KnowledgeAIReviewTests(unittest.TestCase):
         self.assertNotIn("Alice said hello.", output.getvalue())
         run.assert_not_called()
         load_config.assert_not_called()
+
+    def test_execute_mode_binds_configured_route_and_disables_sdk_retries(self):
+        from pipeline import Config
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            workspace = root / "workspace"
+            source_root = root / "source"
+            ai_root = root / "ai"
+            candidate_root = (
+                workspace / "Knowledge" / "Candidates" / "run-01"
+            )
+            candidate_root.mkdir(parents=True)
+            source_root.mkdir()
+            ai_root.mkdir()
+            result = {
+                "status": "all_candidates_approved",
+                "output": "KNOWLEDGE_AI_REVIEW_test.json",
+                "candidate_count": len(self.candidates),
+                "decision_counts": {
+                    "approved": len(self.candidates),
+                    "rejected": 0,
+                    "escalated": 0,
+                },
+                "provider_calls_made": 1,
+                "provider_calls_reused": 0,
+            }
+
+            def run_stub(coroutine):
+                coroutine.close()
+                return result
+
+            route = SimpleNamespace(
+                provider_id="synthetic-provider",
+                base_url="https://provider.invalid/v1",
+                api_key_env="SYNTHETIC_KEY",
+                request_model="actual-request-model",
+                allow_insecure_http=False,
+            )
+            with (
+                patch(
+                    "scripts.review_knowledge_candidates.load_tokenizer_json",
+                    return_value=(CharacterTokenizer(), "a" * 64),
+                ),
+                patch(
+                    "scripts.review_knowledge_candidates._load_current_review_inputs",
+                    return_value=(
+                        {
+                            "source_snapshot_id": "snapshot",
+                            "ai_bundle_id": "ai-bundle",
+                            "bundle_set_relative_path": "bundles/set.json",
+                            "bundle_set_sha256": "b" * 64,
+                            "ai_bundle_relative_path": "bundles/ai.json",
+                            "ai_bundle_sha256": "c" * 64,
+                            "episode_count": 1,
+                        },
+                        {},
+                        {},
+                        b"glossary",
+                        b"summary",
+                        b"provenance",
+                        self.candidates,
+                    ),
+                ),
+                patch.object(Config, "load_config") as load_config,
+                patch.object(Config, "WORKSPACE_DIR", str(workspace)),
+                patch.object(Config, "RAW_DIR", str(source_root)),
+                patch.object(Config, "AI_EDITION_ROOT", str(ai_root)),
+                patch.object(Config, "SOURCE_MANIFEST_PATH", "source_manifest.json"),
+                patch.object(Config, "PROOFREAD_MODEL", "configured-review-route"),
+                patch(
+                    "pipeline.get_primary_provider_route",
+                    return_value=route,
+                ),
+                patch("pipeline.get_api_key", return_value="synthetic-key") as get_key,
+                patch("pipeline.resolve_openai_client_settings") as resolve_settings,
+                patch(
+                    "pipeline.get_openai_client",
+                    return_value=SimpleNamespace(),
+                ) as get_client,
+                patch(
+                    "ai_translation_review._provider_fingerprint",
+                    return_value="d" * 64,
+                ),
+                patch(
+                    "scripts.review_knowledge_candidates.asyncio.run",
+                    side_effect=run_stub,
+                ),
+            ):
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    exit_code = review_main(
+                        [
+                            "--knowledge-root",
+                            str(candidate_root),
+                            "--source-root",
+                            str(source_root),
+                            "--manifest",
+                            "source_manifest.json",
+                            "--edition-manifest",
+                            "source_editions_manifest.json",
+                            "--catalog",
+                            "catalog.json",
+                            "--checkpoint",
+                            "checkpoint.json",
+                            "--bundle-set",
+                            "bundles/set.json",
+                            "--human-root",
+                            "human",
+                            "--ai-root",
+                            str(ai_root),
+                            "--tokenizer-json",
+                            "tokenizer.json",
+                            "--model-id",
+                            "actual-request-model",
+                            "--expected-model-id",
+                            "actual-request-model",
+                            "--project",
+                            "sample-project",
+                            "--context-window-tokens",
+                            "10000",
+                            "--max-output-tokens",
+                            "1000",
+                            "--safety-margin-tokens",
+                            "100",
+                            "--message-overhead-tokens",
+                            "20",
+                            "--execute",
+                        ]
+                    )
+
+            load_config.assert_called_once_with(
+                project="sample-project",
+                config_file=None,
+            )
+            get_key.assert_called_once_with("SYNTHETIC_KEY")
+            self.assertEqual(
+                resolve_settings.call_args.kwargs["model_id"],
+                "actual-request-model",
+            )
+            self.assertEqual(
+                get_client.call_args.kwargs["model_id"],
+                "actual-request-model",
+            )
+            self.assertEqual(get_client.call_args.kwargs["max_retries"], 0)
+            report = json.loads(output.getvalue())
+            self.assertEqual(exit_code, 0)
+            self.assertEqual(report["status"], "all_candidates_approved")
+            self.assertEqual(
+                report["automatic_publication"],
+                "not_performed",
+            )
 
 
 if __name__ == "__main__":

@@ -11,6 +11,12 @@
 - `未验证` 当前没有与该 bundle 身份绑定的 reviewed 全书知识、translation run 或真实译文；没有调用真实 Provider。当前进程/User/Machine 中已检查的 Provider 环境变量均未设置；仓库根 `.env` 会由 `Config.load_config()` 读取，但本轮未读取内容。`api_pool_store.default_profile_path()` 使用 `%LOCALAPPDATA%\TranslatorAI\api-pool.json`；截至本轮该路径存在，但未读取其内容；`%APPDATA%\TranslatorAI\api-pool.json` 不存在。Credential Manager 未检查。因此活动 route、allowlist、目标模型和 tokenizer/context/template 匹配仍未知，不能从历史授权决定推断本机配置已启用。真实端点、预算、知识候选语义、译文质量和最终目录呈现仍待验收。
 - `计划` 下一步按依赖推进：先由配置所有者给出非秘密 model ID、可验证匹配 tokenizer 路径、context/output/message/safety/call 上限和费用预算；针对当前 bundle 运行无网络知识抽取预检。预检通过后，在本机确认活动 route 和 `source_text`/`book_knowledge` allowlist，再显式生成有逐段证据的全书候选；AI 审核覆盖、矛盾、证据和未决项，仅把无法可靠判定的问题升级。通过现有 create-only 发布器生成 reviewed 知识后，受控执行第 1 话，记录按职责的翻译/审核结果、返工、费用、故障恢复和目标目录产物。无可用真实服务时仅完成合成子项，不把它视为端到端试点通过。
 
+## 2026-11-23 R6 模型来源门禁现状
+
+- `已实现` 当前 API 池 profile schema v5 保留 v4 的六项生成职责和可选终审，并为生成槽位及 embedding 保存显式模型来源证据。高暴露请求只有在来源明确为 `overseas` 且 Provider 获得相应类别授权时才放行；`domestic`、`unknown`、缺失来源和本地 endpoint 均不绕过门禁。
+- `已实现` legacy direct-provider 环境登记按 `(provider ID, request model ID)` 区分来源；流水线、知识抽取、metadata 和审核调用点把实际请求模型 ID 传入门禁。不同模型即使复用同一 endpoint，也不会继承彼此的来源声明。
+- `部分实现` 代码与合成回归已完成，但当前用户 profile 未读取或迁移，registry 尚无配置所有者核验的真实来源证据。K5 的匹配 tokenizer、context/调用/费用预算、活动 route/allowlist 与真实 Provider 能力仍未验证；本地 mock 结果不构成真实工作流验收。最新验证见[项目现状](project-status.md#2026-11-23-r6-类别收紧续验)和[开发记录](development.md#2026-11-23-r6-legacy-provider-来源登记与-embedding-runtime-修复)。
+
 ## 2026-11-22 模型职责绑定增量
 
 - `部分实现` API 池 schema v4 支持独立标注、知识抽取、初译、校对、反思重译和润色绑定，保留可选终审。`pipeline.py` 使用独立标注与反思 role；知识抽取入口使用独立知识 role；缺少新环境变量时分别回退旧校对/初译绑定。显式 AI 定向返工仍使用 `PROOFREAD_MODEL`。

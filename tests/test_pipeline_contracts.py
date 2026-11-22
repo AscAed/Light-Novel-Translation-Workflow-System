@@ -61,6 +61,14 @@ def make_api_status_error(status_code):
 
 
 class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        origin_patch = patch(
+            "api_pool.model_origin_class_for_provider",
+            return_value="overseas",
+        )
+        origin_patch.start()
+        self.addCleanup(origin_patch.stop)
+
     def test_translation_rework_requires_a_distinct_reviewer_route(self):
         with (
             patch("pipeline.validate_provider_configuration") as preflight,
@@ -299,6 +307,7 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
             "reworker",
             ("source_text", "translation_text"),
             {},
+            model_id="pool:rework-override",
             endpoint_is_local=True,
         )
 
@@ -1039,6 +1048,7 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
             "synthetic-jyqf-key",
             provider_id="jyqf",
             data_categories=categories,
+            model_id="deepseek-v4.1-flash",
             max_retries=0,
         )
         create_completion.assert_awaited_once()
@@ -1086,6 +1096,7 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
             None,
             provider_id="jyqf",
             data_categories=["source_text"],
+            model_id="deepseek-v4.1-flash",
             max_retries=0,
         )
 
@@ -2714,18 +2725,91 @@ class TestProviderDataPolicy(unittest.TestCase):
         policy = parse_provider_data_policy(
             {"deepseek": ["source_text"], "gemini": []}
         )
-        require_provider_data_authorized(
-            "deepseek", {"source_text"}, policy
-        )
-
-        with self.assertRaisesRegex(PermissionError, "translation_text"):
+        with patch(
+            "api_pool.model_origin_class_for_provider",
+            return_value="overseas",
+        ):
             require_provider_data_authorized(
-                "deepseek",
-                {"source_text", "translation_text"},
+                "deepseek", {"source_text"}, policy
+            )
+
+            with self.assertRaisesRegex(PermissionError, "translation_text"):
+                require_provider_data_authorized(
+                    "deepseek",
+                    {"source_text", "translation_text"},
+                    policy,
+                )
+            with self.assertRaisesRegex(PermissionError, "not authorized"):
+                require_provider_data_authorized("gemini", {"source_text"}, policy)
+
+    def test_json_policy_rejects_duplicate_provider_keys(self):
+        with self.assertRaisesRegex(ValueError, "duplicate JSON object keys"):
+            parse_provider_data_policy(
+                '{"provider":["source_text"],"provider":[]}'
+            )
+
+    def test_high_exposure_requires_explicit_overseas_origin_even_for_local_routes(self):
+        policy = {"local": frozenset()}
+        with patch(
+            "api_pool.model_origin_class_for_provider",
+            return_value="unknown",
+        ):
+            with self.assertRaisesRegex(PermissionError, "origin is unknown"):
+                require_provider_data_authorized(
+                    "local",
+                    {"source_text"},
+                    policy,
+                    endpoint_is_local=True,
+                )
+
+        with patch(
+            "api_pool.model_origin_class_for_provider",
+            return_value="overseas",
+        ) as origin_lookup:
+            require_provider_data_authorized(
+                None,
+                None,
+                policy,
+                endpoint_is_local=True,
+            )
+            origin_lookup.assert_not_called()
+            require_provider_data_authorized(
+                "local",
+                {"source_text"},
+                policy,
+                endpoint_is_local=True,
+            )
+
+    def test_unclassified_evaluation_samples_fail_closed_as_high_exposure(self):
+        policy = {"provider": frozenset({"evaluation_samples"})}
+        for origin_class in ("unknown", "domestic"):
+            with self.subTest(origin_class=origin_class), patch(
+                "api_pool.model_origin_class_for_provider",
+                return_value=origin_class,
+            ):
+                with self.assertRaisesRegex(PermissionError, "High-exposure"):
+                    require_provider_data_authorized(
+                        "provider",
+                        {"evaluation_samples"},
+                        policy,
+                    )
+                with self.assertRaisesRegex(PermissionError, "High-exposure"):
+                    require_provider_data_authorized(
+                        "provider",
+                        {"evaluation_samples"},
+                        policy,
+                        endpoint_is_local=True,
+                    )
+
+        with patch(
+            "api_pool.model_origin_class_for_provider",
+            return_value="overseas",
+        ):
+            require_provider_data_authorized(
+                "provider",
+                {"evaluation_samples"},
                 policy,
             )
-        with self.assertRaisesRegex(PermissionError, "not authorized"):
-            require_provider_data_authorized("gemini", {"source_text"}, policy)
 
     def test_policy_rejects_unknown_categories_and_local_calls_need_no_grant(self):
         with self.assertRaisesRegex(ValueError, "unknown categories"):
@@ -2744,6 +2828,13 @@ class TestProviderDataPolicy(unittest.TestCase):
             {},
             endpoint_is_local=True,
         )
+        with self.assertRaisesRegex(ValueError, "Unknown provider data categories"):
+            require_provider_data_authorized(
+                "local",
+                {"raw_text"},
+                {},
+                endpoint_is_local=True,
+            )
 
 
 class TestParagraphContracts(unittest.IsolatedAsyncioTestCase):

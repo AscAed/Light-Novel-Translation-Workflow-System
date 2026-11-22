@@ -49,9 +49,15 @@ class E2ETestSuite(unittest.TestCase):
         # Determine paths to scripts
         cls.project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
         cls.run_pipeline_script = os.path.join(cls.project_root, "tests", "run_pipeline.py")
-        cls.align_script = os.path.join(cls.project_root, "scripts", "align_chapters.py")
+        cls.align_script = os.path.join(cls.project_root, "tests", "run_aligner.py")
 
     def setUp(self):
+        origin_patch = patch(
+            "api_pool.model_origin_class_for_provider",
+            return_value="overseas",
+        )
+        origin_patch.start()
+        self.addCleanup(origin_patch.stop)
         # Reset mock server state
         self.set_mock_state({
             "sakura_response_delay": 0.0,

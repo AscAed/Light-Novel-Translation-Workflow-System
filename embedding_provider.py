@@ -72,16 +72,31 @@ def _active_embedding_config() -> dict:
             expected.add("allow_insecure_http")
     else:
         expected = set()
+    origin_fields = {
+        "model_origin_class",
+        "model_producer",
+        "model_origin_evidence",
+        "model_origin_verified_at",
+    }
+    configured_origin_fields = set(config) & origin_fields
     if (
         not expected
-        or set(config) != expected
+        or frozenset(config) not in {
+            frozenset(expected),
+            frozenset(expected | origin_fields),
+        }
         or not isinstance(config.get("provider"), str)
         or not _PROVIDER_ID.fullmatch(config["provider"])
         or not isinstance(config.get("model"), str)
         or not config["model"]
         or config["model"] != config["model"].strip()
+        or (configured_origin_fields and configured_origin_fields != origin_fields)
     ):
         raise ValueError("Embedding provider configuration is invalid.")
+    if configured_origin_fields:
+        from api_pool import _model_origin
+
+        _model_origin(config)
     if protocol == "google-genai" and config["provider"].lower() != "gemini":
         raise ValueError("Google GenAI embedding provider must be gemini.")
     if protocol == "openai-compatible":
@@ -167,6 +182,7 @@ def generate_embeddings(
         provider_id,
         {"source_text"},
         provider_data_policy,
+        model_id=config["model"],
     )
     timeout = parse_api_timeout(api_timeout)
     mock_port = os.environ.get("MOCK_SERVER_PORT")

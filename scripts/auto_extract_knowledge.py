@@ -6,7 +6,9 @@ import hashlib
 import re
 from datetime import datetime, timezone
 from pathlib import Path
+
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from knowledge_extraction_execution import KnowledgeExtractionLedger
 from pipeline import (
     Config,
     get_api_key,
@@ -33,6 +35,7 @@ from utils import (
     resolve_relative_path,
     split_paragraphs,
     write_new_child_text,
+    write_new_child_bytes_atomically,
 )
 
 _MAX_SOURCE_FILE_BYTES = 16 * 1024 * 1024
@@ -57,6 +60,170 @@ class _KnowledgeChapterCountLimitError(ValueError):
 
 class _KnowledgeBatchCountLimitError(ValueError):
     pass
+
+
+def _provider_response_parts(response):
+    choices = getattr(response, "choices", None)
+    if not isinstance(choices, (list, tuple)) or len(choices) != 1:
+        raise ValueError("Knowledge provider returned an invalid response.")
+    choice = choices[0]
+    response_text = getattr(getattr(choice, "message", None), "content", None)
+    if not isinstance(response_text, str):
+        raise ValueError("Knowledge provider returned no JSON content.")
+    if len(response_text.encode("utf-8")) > _MAX_MODEL_RESPONSE_BYTES:
+        raise ValueError("Knowledge provider response exceeds the configured size limit.")
+    usage = getattr(response, "usage", None)
+    return (
+        response_text,
+        getattr(choice, "finish_reason", None),
+        getattr(usage, "prompt_tokens", None),
+    )
+
+
+async def _run_knowledge_request(
+    ledger,
+    request_id,
+    *,
+    phase,
+    model_id,
+    request_payload,
+    provider_call,
+    validate_response,
+):
+    if ledger is not None:
+        return await ledger.execute(
+            request_id,
+            phase=phase,
+            model_id=model_id,
+            request_payload=request_payload,
+            provider_call=provider_call,
+            validate_response=validate_response,
+        )
+
+    response = await provider_call()
+    response_text, finish_reason, reported_prompt_tokens = (
+        _provider_response_parts(response)
+    )
+    validated = validate_response(
+        response_text,
+        finish_reason,
+        reported_prompt_tokens,
+    )
+    return validated, {
+        "reported_prompt_tokens": reported_prompt_tokens,
+        "response_sha256": _sha256_text(response_text),
+        "reused": False,
+    }
+
+
+def _write_or_reuse_child_text(root: str, filename: str, content: str) -> None:
+    path = resolve_child_path(root, filename, allow_missing=True)
+    if path.exists() or path.is_symlink():
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("Knowledge draft output must be a regular file.")
+        with open_regular_file(path) as stream:
+            if stream.read() != content:
+                raise FileExistsError(
+                    "Knowledge draft output exists with different content."
+                )
+        return
+    try:
+        write_new_child_bytes_atomically(
+            root,
+            filename,
+            content.encode("utf-8"),
+        )
+    except FileExistsError:
+        with open_regular_file(path) as stream:
+            if stream.read() != content:
+                raise FileExistsError(
+                    "Knowledge draft output exists with different content."
+                )
+
+
+def _same_resolved_path(left, right) -> bool:
+    try:
+        return os.path.normcase(
+            str(Path(left).resolve(strict=False))
+        ) == os.path.normcase(str(Path(right).resolve(strict=False)))
+    except (OSError, RuntimeError, ValueError, TypeError):
+        return False
+
+
+def _is_reparse_point(path: Path) -> bool:
+    is_junction = getattr(path, "is_junction", None)
+    return path.is_symlink() or (callable(is_junction) and is_junction())
+
+
+def _validate_bounded_cli_bindings(args) -> str:
+    if bool(args.project) == bool(args.config):
+        raise ValueError(
+            "Bounded extraction requires exactly one of --project or --config."
+        )
+    required = (
+        args.candidate_dir,
+        args.expected_source_root,
+        args.expected_ai_root,
+        args.expected_manifest,
+        args.expected_model_id,
+        args.expected_tokenizer_sha256,
+    )
+    if not all(isinstance(value, str) and value.strip() for value in required):
+        raise ValueError(
+            "Bounded extraction requires candidate directory and preflight identity."
+        )
+    if not _same_resolved_path(Config.RAW_DIR, args.expected_source_root):
+        raise ValueError("Configured source root differs from the preflight source root.")
+    if not _same_resolved_path(Config.AI_EDITION_ROOT, args.expected_ai_root):
+        raise ValueError("Configured AI root differs from the preflight AI root.")
+
+    configured_manifest = Config.SOURCE_MANIFEST_PATH
+    if not isinstance(configured_manifest, str) or not configured_manifest.strip():
+        raise ValueError("Configured source manifest is missing.")
+    expected_manifest_path = Path(args.expected_manifest)
+    if not expected_manifest_path.is_absolute():
+        expected_manifest_path = Path(Config.RAW_DIR) / expected_manifest_path
+    configured_manifest_path = Path(configured_manifest)
+    if not configured_manifest_path.is_absolute():
+        configured_manifest_path = Path(Config.RAW_DIR) / configured_manifest_path
+    if not _same_resolved_path(
+        configured_manifest_path,
+        expected_manifest_path,
+    ):
+        raise ValueError(
+            "Configured source manifest differs from the preflight manifest."
+        )
+    model_name = Config.KNOWLEDGE_MODEL or Config.PROOFREAD_MODEL
+    route = get_primary_provider_route(model_name)
+    if (route.request_model or model_name) != args.expected_model_id:
+        raise ValueError("Configured request model differs from the preflight model.")
+
+    workspace = Path(Config.WORKSPACE_DIR)
+    knowledge_root = workspace / "Knowledge"
+    candidates_root = knowledge_root / "Candidates"
+    candidate_path = Path(args.candidate_dir)
+    if any(
+        _is_reparse_point(path)
+        for path in (workspace, knowledge_root, candidates_root, candidate_path)
+    ):
+        raise ValueError("Knowledge candidate paths must not be links or junctions.")
+    candidate_path = candidate_path.resolve(strict=False)
+    candidates_root = candidates_root.resolve(strict=False)
+    if (
+        candidate_path.parent != candidates_root
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", candidate_path.name)
+    ):
+        raise ValueError(
+            "Candidate directory must be a named child of Knowledge/Candidates."
+        )
+    if not re.fullmatch(r"[0-9a-f]{64}", args.expected_tokenizer_sha256):
+        raise ValueError("Preflight tokenizer digest is invalid.")
+    selected_manifest_path = Path(args.source_manifest)
+    if not selected_manifest_path.is_absolute():
+        selected_manifest_path = Path(Config.RAW_DIR) / selected_manifest_path
+    if not _same_resolved_path(selected_manifest_path, expected_manifest_path):
+        raise ValueError("Selected source manifest differs from the preflight manifest.")
+    return str(candidate_path)
 
 
 def _validate_extraction_result(result_json, *, require_full_book_fields=False):
@@ -154,6 +321,7 @@ def _build_provenance_manifest(
     token_budget=None,
     claim_evidence=None,
     book_bundle=None,
+    generated_at_utc=None,
 ):
     source_files = []
     paragraphs_by_chapter = {}
@@ -204,7 +372,9 @@ def _build_provenance_manifest(
     manifest = {
         "schema_version": 1,
         "artifact_status": "complete",
-        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "generated_at_utc": (
+            generated_at_utc or datetime.now(timezone.utc).isoformat()
+        ),
         "producer": {
             "script": "scripts/auto_extract_knowledge.py",
             "provider_id": provider_id,
@@ -816,6 +986,7 @@ async def _synthesize_full_book_candidates(
     max_output_tokens,
     max_provider_calls,
     provider_calls_used,
+    ledger=None,
 ):
     paragraph_by_id = {
         paragraph.source_id: paragraph for paragraph in source_paragraphs
@@ -871,62 +1042,66 @@ async def _synthesize_full_book_candidates(
                 candidate_by_id[paragraph.source_id]
                 for paragraph in batch["paragraphs"]
             ]
-            response = await client.chat.completions.create(
-                model=(
-                    get_primary_provider_route(knowledge_model).request_model
-                    or knowledge_model
+            model_id = (
+                get_primary_provider_route(knowledge_model).request_model
+                or knowledge_model
+            )
+            messages = [
+                {
+                    "role": "system",
+                    "content": _FULL_BOOK_SYNTHESIS_SYSTEM_PROMPT,
+                },
+                {"role": "user", "content": batch["user_text"]},
+            ]
+
+            def validate_response(result_text, finish_reason, reported_tokens):
+                if finish_reason in {"length", "content_filter"}:
+                    raise ValueError(
+                        "Full-book synthesis response was truncated or content-filtered."
+                    )
+                try:
+                    result_json = json.loads(result_text)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(
+                        "Full-book synthesis returned invalid JSON content."
+                    ) from exc
+                validated = _validate_full_book_synthesis_result(
+                    result_json,
+                    batch_units,
+                    paragraph_by_id,
+                    synthesis_batch_id,
+                )
+                if reported_tokens is not None and (
+                    isinstance(reported_tokens, bool)
+                    or not isinstance(reported_tokens, int)
+                    or reported_tokens < 0
+                    or reported_tokens > input_token_limit
+                ):
+                    raise BatchBudgetError(
+                        "Provider-reported synthesis input tokens exceed the configured context budget."
+                    )
+                return validated
+
+            validated_units, request_meta = await _run_knowledge_request(
+                ledger,
+                f"synthesis-{synthesis_batch_id}",
+                phase="synthesis",
+                model_id=model_id,
+                request_payload={
+                    "messages": messages,
+                    "response_format": {"type": "json_object"},
+                    "max_tokens": max_output_tokens,
+                },
+                provider_call=lambda: client.chat.completions.create(
+                    model=model_id,
+                    messages=messages,
+                    response_format={"type": "json_object"},
+                    max_tokens=max_output_tokens,
                 ),
-                messages=[
-                    {
-                        "role": "system",
-                        "content": _FULL_BOOK_SYNTHESIS_SYSTEM_PROMPT,
-                    },
-                    {"role": "user", "content": batch["user_text"]},
-                ],
-                response_format={"type": "json_object"},
-                max_tokens=max_output_tokens,
-            )
-            choices = getattr(response, "choices", None)
-            if not isinstance(choices, (list, tuple)) or len(choices) != 1:
-                raise ValueError("Full-book synthesis returned an invalid response.")
-            choice = choices[0]
-            if getattr(choice, "finish_reason", None) in {"length", "content_filter"}:
-                raise ValueError(
-                    "Full-book synthesis response was truncated or content-filtered."
-                )
-            result_text = getattr(
-                getattr(choice, "message", None), "content", None
-            )
-            if not isinstance(result_text, str):
-                raise ValueError("Full-book synthesis returned no JSON content.")
-            if len(result_text.encode("utf-8")) > _MAX_MODEL_RESPONSE_BYTES:
-                raise ValueError(
-                    "Full-book synthesis response exceeds the configured size limit."
-                )
-            try:
-                result_json = json.loads(result_text)
-            except json.JSONDecodeError as exc:
-                raise ValueError(
-                    "Full-book synthesis returned invalid JSON content."
-                ) from exc
-            validated_units = _validate_full_book_synthesis_result(
-                result_json,
-                batch_units,
-                paragraph_by_id,
-                synthesis_batch_id,
+                validate_response=validate_response,
             )
             outputs.extend(validated_units)
-            usage = getattr(response, "usage", None)
-            reported_prompt_tokens = getattr(usage, "prompt_tokens", None)
-            if reported_prompt_tokens is not None and (
-                isinstance(reported_prompt_tokens, bool)
-                or not isinstance(reported_prompt_tokens, int)
-                or reported_prompt_tokens < 0
-                or reported_prompt_tokens > input_token_limit
-            ):
-                raise BatchBudgetError(
-                    "Provider-reported synthesis input tokens exceed the configured context budget."
-                )
+            reported_prompt_tokens = request_meta["reported_prompt_tokens"]
             calls_this_round += 1
             synthesis_call_count += 1
             round_records.append(
@@ -942,7 +1117,7 @@ async def _synthesize_full_book_candidates(
                     "reported_prompt_tokens": reported_prompt_tokens,
                     "user_message_characters": len(batch["user_text"]),
                     "user_message_sha256": _sha256_text(batch["user_text"]),
-                    "response_sha256": _sha256_text(result_text),
+                    "response_sha256": request_meta["response_sha256"],
                 }
             )
 
@@ -1056,6 +1231,8 @@ async def extract_knowledge(
     human_root=None,
     source_manifest_relative_path="source_manifest.json",
     edition_manifest_relative_path="source_editions_manifest.json",
+    expected_model_id=None,
+    expected_tokenizer_sha256=None,
 ):
     if not isinstance(full_book, bool):
         raise ValueError("full_book must be a boolean.")
@@ -1127,6 +1304,11 @@ async def extract_knowledge(
     print("Starting experimental knowledge extraction...")
     knowledge_model = Config.KNOWLEDGE_MODEL or Config.PROOFREAD_MODEL
     provider_route = get_primary_provider_route(knowledge_model)
+    request_model = provider_route.request_model or knowledge_model
+    if expected_model_id is not None and expected_model_id != request_model:
+        raise ValueError(
+            "Configured provider request model differs from the preflight model."
+        )
     provider_base_url = provider_route.base_url
     provider_api_key = get_api_key(provider_route.api_key_env)
     provider_id = provider_route.provider_id
@@ -1138,6 +1320,7 @@ async def extract_knowledge(
         provider_api_key,
         provider_id=provider_id,
         data_categories=data_categories,
+        model_id=provider_route.request_model or knowledge_model,
     )
     verified_book_bundle = None
     bundle_chapter_texts = None
@@ -1164,6 +1347,13 @@ async def extract_knowledge(
     input_token_limit = None
     if budgeted_extraction:
         tokenizer, tokenizer_sha256 = load_tokenizer_json(tokenizer_json)
+        if (
+            expected_tokenizer_sha256 is not None
+            and expected_tokenizer_sha256 != tokenizer_sha256
+        ):
+            raise ValueError(
+                "Tokenizer digest differs from the preflight tokenizer."
+            )
         input_token_limit = validate_batch_budget(
             context_window_tokens=context_window_tokens,
             max_output_tokens=max_output_tokens,
@@ -1274,12 +1464,74 @@ async def extract_knowledge(
         "STORY_SUMMARY_draft.md",
         "KNOWLEDGE_PROVENANCE_draft.json",
     )
-    for draft_name in draft_names:
-        draft_path = Path(output_dir) / draft_name
-        if draft_path.exists() or draft_path.is_symlink():
-            raise FileExistsError(
-                f"Draft already exists and will not be overwritten: {draft_path}"
+    ledger = None
+    if budgeted_extraction:
+        chapter_map_digest = hashlib.sha256(
+            json.dumps(
+                Config.CHAPTER_MAP,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            ).encode("utf-8")
+        ).hexdigest()
+        bundle_identity = {
+            key: verified_book_bundle.get(key)
+            for key in (
+                "source_snapshot_id",
+                "ai_bundle_id",
+                "ai_bundle_sha256",
+                "bundle_set_sha256",
             )
+        }
+        ledger = KnowledgeExtractionLedger(
+            output_dir,
+            {
+                "source_root": str(Path(raw_dir).resolve(strict=False)),
+                "ai_root": str(Path(Config.AI_EDITION_ROOT).resolve(strict=False)),
+                "source_manifest_path": Config.SOURCE_MANIFEST_PATH,
+                "edition_manifest_relative_path": edition_manifest_relative_path,
+                "chapter_map_sha256": chapter_map_digest,
+                "bundle": bundle_identity,
+                "human_root": str(Path(human_root).resolve(strict=False)),
+                "candidate_output_dir": str(
+                    Path(output_dir).resolve(strict=False)
+                ),
+                "scope": (
+                    "chapter"
+                    if chapter_local
+                    else "full_book"
+                ),
+                "chapter_position": chapter_position,
+                "model_id": request_model,
+                "provider_id": provider_id,
+                "provider_endpoint_sha256": _sha256_text(provider_base_url),
+                "data_categories": sorted(data_categories),
+                "tokenizer_sha256": tokenizer_sha256,
+                "max_input_characters": max_input_characters,
+                "context_window_tokens": context_window_tokens,
+                "max_output_tokens": max_output_tokens,
+                "safety_margin_tokens": safety_margin_tokens,
+                "message_overhead_tokens": message_overhead_tokens,
+                "max_provider_calls": max_provider_calls,
+                "system_prompt_sha256": _sha256_text(
+                    _FULL_BOOK_SYSTEM_PROMPT
+                    + _FULL_BOOK_SYNTHESIS_SYSTEM_PROMPT
+                ),
+                "catalog_relative_path": catalog_relative_path,
+                "checkpoint_relative_path": checkpoint_relative_path,
+                "bundle_set_relative_path": bundle_set_relative_path,
+                "ai_book_bundle_path": ai_book_bundle_path.replace("\\", "/"),
+            },
+        )
+        ledger.validate_output_directory(draft_names)
+    else:
+        for draft_name in draft_names:
+            draft_path = Path(output_dir) / draft_name
+            if draft_path.exists() or draft_path.is_symlink():
+                raise FileExistsError(
+                    f"Draft already exists and will not be overwritten: {draft_path}"
+                )
     sample_text = ""
     chapter_inputs = []
     source_paragraphs = []
@@ -1390,11 +1642,14 @@ async def extract_knowledge(
             f"[小说内容]\n{sample_text}"
         )
 
+    client_options = {"max_retries": 0} if budgeted_extraction else {}
     client = get_openai_client(
         provider_base_url,
         provider_api_key,
         provider_id=provider_id,
         data_categories=data_categories,
+        model_id=request_model,
+        **client_options,
     )
 
     if budgeted_extraction:
@@ -1405,40 +1660,59 @@ async def extract_knowledge(
         batch_candidate_bytes = 0
         batch_records = []
         for batch_index, batch in enumerate(batches, start=1):
-            response = await client.chat.completions.create(
-                model=(provider_route.request_model or knowledge_model),
-                messages=[
-                    {"role": "system", "content": _FULL_BOOK_SYSTEM_PROMPT},
-                    {"role": "user", "content": batch["user_text"]},
-                ],
-                response_format={"type": "json_object"},
-                max_tokens=max_output_tokens,
-            )
-            choices = getattr(response, "choices", None)
-            if not isinstance(choices, (list, tuple)) or len(choices) != 1:
-                raise ValueError("Full-book provider returned an invalid response.")
-            choice = choices[0]
-            if getattr(choice, "finish_reason", None) in {"length", "content_filter"}:
-                raise ValueError(
-                    "Full-book provider response was truncated or content-filtered."
+            batch_id = f"B{batch_index:04d}"
+            messages = [
+                {"role": "system", "content": _FULL_BOOK_SYSTEM_PROMPT},
+                {"role": "user", "content": batch["user_text"]},
+            ]
+
+            def validate_response(result_text, finish_reason, reported_tokens):
+                if finish_reason in {"length", "content_filter"}:
+                    raise ValueError(
+                        "Full-book provider response was truncated or content-filtered."
+                    )
+                try:
+                    result_json = json.loads(result_text)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(
+                        "Full-book provider returned invalid JSON content."
+                    ) from exc
+                validated_result = _validate_full_book_batch_result(
+                    result_json,
+                    batch["paragraphs"],
+                    batch_index,
                 )
-            result_text = getattr(getattr(choice, "message", None), "content", None)
-            if (
-                not isinstance(result_text, str)
-            ):
-                raise ValueError("Full-book provider returned no JSON content.")
-            if len(result_text.encode("utf-8")) > _MAX_MODEL_RESPONSE_BYTES:
-                raise ValueError(
-                    "Full-book provider response exceeds the configured size limit."
-                )
-            try:
-                result_json = json.loads(result_text)
-            except json.JSONDecodeError as exc:
-                raise ValueError(
-                    "Full-book provider returned invalid JSON content."
-                ) from exc
-            validated = _validate_full_book_batch_result(
-                result_json, batch["paragraphs"], batch_index
+                if reported_tokens is not None and (
+                    isinstance(reported_tokens, bool)
+                    or not isinstance(reported_tokens, int)
+                    or reported_tokens < 0
+                    or reported_tokens
+                    > context_window_tokens
+                    - max_output_tokens
+                    - safety_margin_tokens
+                ):
+                    raise _KnowledgeInputBudgetError(
+                        "Provider-reported input tokens exceed the configured context budget."
+                    )
+                return validated_result
+
+            validated, request_meta = await _run_knowledge_request(
+                ledger,
+                f"extract-{batch_id}",
+                phase="extraction",
+                model_id=request_model,
+                request_payload={
+                    "messages": messages,
+                    "response_format": {"type": "json_object"},
+                    "max_tokens": max_output_tokens,
+                },
+                provider_call=lambda: client.chat.completions.create(
+                    model=request_model,
+                    messages=messages,
+                    response_format={"type": "json_object"},
+                    max_tokens=max_output_tokens,
+                ),
+                validate_response=validate_response,
             )
             for item in validated["glossary"]:
                 _record_batch_glossary_translation(merged_glossary, item)
@@ -1451,21 +1725,10 @@ async def extract_knowledge(
             batch_candidates.extend(new_candidates)
             batch_claim_evidence.extend(validated["claim_evidence"])
 
-            usage = getattr(response, "usage", None)
-            reported_prompt_tokens = getattr(usage, "prompt_tokens", None)
-            if reported_prompt_tokens is not None and (
-                isinstance(reported_prompt_tokens, bool)
-                or not isinstance(reported_prompt_tokens, int)
-                or reported_prompt_tokens < 0
-                or reported_prompt_tokens
-                > context_window_tokens - max_output_tokens - safety_margin_tokens
-            ):
-                raise _KnowledgeInputBudgetError(
-                    "Provider-reported input tokens exceed the configured context budget."
-                )
+            reported_prompt_tokens = request_meta["reported_prompt_tokens"]
             batch_records.append(
                 {
-                    "batch_id": f"B{batch_index:04d}",
+                    "batch_id": batch_id,
                     "source_ids": [
                         paragraph.source_id
                         for paragraph in batch["paragraphs"]
@@ -1474,7 +1737,7 @@ async def extract_knowledge(
                     "reported_prompt_tokens": reported_prompt_tokens,
                     "user_message_characters": len(batch["user_text"]),
                     "user_message_sha256": _sha256_text(batch["user_text"]),
-                    "response_sha256": _sha256_text(result_text),
+                    "response_sha256": request_meta["response_sha256"],
                 }
             )
 
@@ -1497,6 +1760,7 @@ async def extract_knowledge(
                         max_output_tokens=max_output_tokens,
                         max_provider_calls=max_provider_calls,
                         provider_calls_used=len(batch_records),
+                        ledger=ledger,
                     )
                 )
             except BatchBudgetError as exc:
@@ -1590,6 +1854,7 @@ async def extract_knowledge(
         token_budget=token_budget,
         claim_evidence=claim_evidence,
         book_bundle=verified_book_bundle,
+        generated_at_utc=ledger.created_at_utc if ledger is not None else None,
     )
     if budgeted_extraction:
         provenance_manifest["batch_claim_evidence"] = batch_claim_evidence
@@ -1623,21 +1888,22 @@ async def extract_knowledge(
         output_dir, "KNOWLEDGE_PROVENANCE_draft.json"
     )
 
-    write_new_child_text(
-        output_dir,
-        os.path.basename(glossary_path),
-        glossary_text,
+    write_draft = (
+        _write_or_reuse_child_text
+        if ledger is not None
+        else write_new_child_text
     )
-    write_new_child_text(
-        output_dir,
-        os.path.basename(summary_path),
-        summary_text,
-    )
-    write_new_child_text(
-        output_dir,
-        os.path.basename(provenance_path),
-        provenance_text,
-    )
+    write_draft(output_dir, os.path.basename(glossary_path), glossary_text)
+    write_draft(output_dir, os.path.basename(summary_path), summary_text)
+    write_draft(output_dir, os.path.basename(provenance_path), provenance_text)
+    if ledger is not None:
+        ledger.mark_complete(
+            {
+                os.path.basename(glossary_path): _sha256_text(glossary_text),
+                os.path.basename(summary_path): _sha256_text(summary_text),
+                os.path.basename(provenance_path): _sha256_text(provenance_text),
+            }
+        )
         
     print(
         "Extraction complete!\n"
@@ -1732,13 +1998,34 @@ def main():
             default="source_editions_manifest.json",
             help="Edition manifest relative to Config.RAW_DIR.",
         )
+        parser.add_argument("--project", help="Project name from the repository projects directory.")
+        parser.add_argument("--config", help="Explicit JSON project configuration.")
+        parser.add_argument(
+            "--candidate-dir",
+            help="New or resumable candidate run directory under Knowledge/Candidates.",
+        )
+        parser.add_argument("--expected-source-root")
+        parser.add_argument("--expected-ai-root")
+        parser.add_argument("--expected-manifest")
+        parser.add_argument("--expected-model-id")
+        parser.add_argument("--expected-tokenizer-sha256")
         args, _ = parser.parse_known_args()
-        Config.load_config()
-        knowledge_dir = os.path.join(Config.WORKSPACE_DIR, "Knowledge")
+        Config.load_config(project=args.project, config_file=args.config)
+        bounded_extraction = args.full_book or args.chapter_position is not None
+        if bounded_extraction:
+            candidate_dir = _validate_bounded_cli_bindings(args)
+        else:
+            candidate_dir = os.path.join(Config.WORKSPACE_DIR, "Knowledge")
+        extraction_options = {}
+        if bounded_extraction:
+            extraction_options = {
+                "expected_model_id": args.expected_model_id,
+                "expected_tokenizer_sha256": args.expected_tokenizer_sha256,
+            }
         asyncio.run(
             extract_knowledge(
                 Config.RAW_DIR,
-                knowledge_dir,
+                candidate_dir,
                 full_book=args.full_book,
                 chapter_position=args.chapter_position,
                 max_input_characters=args.max_input_characters,
@@ -1758,6 +2045,7 @@ def main():
                 human_root=args.human_root,
                 source_manifest_relative_path=args.source_manifest,
                 edition_manifest_relative_path=args.edition_manifest,
+                **extraction_options,
             )
         )
     except _SourceChapterSizeLimitError:
