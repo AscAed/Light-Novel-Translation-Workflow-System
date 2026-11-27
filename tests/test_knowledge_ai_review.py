@@ -3,7 +3,7 @@ import io
 import json
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -425,7 +425,7 @@ class KnowledgeAIReviewTests(unittest.TestCase):
             patch("pipeline.Config.load_config") as load_config,
         ):
             output = io.StringIO()
-            with redirect_stdout(output):
+            with redirect_stdout(output), redirect_stderr(output):
                 exit_code = review_main(
                     [
                         "--knowledge-root",
@@ -466,8 +466,119 @@ class KnowledgeAIReviewTests(unittest.TestCase):
         run.assert_not_called()
         load_config.assert_not_called()
 
+    def test_cli_preflight_verifies_registered_role_capability(self):
+        from model_capability_store import endpoint_fingerprint
+
+        bundle_identity = {
+            "source_snapshot_id": "source-v1-" + "b" * 64,
+            "ai_bundle_id": "ai-v1-" + "c" * 64,
+            "bundle_set_relative_path": "collections/set/bundle-set.json",
+            "bundle_set_sha256": "d" * 64,
+            "ai_bundle_relative_path": "collections/ai/book.json",
+            "ai_bundle_sha256": "e" * 64,
+            "episode_count": 1,
+        }
+        endpoint_sha256 = endpoint_fingerprint(
+            "https://provider.invalid/v1"
+        )
+        capability = {
+            "provider_id": "pool-review",
+            "model_id": "review-model",
+            "endpoint_sha256": endpoint_sha256,
+            "protocol": "openai-compatible-chat",
+            "tokenizer_path": "tokenizer.json",
+            "tokenizer_sha256": "a" * 64,
+            "context_window_tokens": 10000,
+            "max_output_tokens": 1000,
+            "source_kind": "provider_docs",
+            "capability_sha256": "b" * 64,
+        }
+        with (
+            patch(
+                "api_pool_diagnostics.load_api_profile_role_capability",
+                return_value=capability,
+            ),
+            patch(
+                "scripts.review_knowledge_candidates.load_tokenizer_json",
+                return_value=(CharacterTokenizer(), "a" * 64),
+            ),
+            patch(
+                "scripts.review_knowledge_candidates._load_current_review_inputs",
+                return_value=(
+                    bundle_identity,
+                    {},
+                    {},
+                    b"glossary",
+                    b"summary",
+                    b"provenance",
+                    self.candidates,
+                ),
+            ),
+            patch(
+                "scripts.review_knowledge_candidates.asyncio.run"
+            ) as run,
+        ):
+            output = io.StringIO()
+            with redirect_stdout(output), redirect_stderr(output):
+                exit_code = review_main(
+                    [
+                        "--knowledge-root",
+                        "knowledge",
+                        "--source-root",
+                        "source",
+                        "--catalog",
+                        "catalog.json",
+                        "--checkpoint",
+                        "checkpoint.json",
+                        "--bundle-set",
+                        "bundle-set.json",
+                        "--human-root",
+                        "human",
+                        "--ai-root",
+                        "ai",
+                        "--tokenizer-json",
+                        "tokenizer.json",
+                        "--model-id",
+                        "review-model",
+                        "--expected-provider-id",
+                        "pool-review",
+                        "--expected-endpoint-sha256",
+                        endpoint_sha256,
+                        "--expected-protocol",
+                        "openai-compatible-chat",
+                        "--expected-capability-sha256",
+                        "b" * 64,
+                        "--context-window-tokens",
+                        "10000",
+                        "--max-output-tokens",
+                        "1000",
+                        "--safety-margin-tokens",
+                        "100",
+                        "--message-overhead-tokens",
+                        "20",
+                    ]
+                )
+
+        report = json.loads(output.getvalue())
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(
+            report["model_id_source"],
+            "saved_api_profile_capability_registry",
+        )
+        self.assertEqual(
+            report["api_capability"],
+            {
+                "provider_id": "pool-review",
+                "endpoint_sha256": endpoint_sha256,
+                "protocol": "openai-compatible-chat",
+                "capability_sha256": "b" * 64,
+            },
+        )
+        run.assert_not_called()
+
     def test_execute_mode_binds_configured_route_and_disables_sdk_retries(self):
         from pipeline import Config
+        from model_capability_store import endpoint_fingerprint
 
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -503,7 +614,22 @@ class KnowledgeAIReviewTests(unittest.TestCase):
                 api_key_env="SYNTHETIC_KEY",
                 request_model="actual-request-model",
                 allow_insecure_http=False,
+                protocol="openai-compatible-chat",
             )
+            capability = {
+                "provider_id": "synthetic-provider",
+                "model_id": "actual-request-model",
+                "endpoint_sha256": endpoint_fingerprint(
+                    "https://provider.invalid/v1"
+                ),
+                "protocol": "openai-compatible-chat",
+                "tokenizer_path": "tokenizer.json",
+                "tokenizer_sha256": "a" * 64,
+                "context_window_tokens": 10000,
+                "max_output_tokens": 1000,
+                "source_kind": "provider_docs",
+                "capability_sha256": "b" * 64,
+            }
             with (
                 patch(
                     "scripts.review_knowledge_candidates.load_tokenizer_json",
@@ -535,6 +661,23 @@ class KnowledgeAIReviewTests(unittest.TestCase):
                 patch.object(Config, "AI_EDITION_ROOT", str(ai_root)),
                 patch.object(Config, "SOURCE_MANIFEST_PATH", "source_manifest.json"),
                 patch.object(Config, "PROOFREAD_MODEL", "configured-review-route"),
+                patch.object(
+                    Config,
+                    "PROVIDER_DATA_POLICY",
+                    {
+                        "synthetic-provider": frozenset(
+                            {"source_text", "book_knowledge"}
+                        )
+                    },
+                ),
+                patch(
+                    "api_pool.model_origin_class_for_provider",
+                    return_value="overseas",
+                ),
+                patch(
+                    "api_pool_diagnostics.load_api_profile_role_capability",
+                    return_value=capability,
+                ) as load_capability,
                 patch(
                     "pipeline.get_primary_provider_route",
                     return_value=route,
@@ -582,6 +725,14 @@ class KnowledgeAIReviewTests(unittest.TestCase):
                             "actual-request-model",
                             "--expected-model-id",
                             "actual-request-model",
+                            "--expected-provider-id",
+                            "synthetic-provider",
+                            "--expected-endpoint-sha256",
+                            capability["endpoint_sha256"],
+                            "--expected-protocol",
+                            "openai-compatible-chat",
+                            "--expected-capability-sha256",
+                            capability["capability_sha256"],
                             "--project",
                             "sample-project",
                             "--context-window-tokens",
@@ -600,6 +751,7 @@ class KnowledgeAIReviewTests(unittest.TestCase):
                 project="sample-project",
                 config_file=None,
             )
+            self.assertEqual(load_capability.call_count, 2)
             get_key.assert_called_once_with("SYNTHETIC_KEY")
             self.assertEqual(
                 resolve_settings.call_args.kwargs["model_id"],
@@ -617,6 +769,275 @@ class KnowledgeAIReviewTests(unittest.TestCase):
                 report["automatic_publication"],
                 "not_performed",
             )
+
+    def test_registered_route_mismatch_fails_before_key_access(self):
+        from pipeline import Config
+
+        capability = {
+            "provider_id": "pool-review",
+            "model_id": "actual-request-model",
+            "endpoint_sha256": "a" * 64,
+            "protocol": "openai-compatible-chat",
+            "tokenizer_path": "tokenizer.json",
+            "tokenizer_sha256": "b" * 64,
+            "context_window_tokens": 10000,
+            "max_output_tokens": 1000,
+            "source_kind": "provider_docs",
+            "capability_sha256": "c" * 64,
+        }
+        route = SimpleNamespace(
+            provider_id="different-provider",
+            base_url="https://provider.invalid/v1",
+            api_key_env="SYNTHETIC_KEY",
+            request_model="actual-request-model",
+            allow_insecure_http=False,
+            protocol="openai-compatible-chat",
+        )
+        with (
+            patch(
+                "scripts.review_knowledge_candidates.load_tokenizer_json",
+                return_value=(CharacterTokenizer(), "b" * 64),
+            ),
+            patch.object(Config, "load_config"),
+            patch.object(Config, "PROOFREAD_MODEL", "configured-route"),
+            patch(
+                "api_pool_diagnostics.load_api_profile_role_capability",
+                return_value=capability,
+            ),
+            patch(
+                "pipeline.get_primary_provider_route",
+                return_value=route,
+            ),
+            patch("pipeline.get_api_key") as get_key,
+            patch("scripts.review_knowledge_candidates._load_current_review_inputs") as load_inputs,
+        ):
+            output = io.StringIO()
+            with redirect_stdout(output), redirect_stderr(output):
+                exit_code = review_main(
+                    [
+                        "--knowledge-root",
+                        "knowledge",
+                        "--source-root",
+                        "source",
+                        "--catalog",
+                        "catalog.json",
+                        "--checkpoint",
+                        "checkpoint.json",
+                        "--bundle-set",
+                        "bundle-set.json",
+                        "--human-root",
+                        "human",
+                        "--ai-root",
+                        "ai",
+                        "--tokenizer-json",
+                        "tokenizer.json",
+                        "--model-id",
+                        "actual-request-model",
+                        "--expected-model-id",
+                        "actual-request-model",
+                        "--expected-provider-id",
+                        "pool-review",
+                        "--expected-endpoint-sha256",
+                        "a" * 64,
+                        "--expected-protocol",
+                        "openai-compatible-chat",
+                        "--expected-capability-sha256",
+                        "c" * 64,
+                        "--project",
+                        "sample-project",
+                        "--context-window-tokens",
+                        "10000",
+                        "--max-output-tokens",
+                        "1000",
+                        "--safety-margin-tokens",
+                        "100",
+                        "--message-overhead-tokens",
+                        "20",
+                        "--execute",
+                    ]
+                )
+
+        self.assertEqual(exit_code, 1)
+        get_key.assert_not_called()
+        load_inputs.assert_not_called()
+        self.assertEqual(
+            json.loads(output.getvalue())["status"],
+            "failed",
+        )
+
+
+    def test_cli_rejects_missing_data_grant_before_key_or_input_access(self):
+        from pipeline import Config
+
+        route = SimpleNamespace(
+            provider_id="pool-review",
+            base_url="https://provider.example/v1",
+            api_key_env="SYNTHETIC_KEY",
+            request_model="actual-request-model",
+            allow_insecure_http=False,
+            protocol="openai-compatible-chat",
+        )
+        with (
+            patch(
+                "scripts.review_knowledge_candidates.load_tokenizer_json",
+                return_value=(CharacterTokenizer(), "b" * 64),
+            ),
+            patch.object(Config, "load_config"),
+            patch.object(Config, "KNOWLEDGE_REVIEW_MODEL", None),
+            patch.object(Config, "PROOFREAD_MODEL", "configured-route"),
+            patch.object(Config, "PROVIDER_DATA_POLICY", {}),
+            patch(
+                "api_pool.model_origin_class_for_provider",
+                return_value="overseas",
+            ),
+            patch("pipeline.get_primary_provider_route", return_value=route),
+            patch("pipeline.get_api_key") as get_key,
+            patch("pipeline.get_openai_client") as client_factory,
+            patch(
+                "scripts.review_knowledge_candidates._validate_execution_bindings"
+            ),
+            patch(
+                "scripts.review_knowledge_candidates._load_current_review_inputs"
+            ) as load_inputs,
+        ):
+            output = io.StringIO()
+            with redirect_stdout(output), redirect_stderr(output):
+                exit_code = review_main(
+                    [
+                        "--knowledge-root",
+                        "knowledge",
+                        "--source-root",
+                        "source",
+                        "--catalog",
+                        "catalog.json",
+                        "--checkpoint",
+                        "checkpoint.json",
+                        "--bundle-set",
+                        "bundle-set.json",
+                        "--human-root",
+                        "human",
+                        "--ai-root",
+                        "ai",
+                        "--tokenizer-json",
+                        "tokenizer.json",
+                        "--model-id",
+                        "actual-request-model",
+                        "--expected-model-id",
+                        "actual-request-model",
+                        "--project",
+                        "sample-project",
+                        "--context-window-tokens",
+                        "10000",
+                        "--max-output-tokens",
+                        "1000",
+                        "--safety-margin-tokens",
+                        "100",
+                        "--message-overhead-tokens",
+                        "20",
+                        "--execute",
+                    ]
+                )
+
+        self.assertEqual(exit_code, 1)
+        get_key.assert_not_called()
+        client_factory.assert_not_called()
+        load_inputs.assert_not_called()
+        self.assertEqual(
+            json.loads(output.getvalue())["status"],
+            "failed",
+        )
+
+    def test_cli_rejects_unknown_origin_before_key_or_input_access(self):
+        from pipeline import Config
+
+        route = SimpleNamespace(
+            provider_id="pool-review",
+            base_url="https://provider.example/v1",
+            api_key_env="SYNTHETIC_KEY",
+            request_model="actual-request-model",
+            allow_insecure_http=False,
+            protocol="openai-compatible-chat",
+        )
+        policy = {
+            "pool-review": frozenset({"source_text", "book_knowledge"})
+        }
+        with (
+            patch(
+                "scripts.review_knowledge_candidates.load_tokenizer_json",
+                return_value=(CharacterTokenizer(), "b" * 64),
+            ),
+            patch.object(Config, "load_config"),
+            patch.object(Config, "KNOWLEDGE_REVIEW_MODEL", None),
+            patch.object(Config, "PROOFREAD_MODEL", "configured-route"),
+            patch.object(Config, "PROVIDER_DATA_POLICY", policy),
+            patch(
+                "api_pool.model_origin_class_for_provider",
+                return_value="unknown",
+            ) as origin_lookup,
+            patch("pipeline.get_primary_provider_route", return_value=route),
+            patch("pipeline.get_api_key") as get_key,
+            patch("pipeline.get_openai_client") as client_factory,
+            patch(
+                "scripts.review_knowledge_candidates._validate_execution_bindings"
+            ),
+            patch(
+                "scripts.review_knowledge_candidates._load_current_review_inputs"
+            ) as load_inputs,
+        ):
+            output = io.StringIO()
+            with redirect_stdout(output), redirect_stderr(output):
+                exit_code = review_main(
+                    [
+                        "--knowledge-root",
+                        "knowledge",
+                        "--source-root",
+                        "source",
+                        "--catalog",
+                        "catalog.json",
+                        "--checkpoint",
+                        "checkpoint.json",
+                        "--bundle-set",
+                        "bundle-set.json",
+                        "--human-root",
+                        "human",
+                        "--ai-root",
+                        "ai",
+                        "--tokenizer-json",
+                        "tokenizer.json",
+                        "--model-id",
+                        "actual-request-model",
+                        "--expected-model-id",
+                        "actual-request-model",
+                        "--project",
+                        "sample-project",
+                        "--context-window-tokens",
+                        "10000",
+                        "--max-output-tokens",
+                        "1000",
+                        "--safety-margin-tokens",
+                        "100",
+                        "--message-overhead-tokens",
+                        "20",
+                        "--execute",
+                    ]
+                )
+
+        self.assertEqual(exit_code, 1)
+        origin_lookup.assert_called_once_with(
+            "pool-review",
+            "actual-request-model",
+        )
+        get_key.assert_not_called()
+        client_factory.assert_not_called()
+        load_inputs.assert_not_called()
+        self.assertEqual(
+            json.loads(output.getvalue())["status"],
+            "failed",
+        )
+        self.assertEqual(
+            json.loads(output.getvalue())["error_type"],
+            "PermissionError",
+        )
 
 
 if __name__ == "__main__":

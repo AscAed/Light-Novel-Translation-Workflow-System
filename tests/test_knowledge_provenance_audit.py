@@ -139,12 +139,17 @@ class KnowledgeProvenanceAuditTests(unittest.TestCase):
         ai_text = "Source paragraph one cleaned.\n\nSource paragraph two.\n"
         ai_path.write_text(ai_text, encoding="utf-8")
         ai_bytes_digest = hashlib.sha256(ai_path.read_bytes()).hexdigest()
+        raw_source_digest = self.artifact["content_sha256"]
         ai_text_digest = hashlib.sha256(
             ai_text.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")
         ).hexdigest()
         provenance = json.loads(json.dumps(self.provenance))
         provenance["source_files"][0]["source_input_file"] = "episode.md"
         provenance["source_files"][0]["source_sha256"] = ai_text_digest
+        provenance["source_files"][0]["raw_source_sha256"] = raw_source_digest
+        provenance["source_files"][0][
+            "source_edition_sha256"
+        ] = ai_bytes_digest
 
         with patch(
             "source_manifest._verify_artifact_file",
@@ -160,6 +165,8 @@ class KnowledgeProvenanceAuditTests(unittest.TestCase):
                         "source_version_id": self.artifact["version_id"],
                         "source_input_file": "episode.md",
                         "source_sha256": ai_bytes_digest,
+                        "source_edition_sha256": ai_bytes_digest,
+                        "raw_source_sha256": raw_source_digest,
                     }
                 },
             )
@@ -168,6 +175,46 @@ class KnowledgeProvenanceAuditTests(unittest.TestCase):
             [item["status"] for item in findings],
             ["verified"],
             findings,
+        )
+
+        wrong_raw_provenance = json.loads(json.dumps(provenance))
+        wrong_raw_provenance["source_files"][0]["raw_source_sha256"] = "f" * 64
+        wrong_raw_findings = audit_knowledge_provenance(
+            wrong_raw_provenance,
+            str(self.archive_root),
+            "source_manifest.json",
+            source_input_root=str(ai_root),
+            source_input_map={
+                self.artifact["relative_path"]: {
+                    "source_version_id": self.artifact["version_id"],
+                    "source_input_file": "episode.md",
+                    "source_sha256": ai_bytes_digest,
+                    "source_edition_sha256": ai_bytes_digest,
+                    "raw_source_sha256": raw_source_digest,
+                }
+            },
+        )
+        self.assertEqual([item["status"] for item in wrong_raw_findings], ["mismatch"])
+
+        wrong_edition_map = {
+            self.artifact["relative_path"]: {
+                "source_version_id": self.artifact["version_id"],
+                "source_input_file": "episode.md",
+                "source_sha256": ai_bytes_digest,
+                "source_edition_sha256": "e" * 64,
+                "raw_source_sha256": raw_source_digest,
+            }
+        }
+        wrong_edition_findings = audit_knowledge_provenance(
+            provenance,
+            str(self.archive_root),
+            "source_manifest.json",
+            source_input_root=str(ai_root),
+            source_input_map=wrong_edition_map,
+        )
+        self.assertEqual(
+            [item["status"] for item in wrong_edition_findings],
+            ["mismatch"],
         )
 
     def test_reports_newer_source_version_as_stale(self):

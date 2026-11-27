@@ -10,6 +10,14 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from embedding_provider import generate_embeddings, is_compatible_embedding
+from gemini_embedding_batch import (
+    GeminiEmbeddingBatchError,
+    GeminiEmbeddingBatchPending,
+    generate_embeddings_async_batch,
+    load_batch_state,
+    mark_candidate_completed,
+    mark_candidate_ready,
+)
 from scripts.validate_tm_provenance import audit_translation_memory
 from utils import (
     open_regular_file,
@@ -127,6 +135,8 @@ def rebuild_translation_memory_embeddings(
     batch_size: int = 50,
     api_timeout: float = 10.0,
     provider_data_policy=None,
+    google_async_batch_state_path: str | None = None,
+    batch_confirmation_fn=None,
 ) -> dict:
     """Write an immutable candidate without changing the source TM."""
     tm_bytes, tm = _read_tm(tm_path)
@@ -135,9 +145,6 @@ def rebuild_translation_memory_embeddings(
     output_path = resolve_relative_path(
         output_root, output_filename, allow_missing=True
     )
-    if output_path.exists():
-        raise FileExistsError("TM rebuild output already exists.")
-
     manifest_path = resolve_relative_path(source_root, manifest_relative_path)
     manifest_digest = _file_sha256(manifest_path)
     _require_verified_sources(
@@ -154,12 +161,54 @@ def rebuild_translation_memory_embeddings(
         for name in selected_names
         for pair in selected["chapters"][name]
     ]
-    vectors, identity = generate_embeddings(
-        [pair["raw"] for pair in ordered_pairs],
-        batch_size=batch_size,
-        api_timeout=api_timeout,
-        provider_data_policy=provider_data_policy,
-    )
+    if output_path.exists():
+        if google_async_batch_state_path is not None:
+            try:
+                state = load_batch_state(google_async_batch_state_path)
+                existing_digest = _file_sha256(output_path)
+            except (OSError, ValueError, GeminiEmbeddingBatchError):
+                state = None
+                existing_digest = None
+            if (
+                state is not None
+                and state["status"] in {"candidate_ready", "completed"}
+                and state["output_filename"] == output_filename
+                and state["source_tm_sha256"]
+                == hashlib.sha256(tm_bytes).hexdigest()
+                and state["source_manifest_sha256"] == manifest_digest
+                and state["chapter_count"] == len(selected_names)
+                and state["pair_count"] == len(ordered_pairs)
+                and state["output_sha256"] == existing_digest
+            ):
+                mark_candidate_completed(google_async_batch_state_path)
+                return {
+                    "output": output_filename,
+                    "chapter_count": state["chapter_count"],
+                    "pair_count": state["pair_count"],
+                    "output_sha256": existing_digest,
+                }
+        raise FileExistsError("TM rebuild output already exists.")
+
+    if google_async_batch_state_path is None:
+        vectors, identity = generate_embeddings(
+            [pair["raw"] for pair in ordered_pairs],
+            batch_size=batch_size,
+            api_timeout=api_timeout,
+            provider_data_policy=provider_data_policy,
+        )
+    else:
+        vectors, identity = generate_embeddings_async_batch(
+            [pair["raw"] for pair in ordered_pairs],
+            state_path=google_async_batch_state_path,
+            output_filename=output_filename,
+            source_tm_sha256=hashlib.sha256(tm_bytes).hexdigest(),
+            source_manifest_sha256=manifest_digest,
+            item_count=len(ordered_pairs),
+            chapter_count=len(selected_names),
+            api_timeout=api_timeout,
+            provider_data_policy=provider_data_policy,
+            confirm_send=batch_confirmation_fn,
+        )
     if len(vectors) != len(ordered_pairs) or any(
         not is_compatible_embedding(vector, identity) for vector in vectors
     ):
@@ -192,7 +241,14 @@ def rebuild_translation_memory_embeddings(
         ensure_ascii=False,
         indent=2,
     ).encode("utf-8")
+    if google_async_batch_state_path is not None:
+        mark_candidate_ready(
+            google_async_batch_state_path,
+            hashlib.sha256(candidate_bytes).hexdigest(),
+        )
     write_new_child_bytes_atomically(output_root, output_filename, candidate_bytes)
+    if google_async_batch_state_path is not None:
+        mark_candidate_completed(google_async_batch_state_path)
     return {
         "output": output_filename,
         "chapter_count": len(selected_names),
@@ -222,9 +278,21 @@ def main(argv: list[str] | None = None) -> int:
         help="TM chapter key to rebuild; repeat to select more than one.",
     )
     parser.add_argument("--batch-size", type=int, default=50)
+    parser.add_argument(
+        "--google-async-batch-state",
+        help=(
+            "Private state file outside the repository. If absent, submits one "
+            "paid Gemini Embedding 2 batch after TTY confirmation; if present, "
+            "reconciles or resumes that job."
+        ),
+    )
     args = parser.parse_args(argv)
 
     try:
+        if args.google_async_batch_state is not None and args.batch_size != 50:
+            raise ValueError(
+                "--batch-size applies only to synchronous rebuilds."
+            )
         from pipeline import Config
 
         Config.load_config(project=args.project, config_file=args.config)
@@ -251,7 +319,17 @@ def main(argv: list[str] | None = None) -> int:
             batch_size=args.batch_size,
             api_timeout=Config.API_TIMEOUT,
             provider_data_policy=Config.PROVIDER_DATA_POLICY,
+            google_async_batch_state_path=args.google_async_batch_state,
+            batch_confirmation_fn=_confirm_async_batch_submission,
         )
+    except GeminiEmbeddingBatchPending as exc:
+        job = exc.job_name or f"display-name={exc.display_name}"
+        print(
+            f"Gemini Embedding batch {job} is {exc.status}. "
+            f"Resume with the same --google-async-batch-state path.",
+            file=sys.stderr,
+        )
+        return 0
     except Exception as exc:
         print(
             f"TM embedding candidate was not created ({type(exc).__name__}).",
@@ -269,6 +347,14 @@ def main(argv: list[str] | None = None) -> int:
         "Create and approve a TM review receipt before switching retrieval."
     )
     return 0
+
+
+def _confirm_async_batch_submission(prompt: str) -> str:
+    if not sys.stdin.isatty():
+        raise GeminiEmbeddingBatchError(
+            "First batch submission requires an interactive TTY confirmation."
+        )
+    return input(prompt)
 
 
 if __name__ == "__main__":

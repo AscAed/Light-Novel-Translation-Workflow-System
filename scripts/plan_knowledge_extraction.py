@@ -11,6 +11,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from book_bundles import load_verified_ai_book_bundle  # noqa: E402
+from api_protocols import SUPPORTED_GENERATION_PROTOCOLS  # noqa: E402
+from api_pool_diagnostics import (  # noqa: E402
+    load_api_profile_knowledge_capability,
+)
 from knowledge_batching import (  # noqa: E402
     SourceParagraph,
     count_message_tokens,
@@ -27,6 +31,8 @@ from utils import split_paragraphs  # noqa: E402
 
 _MAX_SOURCE_CHAPTERS = 1000
 _MAX_PROVIDER_CALLS = 100
+_CAPABILITY_PROVIDER_ID = re.compile(r"pool-[A-Za-z][A-Za-z0-9_.-]{0,63}\Z")
+_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 
 
 def plan_full_book_extraction(
@@ -47,6 +53,10 @@ def plan_full_book_extraction(
     max_provider_calls: int = _MAX_PROVIDER_CALLS,
     manifest_relative_path: str = "source_manifest.json",
     edition_manifest_relative_path: str = "source_editions_manifest.json",
+    capability_provider_id: str | None = None,
+    capability_endpoint_sha256: str | None = None,
+    capability_protocol: str | None = None,
+    capability_sha256: str | None = None,
 ) -> dict:
     """Return a content-free plan using the same bundle and batch contracts."""
     if (
@@ -66,6 +76,29 @@ def plan_full_book_extraction(
             raise ValueError(f"{name} must be a positive integer.")
     if max_provider_calls > _MAX_PROVIDER_CALLS:
         raise ValueError("Knowledge planning is limited to 100 provider calls.")
+    capability_values = (
+        capability_provider_id,
+        capability_endpoint_sha256,
+        capability_protocol,
+        capability_sha256,
+    )
+    if any(value is not None for value in capability_values):
+        if (
+            not all(isinstance(value, str) and value for value in capability_values)
+            or not _CAPABILITY_PROVIDER_ID.fullmatch(capability_provider_id)
+            or not _SHA256.fullmatch(capability_endpoint_sha256)
+            or capability_protocol not in SUPPORTED_GENERATION_PROTOCOLS
+            or not _SHA256.fullmatch(capability_sha256)
+        ):
+            raise ValueError("Registered API capability binding is invalid.")
+        api_capability = {
+            "provider_id": capability_provider_id,
+            "endpoint_sha256": capability_endpoint_sha256,
+            "protocol": capability_protocol,
+            "capability_sha256": capability_sha256,
+        }
+    else:
+        api_capability = None
 
     tokenizer, tokenizer_sha256 = load_tokenizer_json(tokenizer_json)
     input_token_limit = validate_batch_budget(
@@ -187,7 +220,12 @@ def plan_full_book_extraction(
         "status": "ready_for_extraction",
         "scope": "all_verified_ai_bundle_chapters",
         "model_id": model_id,
-        "model_id_source": "caller_declared_not_verified",
+        "model_id_source": (
+            "saved_api_profile_capability_registry"
+            if api_capability is not None
+            else "caller_declared_not_verified"
+        ),
+        "api_capability": api_capability,
         "book_bundle": {
             field: bundle[field]
             for field in (
@@ -244,6 +282,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--safety-margin-tokens", type=int, required=True)
     parser.add_argument("--message-overhead-tokens", type=int, required=True)
     parser.add_argument("--max-provider-calls", type=int, default=_MAX_PROVIDER_CALLS)
+    parser.add_argument(
+        "--require-registered-capability",
+        action="store_true",
+        help="Bind model and limits to the saved API profile capability registry.",
+    )
     parser.add_argument("--manifest", default="source_manifest.json")
     parser.add_argument(
         "--edition-manifest",
@@ -252,6 +295,23 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        registered_capability = None
+        if args.require_registered_capability:
+            registered_capability = load_api_profile_knowledge_capability()
+            if (
+                args.model_id != registered_capability["model_id"]
+                or Path(args.tokenizer_json).resolve(strict=True)
+                != Path(registered_capability["tokenizer_path"]).resolve(
+                    strict=True
+                )
+                or args.context_window_tokens
+                != registered_capability["context_window_tokens"]
+                or args.max_output_tokens
+                != registered_capability["max_output_tokens"]
+            ):
+                raise ValueError(
+                    "Knowledge plan inputs differ from the registered capability."
+                )
         report = plan_full_book_extraction(
             source_root=args.source_root,
             catalog_relative_path=args.catalog,
@@ -269,6 +329,26 @@ def main(argv: list[str] | None = None) -> int:
             max_provider_calls=args.max_provider_calls,
             manifest_relative_path=args.manifest,
             edition_manifest_relative_path=args.edition_manifest,
+            capability_provider_id=(
+                registered_capability["provider_id"]
+                if registered_capability is not None
+                else None
+            ),
+            capability_endpoint_sha256=(
+                registered_capability["endpoint_sha256"]
+                if registered_capability is not None
+                else None
+            ),
+            capability_protocol=(
+                registered_capability["protocol"]
+                if registered_capability is not None
+                else None
+            ),
+            capability_sha256=(
+                registered_capability["capability_sha256"]
+                if registered_capability is not None
+                else None
+            ),
         )
     except (OSError, UnicodeError, ValueError, RuntimeError, KeyError) as exc:
         print(

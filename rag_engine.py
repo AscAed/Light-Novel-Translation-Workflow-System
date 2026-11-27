@@ -2,11 +2,17 @@
 # RAG retrieval module for translation memory, glossary, and guidelines.
 # Compliant with Australian English spelling conventions.
 
+import asyncio
 import logging
 import os
 import json
 import re
 import hashlib
+import hmac
+import secrets
+import threading
+from collections import OrderedDict
+from concurrent.futures import Future
 import numpy as np
 from typing import List, Dict, Any, Optional, Tuple
 from pathlib import Path
@@ -14,6 +20,7 @@ from embedding_provider import (
     embedding_identity_for_vector,
     generate_embeddings,
     is_compatible_embedding,
+    validate_embedding_request,
 )
 from utils import (
     extract_chapter_num,
@@ -32,6 +39,8 @@ from tm_review import load_reviewed_tm_snapshot
 logger = logging.getLogger(__name__)
 _KNOWLEDGE_REVIEW_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _EXPECTED_TM_HASH_UNSET = object()
+_MAX_TM_DECISION_CANDIDATES = 8
+_MAX_QUERY_EMBEDDING_CACHE_ITEMS = 64
 _BOOK_BUNDLE_FIELDS = frozenset(
     {
         "source_snapshot_id",
@@ -78,10 +87,16 @@ class RAGEngine:
         source_input_root: Optional[str] = None,
         source_input_map: Optional[dict] = None,
         reviewed_tm_translation_root: Optional[str] = None,
+        decision_observation_callback=None,
     ):
         """Initialise paths and load initial database contents from disk."""
         self.logger = logging.getLogger(__name__)
 
+        if (
+            decision_observation_callback is not None
+            and not callable(decision_observation_callback)
+        ):
+            raise ValueError("decision_observation_callback must be callable.")
         if not isinstance(allow_unreviewed_tm, bool):
             raise ValueError("allow_unreviewed_tm must be a boolean.")
         if not isinstance(require_reviewed_glossary, bool):
@@ -110,6 +125,7 @@ class RAGEngine:
         self.require_full_book_coverage = require_full_book_coverage
         self.source_input_root = source_input_root
         self.source_input_map = source_input_map
+        self.decision_observation_callback = decision_observation_callback
         reject_knowledge_draft_path(self.glossary_path, "glossary input")
         self.api_timeout = parse_api_timeout(
             api_timeout if api_timeout is not None else os.environ.get("API_TIMEOUT", 10.0)
@@ -119,6 +135,10 @@ class RAGEngine:
             if provider_data_policy is not None
             else os.environ.get("PROVIDER_DATA_POLICY", {})
         )
+        self._query_embedding_cache = OrderedDict()
+        self._query_embedding_cache_lock = threading.Lock()
+        self._query_embedding_inflight = {}
+        self._query_embedding_cache_key = secrets.token_bytes(32)
 
         # Initialise translation memory
         self.tm_data = {"chapters": {}}
@@ -177,14 +197,120 @@ class RAGEngine:
 
     def _generate_embedding_sync(self, text: str) -> List[float]:
         """Generate embedding vector using Gemini Embedding 2 via mock or real API."""
-        vectors, _ = generate_embeddings(
-            [text],
-            batch_size=1,
+        if not isinstance(text, str):
+            raise ValueError("Embedding input must be a list of strings.")
+
+        config = validate_embedding_request(
+            input_role="query",
+            provider_data_policy=self.provider_data_policy,
+            require_api_key=True,
+        )
+        config_fingerprint = hashlib.sha256(
+            json.dumps(
+                config,
+                sort_keys=True,
+                ensure_ascii=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).digest()
+        query_fingerprint = hmac.new(
+            self._query_embedding_cache_key,
+            text.encode("utf-8"),
+            hashlib.sha256,
+        ).digest()
+        cache_key = (config_fingerprint, query_fingerprint)
+
+        with self._query_embedding_cache_lock:
+            cached = self._query_embedding_cache.get(cache_key)
+            if cached is not None:
+                vector, identity = cached
+                if is_compatible_embedding(vector, identity, config):
+                    self._query_embedding_cache.move_to_end(cache_key)
+                    return list(vector)
+                self._query_embedding_cache.pop(cache_key, None)
+
+            flight = self._query_embedding_inflight.get(cache_key)
+            if flight is None:
+                flight = Future()
+                self._query_embedding_inflight[cache_key] = flight
+                is_flight_owner = True
+            else:
+                is_flight_owner = False
+
+        if not is_flight_owner:
+            vector, _identity = flight.result()
+            return list(vector)
+
+        try:
+            vectors, identity = generate_embeddings(
+                [text],
+                input_role="query",
+                batch_size=1,
+                api_timeout=self.api_timeout,
+                provider_data_policy=self.provider_data_policy,
+                require_api_key=True,
+            )
+            vector = vectors[0]
+            if is_compatible_embedding(vector, identity, config):
+                with self._query_embedding_cache_lock:
+                    self._query_embedding_cache[cache_key] = (
+                        list(vector),
+                        dict(identity),
+                    )
+                    self._query_embedding_cache.move_to_end(cache_key)
+                    while (
+                        len(self._query_embedding_cache)
+                        > _MAX_QUERY_EMBEDDING_CACHE_ITEMS
+                    ):
+                        self._query_embedding_cache.popitem(last=False)
+            flight.set_result((list(vector), identity))
+            return vector
+        except BaseException as exc:
+            flight.set_exception(exc)
+            raise
+        finally:
+            with self._query_embedding_cache_lock:
+                if self._query_embedding_inflight.get(cache_key) is flight:
+                    del self._query_embedding_inflight[cache_key]
+
+    def _generate_document_embeddings_sync(
+        self,
+        texts: list[str],
+    ) -> tuple[list[list[float]], dict | None]:
+        """Generate batched document vectors for translation-memory entries."""
+        return generate_embeddings(
+            texts,
+            input_role="document",
+            batch_size=50,
             api_timeout=self.api_timeout,
             provider_data_policy=self.provider_data_policy,
             require_api_key=True,
         )
-        return vectors[0]
+
+    def _rerank_translation_memory(
+        self,
+        query: str,
+        candidates: list,
+        observation_callback=None,
+        request_intent_callback=None,
+    ) -> list | None:
+        from gemini_decision import rerank_translation_memory
+
+        return rerank_translation_memory(
+            query,
+            [
+                {"raw": raw, "translated": translated}
+                for _, raw, translated in candidates
+            ],
+            provider_data_policy=self.provider_data_policy,
+            api_timeout=self.api_timeout,
+            observation_callback=(
+                observation_callback
+                if observation_callback is not None
+                else self.decision_observation_callback
+            ),
+            request_intent_callback=request_intent_callback,
+        )
 
     @property
     def tm_retrieval_data(self) -> dict:
@@ -194,11 +320,57 @@ class RAGEngine:
             return self.tm_data
         return {"chapters": {}}
 
-    async def query_translation_memory(self, raw_text: str, top_k: int = 3) -> List[Dict[str, str]]:
+    async def query_translation_memory(
+        self,
+        raw_text: str,
+        top_k: int = 3,
+        *,
+        decision_observation_callback=None,
+        decision_request_intent_callback=None,
+    ) -> List[Dict[str, str]]:
         """Query translation memory using cosine similarity matching."""
-        if not raw_text.strip():
+        if (
+            decision_observation_callback is not None
+            and not callable(decision_observation_callback)
+        ):
+            raise ValueError("decision_observation_callback must be callable.")
+        if (
+            decision_request_intent_callback is not None
+            and not callable(decision_request_intent_callback)
+        ):
+            raise ValueError(
+                "decision_request_intent_callback must be callable."
+            )
+        if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 0:
+            raise ValueError("top_k must be a non-negative integer.")
+        if top_k == 0 or not raw_text.strip():
             return []
 
+        work = asyncio.create_task(
+            asyncio.to_thread(
+                self._query_translation_memory_sync,
+                raw_text,
+                top_k,
+                decision_observation_callback,
+                decision_request_intent_callback,
+            )
+        )
+        try:
+            return await asyncio.shield(work)
+        except asyncio.CancelledError:
+            try:
+                await asyncio.shield(work)
+            except Exception:
+                pass
+            raise
+
+    def _query_translation_memory_sync(
+        self,
+        raw_text: str,
+        top_k: int,
+        decision_observation_callback=None,
+        decision_request_intent_callback=None,
+    ) -> List[Dict[str, str]]:
         candidates = []
         for chap_name, pairs in self.tm_retrieval_data.get("chapters", {}).items():
             if not isinstance(pairs, list):
@@ -240,6 +412,33 @@ class RAGEngine:
             scores.append((sim, raw, trans))
 
         scores.sort(key=lambda x: x[0], reverse=True)
+        decision_pool_size = min(_MAX_TM_DECISION_CANDIDATES, max(6, top_k * 2))
+        decision_candidates = scores[:decision_pool_size]
+        if self._reviewed_tm_data is not None and len(decision_candidates) >= 2:
+            try:
+                decision_order = self._rerank_translation_memory(
+                    raw_text,
+                    decision_candidates,
+                    observation_callback=decision_observation_callback,
+                    request_intent_callback=(
+                        decision_request_intent_callback
+                    ),
+                )
+            except Exception as error:
+                logger.warning(
+                    "Decision reranking unavailable (%s); using cosine order.",
+                    type(error).__name__,
+                )
+            else:
+                if (
+                    isinstance(decision_order, list)
+                    and len(decision_order) == len(decision_candidates)
+                    and sorted(decision_order) == list(range(len(decision_candidates)))
+                ):
+                    decision_candidates = [
+                        decision_candidates[index] for index in decision_order
+                    ]
+                    scores = decision_candidates + scores[len(decision_candidates):]
         return [{"raw": raw, "translated": trans} for _, raw, trans in scores[:top_k]]
 
     def _parse_glossary_json(self) -> dict:
@@ -851,6 +1050,8 @@ class RAGEngine:
             validate_tm_source_provenance(source_provenance, pair_count)
 
         new_pairs = []
+        pending_embedding_indices = []
+        pending_embedding_texts = []
         for pair in paragraph_pairs:
             raw_text = pair.get("raw", "")
             translated_text = pair.get("translated", "")
@@ -859,23 +1060,45 @@ class RAGEngine:
             embedding = pair.get("embedding")
             embedding_identity = pair.get("embedding_identity")
             if not is_compatible_embedding(embedding, embedding_identity):
-                try:
-                    embedding = self._generate_embedding_sync(raw_text)
-                except Exception as e:
-                    logger.warning(
-                        "Failed to generate embedding for raw text (%s).",
-                        type(e).__name__,
-                    )
-                    raise RuntimeError(
-                        "Translation-memory embedding failed; the TM update was aborted."
-                    ) from None
-                embedding_identity = embedding_identity_for_vector(embedding)
+                pending_embedding_indices.append(len(new_pairs))
+                pending_embedding_texts.append(raw_text)
             new_pairs.append({
                 "raw": raw_text,
                 "translated": translated_text,
                 "embedding": embedding,
                 "embedding_identity": embedding_identity,
             })
+
+        if pending_embedding_texts:
+            try:
+                embeddings, embedding_identity = (
+                    self._generate_document_embeddings_sync(
+                        pending_embedding_texts
+                    )
+                )
+                if (
+                    len(embeddings) != len(pending_embedding_indices)
+                    or embedding_identity is None
+                ):
+                    raise RuntimeError(
+                        "Translation-memory embedding response was incomplete."
+                    )
+                for pair_index, embedding in zip(
+                    pending_embedding_indices,
+                    embeddings,
+                ):
+                    new_pairs[pair_index]["embedding"] = embedding
+                    new_pairs[pair_index]["embedding_identity"] = (
+                        dict(embedding_identity)
+                    )
+            except Exception as error:
+                logger.warning(
+                    "Failed to generate translation-memory embeddings (%s).",
+                    type(error).__name__,
+                )
+                raise RuntimeError(
+                    "Translation-memory embedding failed; the TM update was aborted."
+                ) from None
 
         updated_tm_data = dict(self.tm_data)
         updated_tm_data["chapters"] = dict(self.tm_data.get("chapters", {}))

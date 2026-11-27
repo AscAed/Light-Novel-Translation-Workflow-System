@@ -48,7 +48,7 @@ class KnowledgeExtractionExecutionTests(unittest.TestCase):
             "max_tokens": 10,
         }
 
-    def _execute(self, ledger, provider_call):
+    def _execute(self, ledger, provider_call, pre_request_check=None):
         return ledger.execute(
             "extract-B0001",
             phase="extraction",
@@ -56,6 +56,7 @@ class KnowledgeExtractionExecutionTests(unittest.TestCase):
             request_payload=self.payload,
             provider_call=provider_call,
             validate_response=_validate,
+            pre_request_check=pre_request_check,
         )
 
     def test_validated_checkpoint_is_reused_without_provider_call(self):
@@ -92,6 +93,25 @@ class KnowledgeExtractionExecutionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "automatic resend is refused"):
             asyncio.run(self._execute(retry, provider_call))
         provider_call.assert_not_awaited()
+
+    def test_pre_request_check_failure_creates_no_sent_unknown_intent(self):
+        ledger = KnowledgeExtractionLedger(self.root, self.identity)
+        provider_call = AsyncMock()
+
+        def reject_changed_capability():
+            raise ValueError("synthetic capability mismatch")
+
+        with self.assertRaisesRegex(ValueError, "capability mismatch"):
+            asyncio.run(
+                self._execute(
+                    ledger,
+                    provider_call,
+                    pre_request_check=reject_changed_capability,
+                )
+            )
+
+        provider_call.assert_not_awaited()
+        self.assertEqual(list(self.root.glob("*.intent.json")), [])
 
     def test_request_lock_rejects_a_concurrent_identical_run(self):
         async def scenario():

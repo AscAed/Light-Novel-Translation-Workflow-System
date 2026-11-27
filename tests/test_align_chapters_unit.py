@@ -197,11 +197,13 @@ class TestParagraphAlignmentUnit(unittest.TestCase):
         from pipeline import Config
 
         client = Mock()
+        client.models.count_tokens.return_value = SimpleNamespace(total_tokens=4)
         client.models.embed_content.return_value = SimpleNamespace(embeddings=[])
         google_module = ModuleType("google")
         genai_module = ModuleType("google.genai")
         types_module = ModuleType("google.genai.types")
         types_module.HttpOptions = lambda **kwargs: SimpleNamespace(**kwargs)
+        types_module.HttpRetryOptions = lambda **kwargs: SimpleNamespace(**kwargs)
         genai_module.Client = Mock(return_value=client)
         google_module.genai = genai_module
 
@@ -211,20 +213,25 @@ class TestParagraphAlignmentUnit(unittest.TestCase):
             {"gemini": frozenset({"source_text"})},
         ):
             with patch.dict(
-                sys.modules,
-                {
-                    "google": google_module,
-                    "google.genai": genai_module,
-                    "google.genai.types": types_module,
-                },
+                os.environ,
+                {"TRANSLATORAI_GEMINI_DATA_TIER": "paid"},
             ):
-                with self.assertRaisesRegex(RuntimeError, "count did not match"):
-                    generate_embeddings_batched(["raw paragraph"])
+                with patch.dict(
+                    sys.modules,
+                    {
+                        "google": google_module,
+                        "google.genai": genai_module,
+                        "google.genai.types": types_module,
+                    },
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "count did not match"):
+                        generate_embeddings_batched(["raw paragraph"])
 
     def test_embedding_client_receives_configured_timeout(self):
         from pipeline import Config
 
         client = Mock()
+        client.models.count_tokens.return_value = SimpleNamespace(total_tokens=4)
         client.models.embed_content.return_value = SimpleNamespace(
             embeddings=[SimpleNamespace(values=[0.5] * 768)]
         )
@@ -232,6 +239,7 @@ class TestParagraphAlignmentUnit(unittest.TestCase):
         genai_module = ModuleType("google.genai")
         types_module = ModuleType("google.genai.types")
         types_module.HttpOptions = lambda **kwargs: SimpleNamespace(**kwargs)
+        types_module.HttpRetryOptions = lambda **kwargs: SimpleNamespace(**kwargs)
         genai_module.Client = Mock(return_value=client)
         google_module.genai = genai_module
 
@@ -243,7 +251,11 @@ class TestParagraphAlignmentUnit(unittest.TestCase):
                 "google.genai.types": types_module,
             },
         ):
-            with patch.dict(os.environ, {}, clear=True):
+            with patch.dict(
+                os.environ,
+                {"TRANSLATORAI_GEMINI_DATA_TIER": "paid"},
+                clear=True,
+            ):
                 with patch.object(Config, "API_TIMEOUT", 3.5):
                     with patch.object(
                         Config,
@@ -254,7 +266,11 @@ class TestParagraphAlignmentUnit(unittest.TestCase):
 
         self.assertEqual(result, [[0.5] * 768])
         genai_module.Client.assert_called_once_with(
-            http_options=SimpleNamespace(timeout=3500)
+            http_options=SimpleNamespace(
+                api_version="v1beta",
+                timeout=3500,
+                retry_options=SimpleNamespace(attempts=1),
+            )
         )
 
     def test_external_embedding_is_blocked_without_explicit_data_grant(self):
@@ -498,7 +514,7 @@ class TestParagraphAlignmentUnit(unittest.TestCase):
                     "provider": "gemini",
                     "protocol": "google-genai",
                     "model": "gemini-embedding-2",
-                    "task_type": "default",
+                    "task_type": "gemini-embedding-2-search-v1",
                     "dimensions": 1,
                 },
             )
@@ -529,12 +545,15 @@ class TestParagraphAlignmentUnit(unittest.TestCase):
             ai_path.write_bytes(ai_bytes)
             manifest_path = raw_dir / "source_editions_manifest.json"
             manifest = new_manifest()
+            raw_source_bytes = b"archived normalized source"
             manifest["artifacts"] = [
                 {
                     "artifact_id": "synthetic-raw",
                     "version_id": "raw-source-version-1",
                     "kind": "raw_source",
-                    "content_sha256": hashlib.sha256(b"raw source").hexdigest(),
+                    "content_sha256": hashlib.sha256(
+                        b"raw source"
+                    ).hexdigest(),
                     "relative_path": "raw/episode-1.txt",
                     "parent_version_ids": [],
                 },
@@ -542,8 +561,10 @@ class TestParagraphAlignmentUnit(unittest.TestCase):
                     "artifact_id": "synthetic-ai",
                     "version_id": "ai-source-version-1",
                     "kind": "normalized_source",
-                    "content_sha256": hashlib.sha256(ai_bytes).hexdigest(),
-                    "relative_path": "editions/ai/episode-1.md",
+                    "content_sha256": hashlib.sha256(
+                        raw_source_bytes
+                    ).hexdigest(),
+                    "relative_path": "normalized/episode-1.md",
                     "parent_version_ids": ["raw-source-version-1"],
                 },
             ]
@@ -552,10 +573,14 @@ class TestParagraphAlignmentUnit(unittest.TestCase):
                 encoding="utf-8",
             )
             spec = SimpleNamespace(
-                raw_file="editions/ai/episode-1.md",
+                raw_file="normalized/episode-1.md",
                 source_version_id="ai-source-version-1",
                 source_input_file="chapters/episode-1.md",
                 source_sha256=hashlib.sha256(ai_bytes).hexdigest(),
+                source_edition_sha256=hashlib.sha256(ai_bytes).hexdigest(),
+                raw_source_sha256=hashlib.sha256(
+                    raw_source_bytes
+                ).hexdigest(),
             )
 
             _verify_bound_sources_current(
@@ -564,6 +589,20 @@ class TestParagraphAlignmentUnit(unittest.TestCase):
                 [spec],
                 str(ai_root),
             )
+
+            wrong_raw_binding = SimpleNamespace(
+                **{
+                    **vars(spec),
+                    "raw_source_sha256": "f" * 64,
+                }
+            )
+            with self.assertRaisesRegex(ValueError, "Archived source binding"):
+                _verify_bound_sources_current(
+                    str(raw_dir),
+                    "source_editions_manifest.json",
+                    [wrong_raw_binding],
+                    str(ai_root),
+                )
 
             ai_path.write_bytes(b"changed AI edition")
             with self.assertRaisesRegex(ValueError, "AI edition source"):

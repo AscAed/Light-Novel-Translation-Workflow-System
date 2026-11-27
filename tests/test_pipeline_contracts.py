@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import pipeline as pipeline_module
@@ -14,6 +14,7 @@ from api_pool import FALLBACK_ENV
 from openai import APIConnectionError, APIStatusError
 
 from chapter_transaction import commit_chapter_translation
+from embedding_provider import embedding_identity_for_vector
 from pipeline import (
     ChapterSpec,
     Config,
@@ -22,6 +23,7 @@ from pipeline import (
     TranslationQualityGateError,
     TranslationPipeline,
     UnifiedAgent,
+    _configured_pipeline_stage_requests,
     get_api_key,
     get_base_url,
     get_chapter_specs,
@@ -38,11 +40,16 @@ from pipeline import (
 )
 from source_manifest import append_artifact
 from utils import (
+    HIGH_EXPOSURE_DATA_CATEGORIES,
+    LOW_EXPOSURE_DATA_CATEGORIES,
+    classify_provider_data_exposure,
     extract_chapter_num,
     parse_provider_data_policy,
     require_aligned_annotations,
     require_aligned_paragraphs,
     require_provider_data_authorized,
+    require_provider_origin_for_exposure,
+    select_model_for_complexity,
     split_paragraphs,
 )
 
@@ -68,6 +75,75 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
         )
         origin_patch.start()
         self.addCleanup(origin_patch.stop)
+
+    async def test_primary_request_rejects_data_before_reading_api_key(self):
+        agent = UnifiedAgent(
+            "pool:translator",
+            "instruction",
+            data_categories=["source_text"],
+        )
+        route = SimpleNamespace(
+            provider_id="pool-main",
+            base_url="https://provider.example/v1",
+            api_key_env="SYNTHETIC_API_KEY",
+            request_model="request-model",
+            allow_insecure_http=False,
+            protocol="openai-compatible-chat",
+        )
+        with (
+            patch.object(Config, "PROVIDER_DATA_POLICY", {}),
+            patch("pipeline.get_primary_provider_route", return_value=route),
+            patch("pipeline.get_api_key") as get_key,
+            patch("pipeline.get_openai_client") as client_factory,
+        ):
+            with self.assertRaisesRegex(PermissionError, "not authorized"):
+                await agent._call_primary("source text", "instruction")
+
+        get_key.assert_not_called()
+        client_factory.assert_not_called()
+
+    def test_unused_gemini_grant_does_not_read_or_require_api_key(self):
+        models = (
+            "translation-model",
+            "proofread-model",
+            "polish-model",
+        )
+        policy = {"gemini": frozenset({"source_text"})}
+        policy.update(
+            {
+                model: frozenset(
+                    {"source_text", "translation_text", "book_knowledge"}
+                )
+                for model in models
+            }
+        )
+
+        def route_for(model):
+            return SimpleNamespace(
+                provider_id=model,
+                base_url="http://127.0.0.1:6006/v1",
+                api_key_env=f"{model.upper()}_KEY",
+                request_model=model,
+            )
+
+        with (
+            patch.dict(os.environ, {FALLBACK_ENV: ""}),
+            patch.object(Config, "INITIAL_MODEL", models[0]),
+            patch.object(Config, "ANNOTATION_MODEL", None),
+            patch.object(Config, "PROOFREAD_MODEL", models[1]),
+            patch.object(Config, "STYLE_MODEL", models[2]),
+            patch.object(Config, "COMPLEX_PROOFREAD_MODEL", None),
+            patch.object(Config, "STRICT_REFLECTION_MODE", False),
+            patch.object(Config, "GEMINI_FALLBACK_ENABLED", False),
+            patch.object(Config, "JYQF_FALLBACK_ENABLED", False),
+            patch.object(Config, "PROVIDER_DATA_POLICY", policy),
+            patch("pipeline.get_primary_provider_route", side_effect=route_for),
+            patch("pipeline.get_base_url", side_effect=lambda value: value),
+            patch("pipeline.get_api_key") as get_key,
+        ):
+            validate_provider_configuration()
+
+        get_key.assert_not_called()
 
     def test_translation_rework_requires_a_distinct_reviewer_route(self):
         with (
@@ -124,6 +200,65 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
                     ):
                         validate_translation_rework_provider_configuration()
 
+    def test_translation_rework_uses_dedicated_configured_route(self):
+        rework_identity = (
+            "https",
+            "reworker.example",
+            443,
+            "/v1",
+            "reworker",
+        )
+        reviewer_identity = (
+            "https",
+            "reviewer.example",
+            443,
+            "/v1",
+            "reviewer",
+        )
+        rework_route = SimpleNamespace(
+            provider_id="reworker",
+            api_key_env="REWORKER_API_KEY",
+        )
+        with (
+            patch("pipeline.validate_provider_configuration") as preflight,
+            patch(
+                "pipeline._resolve_provider_route_identity",
+                side_effect=[
+                    (
+                        rework_route,
+                        "https://reworker.example/v1",
+                        rework_identity,
+                    ),
+                    (
+                        SimpleNamespace(provider_id="reviewer"),
+                        "https://reviewer.example/v1",
+                        reviewer_identity,
+                    ),
+                ],
+            ) as resolve_route,
+            patch("pipeline._is_loopback_url", return_value=False),
+            patch("pipeline.require_provider_data_authorized") as authorize,
+            patch("pipeline.get_api_key", return_value="synthetic-key"),
+            patch.object(Config, "PROOFREAD_MODEL", "pool:proofreader"),
+            patch.object(Config, "REWORK_MODEL", "pool:reworker"),
+            patch.object(Config, "FINAL_REVIEW_MODEL", "pool:reviewer"),
+            patch.object(Config, "PROVIDER_DATA_POLICY", {}),
+        ):
+            validate_translation_rework_provider_configuration()
+
+        preflight.assert_called_once_with()
+        self.assertEqual(
+            [call.args[0] for call in resolve_route.call_args_list],
+            ["pool:reworker", "pool:reviewer"],
+        )
+        authorize.assert_called_once_with(
+            "reworker",
+            ("source_text", "translation_text", "book_knowledge"),
+            {},
+            model_id="pool:reworker",
+            endpoint_is_local=False,
+        )
+
     def test_final_review_rejects_shared_endpoint_or_model(self):
         cases = (
             (
@@ -150,12 +285,103 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
                     ),
                     patch.object(Config, "FINAL_REVIEW_MODEL", "pool:reviewer"),
                     patch.object(Config, "INITIAL_MODEL", "pool:translator"),
+                    patch.object(Config, "PROOFREAD_MODEL", None),
+                    patch.object(Config, "REWORK_MODEL", None),
+                    patch.object(Config, "COMPLEX_PROOFREAD_MODEL", None),
                 ):
                     with self.assertRaisesRegex(
                         ValueError,
                         "different endpoint and model",
                     ):
                         validate_final_review_provider_configuration()
+
+    def test_final_review_rejects_shared_proofread_rework_and_complex_routes(self):
+        reviewer_identity = (
+            "https",
+            "reviewer.example",
+            443,
+            "/v1",
+            "reviewer",
+        )
+        route_models = (
+            ("PROOFREAD_MODEL", "pool:proofreader"),
+            ("REWORK_MODEL", "pool:reworker"),
+            ("COMPLEX_PROOFREAD_MODEL", "pool:complex"),
+        )
+        identities = {
+            "pool:reviewer": reviewer_identity,
+            "pool:initial": (
+                "https",
+                "initial.example",
+                443,
+                "/v1",
+                "initial",
+            ),
+            "pool:proofreader": (
+                "https",
+                "proofreader.example",
+                443,
+                "/v1",
+                "proofreader",
+            ),
+            "pool:reworker": (
+                "https",
+                "reworker.example",
+                443,
+                "/v1",
+                "reworker",
+            ),
+            "pool:complex": (
+                "https",
+                "complex.example",
+                443,
+                "/v1",
+                "complex",
+            ),
+        }
+
+        for role, conflicting_model in route_models:
+            configured_models = {
+                "INITIAL_MODEL": "pool:initial",
+                "PROOFREAD_MODEL": "pool:proofreader",
+                "REWORK_MODEL": None,
+                "COMPLEX_PROOFREAD_MODEL": None,
+            }
+            configured_models[role] = conflicting_model
+            case_identities = dict(identities)
+            case_identities[conflicting_model] = reviewer_identity
+            routes = {
+                model: (
+                    SimpleNamespace(
+                        provider_id=model,
+                        api_key_env="SYNTHETIC_KEY",
+                    ),
+                    "http://127.0.0.1:6006/v1",
+                    case_identities[model],
+                )
+                for model in case_identities
+            }
+            with self.subTest(role=role):
+                with (
+                    patch.multiple(
+                        Config,
+                        FINAL_REVIEW_MODEL="pool:reviewer",
+                        PROVIDER_DATA_POLICY={},
+                        **configured_models,
+                    ),
+                    patch(
+                        "pipeline._resolve_provider_route_identity",
+                        side_effect=lambda model: routes[model],
+                    ),
+                    patch("pipeline.require_provider_data_authorized") as authorize,
+                ):
+                    with self.assertRaisesRegex(
+                        ValueError,
+                        "different endpoint and model",
+                    ):
+                        validate_final_review_provider_configuration()
+
+                authorize.assert_not_called()
 
     def test_final_review_model_override_is_checked_against_translator(self):
         reviewer_identity = (
@@ -195,6 +421,9 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
             patch("pipeline._is_loopback_url", return_value=True),
             patch("pipeline.require_provider_data_authorized") as authorize,
             patch.object(Config, "INITIAL_MODEL", "pool:translator"),
+            patch.object(Config, "PROOFREAD_MODEL", None),
+            patch.object(Config, "REWORK_MODEL", None),
+            patch.object(Config, "COMPLEX_PROOFREAD_MODEL", None),
             patch.object(Config, "PROVIDER_DATA_POLICY", {}),
         ):
             validate_final_review_provider_configuration("pool:reviewer-override")
@@ -204,6 +433,68 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
             ["pool:reviewer-override", "pool:translator"],
         )
         authorize.assert_called_once()
+
+    def test_final_review_rejects_missing_grant_before_reading_api_key(self):
+        reviewer_route = SimpleNamespace(
+            provider_id="reviewer",
+            api_key_env="REVIEWER_API_KEY",
+        )
+        translator_route = SimpleNamespace(
+            provider_id="translator",
+            api_key_env="TRANSLATOR_API_KEY",
+        )
+        reviewer_identity = (
+            "https",
+            "reviewer.example",
+            443,
+            "/v1",
+            "reviewer",
+        )
+        translator_identity = (
+            "https",
+            "translator.example",
+            443,
+            "/v1",
+            "translator",
+        )
+        with (
+            patch(
+                "pipeline._resolve_provider_route_identity",
+                side_effect=[
+                    (
+                        reviewer_route,
+                        "https://reviewer.example/v1",
+                        reviewer_identity,
+                    ),
+                    (
+                        translator_route,
+                        "https://translator.example/v1",
+                        translator_identity,
+                    ),
+                ],
+            ),
+            patch("pipeline._is_loopback_url", return_value=False),
+            patch.object(Config, "INITIAL_MODEL", "pool:translator"),
+            patch.object(Config, "PROOFREAD_MODEL", None),
+            patch.object(Config, "REWORK_MODEL", None),
+            patch.object(Config, "COMPLEX_PROOFREAD_MODEL", None),
+            patch.object(
+                Config,
+                "PROVIDER_DATA_POLICY",
+                {
+                    "reviewer": frozenset(
+                        {"source_text", "translation_text"}
+                    )
+                },
+            ),
+            patch("pipeline.get_api_key") as get_key,
+        ):
+            with self.assertRaisesRegex(PermissionError, "book_knowledge"):
+                validate_final_review_provider_configuration(
+                    "pool:reviewer-override"
+                )
+
+        get_key.assert_not_called()
 
     def test_translation_rework_model_override_is_checked_against_reviewer(self):
         reviewer_identity = (
@@ -249,6 +540,83 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
                 )
 
         authorize.assert_not_called()
+
+    def test_complex_proofreader_is_preflighted_with_full_translation_categories(self):
+        routes = {
+            model: SimpleNamespace(
+                provider_id=f"pool-{model.split(':', 1)[1]}",
+                base_url=(
+                    f"https://{model.split(':', 1)[1]}.example/v1"
+                ),
+                request_model=f"{model.split(':', 1)[1]}-model",
+                api_key_env=f"{model.split(':', 1)[1].upper()}_KEY",
+            )
+            for model in (
+                "pool:writer",
+                "pool:proofreader",
+                "pool:style",
+                "pool:complex",
+            )
+        }
+        identities = {
+            model: (
+                "https",
+                model.split(":", 1)[1],
+                443,
+                "/v1",
+                f"{model}-request",
+            )
+            for model in ("pool:writer", "pool:proofreader", "pool:complex")
+        }
+
+        with (
+            patch.dict(os.environ, {FALLBACK_ENV: ""}),
+            patch.object(Config, "INITIAL_MODEL", "pool:writer"),
+            patch.object(Config, "ANNOTATION_MODEL", None),
+            patch.object(Config, "PROOFREAD_MODEL", "pool:proofreader"),
+            patch.object(Config, "STYLE_MODEL", "pool:style"),
+            patch.object(Config, "COMPLEX_PROOFREAD_MODEL", "pool:complex"),
+            patch.object(Config, "FINAL_REVIEW_MODEL", None),
+            patch.object(Config, "STRICT_REFLECTION_MODE", False),
+            patch.object(Config, "GEMINI_FALLBACK_ENABLED", False),
+            patch.object(Config, "JYQF_FALLBACK_ENABLED", False),
+            patch.object(Config, "PROVIDER_DATA_POLICY", {}),
+            patch(
+                "pipeline.get_primary_provider_route",
+                side_effect=routes.__getitem__,
+            ),
+            patch("pipeline.get_base_url", side_effect=lambda value: value),
+            patch(
+                "pipeline.validate_provider_base_url",
+                side_effect=lambda value, **kwargs: value,
+            ),
+            patch("pipeline._is_loopback_url", return_value=False),
+            patch(
+                "pipeline._resolve_provider_route_identity",
+                side_effect=lambda model: (
+                    routes[model],
+                    routes[model].base_url,
+                    identities[model],
+                ),
+            ),
+            patch("pipeline.require_provider_data_authorized") as authorize,
+            patch("pipeline.get_api_key", return_value="synthetic-key"),
+        ):
+            validate_provider_configuration()
+
+        complex_authorization = next(
+            call
+            for call in authorize.call_args_list
+            if call.args[0] == "pool-complex"
+        )
+        self.assertEqual(
+            set(complex_authorization.args[1]),
+            {"source_text", "translation_text", "book_knowledge"},
+        )
+        self.assertEqual(
+            complex_authorization.kwargs["model_id"],
+            "complex-model",
+        )
 
     def test_translation_rework_model_override_validates_only_the_selected_route(self):
         rework_identity = (
@@ -305,11 +673,65 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
         )
         authorize.assert_called_once_with(
             "reworker",
-            ("source_text", "translation_text"),
+            ("source_text", "translation_text", "book_knowledge"),
             {},
             model_id="pool:rework-override",
             endpoint_is_local=True,
         )
+
+    def test_translation_rework_requires_book_knowledge_before_reading_key(self):
+        rework_identity = (
+            "https",
+            "reworker.example",
+            443,
+            "/v1",
+            "rework-override",
+        )
+        reviewer_identity = (
+            "https",
+            "reviewer.example",
+            443,
+            "/v1",
+            "reviewer",
+        )
+        rework_route = SimpleNamespace(
+            provider_id="reworker",
+            api_key_env="REWORKER_API_KEY",
+        )
+        with (
+            patch(
+                "pipeline._resolve_provider_route_identity",
+                side_effect=[
+                    (
+                        rework_route,
+                        "https://reworker.example/v1",
+                        rework_identity,
+                    ),
+                    (
+                        SimpleNamespace(provider_id="reviewer"),
+                        "https://reviewer.example/v1",
+                        reviewer_identity,
+                    ),
+                ],
+            ),
+            patch.object(Config, "FINAL_REVIEW_MODEL", "pool:reviewer"),
+            patch.object(
+                Config,
+                "PROVIDER_DATA_POLICY",
+                {
+                    "reworker": frozenset(
+                        {"source_text", "translation_text"}
+                    )
+                },
+            ),
+            patch("pipeline.get_api_key") as get_key,
+        ):
+            with self.assertRaisesRegex(PermissionError, "book_knowledge"):
+                validate_translation_rework_provider_configuration(
+                    "pool:rework-override"
+                )
+
+        get_key.assert_not_called()
 
     async def test_local_http_base_url_is_allowed(self):
         with patch.object(Config, "API_TIMEOUT", 2.0):
@@ -881,12 +1303,11 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
 
     async def test_run_all_uses_minimum_stage_categories_for_preflight(self):
         pipeline = TranslationPipeline.__new__(TranslationPipeline)
-        source_and_knowledge = frozenset({"source_text", "book_knowledge"})
         full_translation = frozenset(
             {"source_text", "translation_text", "book_knowledge"}
         )
         policy = {
-            "jojo": source_and_knowledge,
+            "jojo": full_translation,
             "jyqf": full_translation,
             "deepseek": full_translation,
         }
@@ -978,6 +1399,57 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await agent.call("source text"), "fallback")
         agent._call_gemini.assert_awaited_once()
 
+    @patch.dict(os.environ, {}, clear=True)
+    async def test_gemini_fallback_checks_grant_before_reading_api_key(self):
+        agent = UnifiedAgent(
+            "deepseek-test",
+            "instruction",
+            data_categories=["source_text"],
+        )
+        agent._call_primary = AsyncMock(
+            side_effect=APIConnectionError(request=object())
+        )
+
+        with (
+            patch.object(Config, "GEMINI_FALLBACK_ENABLED", True),
+            patch.object(Config, "PROVIDER_DATA_POLICY", {}),
+            patch(
+                "pipeline.get_api_key",
+                side_effect=AssertionError(
+                    "Gemini key was read before data authorization."
+                ),
+            ) as get_key,
+        ):
+            with self.assertRaisesRegex(PermissionError, "not authorized"):
+                await agent.call("synthetic source")
+
+        get_key.assert_not_called()
+
+    @patch.dict(os.environ, {}, clear=True)
+    async def test_gemini_fallback_reports_missing_key_after_authorization(self):
+        agent = UnifiedAgent(
+            "deepseek-test",
+            "instruction",
+            data_categories=["source_text"],
+        )
+        agent._call_primary = AsyncMock(
+            side_effect=APIConnectionError(request=object())
+        )
+
+        with (
+            patch.object(Config, "GEMINI_FALLBACK_ENABLED", True),
+            patch.object(
+                Config,
+                "PROVIDER_DATA_POLICY",
+                {"gemini": frozenset({"source_text"})},
+            ),
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "Gemini fallback is enabled, but GEMINI_API_KEY is not configured",
+            ):
+                await agent.call("synthetic source")
+
     @patch.dict(os.environ, {"JYQF_API_KEY": "test-key"}, clear=True)
     async def test_jojo_primary_uses_jyqf_for_retryable_provider_errors(self):
         errors = [
@@ -1049,6 +1521,7 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
             provider_id="jyqf",
             data_categories=categories,
             model_id="deepseek-v4.1-flash",
+            protocol="openai-compatible-chat",
             max_retries=0,
         )
         create_completion.assert_awaited_once()
@@ -1097,6 +1570,7 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
             provider_id="jyqf",
             data_categories=["source_text"],
             model_id="deepseek-v4.1-flash",
+            protocol="openai-compatible-chat",
             max_retries=0,
         )
 
@@ -1252,9 +1726,6 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
                 validate_provider_configuration()
 
     def test_jyqf_fallback_preflight_only_requires_reachable_gemini_scope(self):
-        source_and_knowledge = frozenset(
-            {"source_text", "book_knowledge"}
-        )
         full_translation = frozenset(
             {"source_text", "translation_text", "book_knowledge"}
         )
@@ -1269,10 +1740,10 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
                 Config,
                 "PROVIDER_DATA_POLICY",
                 {
-                    "sakura": source_and_knowledge,
+                    "sakura": full_translation,
                     "jojo": full_translation,
                     "jyqf": full_translation,
-                    "gemini": source_and_knowledge,
+                    "gemini": full_translation,
                 },
             ),
             patch("pipeline.get_base_url", side_effect=lambda url: url),
@@ -1323,6 +1794,376 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
             patch("pipeline.get_api_key", return_value="synthetic-key"),
         ):
             validate_provider_configuration()
+
+    def test_complex_proofread_does_not_preflight_unreachable_pool_fallback(self):
+        categories = frozenset(
+            {"source_text", "translation_text", "book_knowledge"}
+        )
+        models = {
+            "translation-model": ("translation", "https://translation.example/v1"),
+            "annotation-model": ("annotation", "https://annotation.example/v1"),
+            "proofread-model": ("proofread", "https://proofread.example/v1"),
+            "polish-model": ("polish", "https://polish.example/v1"),
+            "pool:complex": ("complex", "https://complex.example/v1"),
+            "pool:backup": ("backup", "https://backup.example/v1"),
+        }
+        route_calls = []
+
+        def route_for(model):
+            route_calls.append(model)
+            provider_id, base_url = models[model]
+            return SimpleNamespace(
+                provider_id=provider_id,
+                base_url=base_url,
+                api_key_env=f"{provider_id.upper()}_API_KEY",
+                request_model=model,
+                allow_insecure_http=False,
+                protocol="openai-compatible-chat",
+            )
+
+        with (
+            patch.dict(os.environ, {FALLBACK_ENV: "pool:backup"}),
+            patch.multiple(
+                Config,
+                INITIAL_MODEL="translation-model",
+                ANNOTATION_MODEL="annotation-model",
+                PROOFREAD_MODEL="proofread-model",
+                COMPLEX_PROOFREAD_MODEL="pool:complex",
+                STYLE_MODEL="polish-model",
+                STRICT_REFLECTION_MODE=False,
+                JYQF_FALLBACK_ENABLED=False,
+                GEMINI_FALLBACK_ENABLED=False,
+                PROVIDER_DATA_POLICY={
+                    provider_id: categories
+                    for provider_id, _base_url in models.values()
+                },
+            ),
+            patch("pipeline.get_primary_provider_route", side_effect=route_for),
+            patch("pipeline.get_base_url", side_effect=lambda value: value),
+            patch("pipeline.get_api_key", return_value="synthetic-key") as get_key,
+            patch("api_pool.model_origin_class_for_provider", return_value="overseas"),
+        ):
+            validate_provider_configuration()
+
+        self.assertNotIn("pool:backup", route_calls)
+        self.assertNotIn(
+            "BACKUP_API_KEY",
+            [call.args[0] for call in get_key.call_args_list],
+        )
+
+    def test_jyqf_fallback_requires_a_fallback_enabled_jojo_stage(self):
+        categories = frozenset(
+            {"source_text", "translation_text", "book_knowledge"}
+        )
+        models = {
+            "translation-model": ("translation", "https://translation.example/v1"),
+            "annotation-model": ("annotation", "https://annotation.example/v1"),
+            "proofread-model": ("proofread", "https://proofread.example/v1"),
+            "polish-model": ("polish", "https://polish.example/v1"),
+            "gpt-6-luna": ("jojo", "https://jojo.example/v1"),
+            "deepseek-v4.1-flash": ("jyqf", "https://jyqf.example/v1"),
+        }
+
+        def route_for(model):
+            provider_id, base_url = models[model]
+            return SimpleNamespace(
+                provider_id=provider_id,
+                base_url=base_url,
+                api_key_env=f"{provider_id.upper()}_API_KEY",
+                request_model=model,
+                allow_insecure_http=False,
+                protocol="openai-compatible-chat",
+            )
+
+        with (
+            patch.dict(os.environ, {FALLBACK_ENV: ""}),
+            patch.multiple(
+                Config,
+                INITIAL_MODEL="translation-model",
+                ANNOTATION_MODEL="annotation-model",
+                PROOFREAD_MODEL="proofread-model",
+                COMPLEX_PROOFREAD_MODEL="gpt-6-luna",
+                STYLE_MODEL="polish-model",
+                STRICT_REFLECTION_MODE=False,
+                JYQF_FALLBACK_ENABLED=True,
+                GEMINI_FALLBACK_ENABLED=False,
+                PROVIDER_DATA_POLICY={
+                    provider_id: categories
+                    for provider_id, _base_url in models.values()
+                    if provider_id != "jyqf"
+                },
+            ),
+            patch("pipeline.get_primary_provider_route", side_effect=route_for),
+            patch("pipeline.get_base_url", side_effect=lambda value: value),
+            patch("pipeline.get_api_key", return_value="synthetic-key") as get_key,
+            patch(
+                "pipeline.require_provider_data_authorized",
+                wraps=pipeline_module.require_provider_data_authorized,
+            ) as authorize,
+            patch("api_pool.model_origin_class_for_provider", return_value="overseas"),
+        ):
+            with self.assertRaisesRegex(
+                ValueError,
+                "no fallback-enabled pipeline stage uses the JOJO provider",
+            ):
+                validate_provider_configuration()
+
+        self.assertNotIn(
+            "jyqf",
+            [call.args[0] for call in authorize.call_args_list],
+        )
+        get_key.assert_not_called()
+
+    def test_pipeline_preflight_lists_each_stage_with_its_actual_payload_scope(self):
+        with patch.multiple(
+            Config,
+            INITIAL_MODEL="translation-model",
+            ANNOTATION_MODEL="annotation-model",
+            PROOFREAD_MODEL="proofread-model",
+            COMPLEX_PROOFREAD_MODEL="complex-proofread-model",
+            STYLE_MODEL="polish-model",
+            REFLECTION_MODEL="reflection-model",
+            STRICT_REFLECTION_MODE=True,
+        ):
+            self.assertEqual(
+                _configured_pipeline_stage_requests(),
+                [
+                    (
+                        "translation",
+                        "normal",
+                        "translation-model",
+                        (
+                            "source_text",
+                            "translation_text",
+                            "book_knowledge",
+                        ),
+                        True,
+                    ),
+                    (
+                        "annotation",
+                        "normal",
+                        "annotation-model",
+                        (
+                            "source_text",
+                            "translation_text",
+                            "book_knowledge",
+                        ),
+                        True,
+                    ),
+                    (
+                        "proofreading",
+                        "normal",
+                        "proofread-model",
+                        (
+                            "source_text",
+                            "translation_text",
+                            "book_knowledge",
+                        ),
+                        True,
+                    ),
+                    (
+                        "polishing",
+                        "normal",
+                        "polish-model",
+                        (
+                            "source_text",
+                            "translation_text",
+                            "book_knowledge",
+                        ),
+                        True,
+                    ),
+                    (
+                        "proofreading",
+                        "complex",
+                        "complex-proofread-model",
+                        (
+                            "source_text",
+                            "translation_text",
+                            "book_knowledge",
+                        ),
+                        False,
+                    ),
+                    (
+                        "reflection",
+                        "complex",
+                        "reflection-model",
+                        (
+                            "source_text",
+                            "translation_text",
+                            "book_knowledge",
+                        ),
+                        True,
+                    ),
+                ],
+            )
+
+    def test_translation_context_preflight_requires_translation_text_grant(self):
+        full_categories = frozenset(
+            {"source_text", "translation_text", "book_knowledge"}
+        )
+        legacy_categories = frozenset({"source_text", "book_knowledge"})
+        stage_config = {
+            "INITIAL_MODEL": "translation-model",
+            "ANNOTATION_MODEL": "annotation-model",
+            "PROOFREAD_MODEL": "proofread-model",
+            "COMPLEX_PROOFREAD_MODEL": None,
+            "STYLE_MODEL": "polish-model",
+            "REFLECTION_MODEL": None,
+            "STRICT_REFLECTION_MODE": False,
+            "FINAL_REVIEW_MODEL": None,
+            "GEMINI_FALLBACK_ENABLED": False,
+            "JYQF_FALLBACK_ENABLED": False,
+        }
+
+        for role_name, model in (
+            ("translation", "translation-model"),
+            ("annotation", "annotation-model"),
+        ):
+            policy = {
+                route_model: full_categories
+                for route_model in (
+                    "translation-model",
+                    "annotation-model",
+                    "proofread-model",
+                    "polish-model",
+                )
+            }
+            policy[model] = legacy_categories
+
+            def route_for(route_model):
+                return SimpleNamespace(
+                    provider_id=route_model,
+                    base_url=f"https://{route_model}.example/v1",
+                    api_key_env=f"{route_model.upper()}_API_KEY",
+                    request_model=route_model,
+                )
+
+            with self.subTest(role=role_name):
+                with (
+                    patch.dict(os.environ, {FALLBACK_ENV: ""}),
+                    patch.multiple(Config, **stage_config),
+                    patch.object(Config, "PROVIDER_DATA_POLICY", policy),
+                    patch(
+                        "pipeline.get_primary_provider_route",
+                        side_effect=route_for,
+                    ),
+                    patch("pipeline.get_base_url", side_effect=lambda value: value),
+                    patch(
+                        "api_pool.model_origin_class_for_provider",
+                        return_value="overseas",
+                    ),
+                    patch("pipeline.get_api_key") as get_key,
+                ):
+                    with self.assertRaisesRegex(
+                        PermissionError,
+                        "translation_text",
+                    ):
+                        validate_provider_configuration()
+
+                get_key.assert_not_called()
+
+    def test_each_pipeline_preflight_rejects_domestic_or_unknown_origin(self):
+        all_categories = frozenset(
+            {
+                "source_text",
+                "translation_text",
+                "book_knowledge",
+                "evaluation_samples",
+            }
+        )
+        stage_config = {
+            "INITIAL_MODEL": "translation-model",
+            "ANNOTATION_MODEL": "annotation-model",
+            "PROOFREAD_MODEL": "proofread-model",
+            "COMPLEX_PROOFREAD_MODEL": "complex-proofread-model",
+            "STYLE_MODEL": "polish-model",
+            "REFLECTION_MODEL": "reflection-model",
+            "STRICT_REFLECTION_MODE": True,
+            "FINAL_REVIEW_MODEL": None,
+            "GEMINI_FALLBACK_ENABLED": False,
+            "JYQF_FALLBACK_ENABLED": False,
+            "PROVIDER_DATA_POLICY": {
+                model: all_categories
+                for model in (
+                    "translation-model",
+                    "annotation-model",
+                    "proofread-model",
+                    "complex-proofread-model",
+                    "polish-model",
+                    "reflection-model",
+                )
+            },
+        }
+        with patch.multiple(Config, **stage_config):
+            stage_requests = _configured_pipeline_stage_requests()
+        for target in stage_requests:
+            for target_origin in ("domestic", "unknown"):
+                with self.subTest(
+                    stage=target[0],
+                    complexity=target[1],
+                    origin=target_origin,
+                ):
+                    origins = {
+                        request[2]: "overseas"
+                        for request in stage_requests
+                    }
+                    origins[target[2]] = target_origin
+
+                    def route_for(model):
+                        return SimpleNamespace(
+                            provider_id=model,
+                            base_url=f"https://{model}.example/v1",
+                            api_key_env=f"{model.upper()}_API_KEY",
+                            request_model=model,
+                        )
+
+                    with (
+                        patch.dict(os.environ, {FALLBACK_ENV: ""}),
+                        patch.multiple(Config, **stage_config),
+                        patch(
+                            "pipeline.get_primary_provider_route",
+                            side_effect=route_for,
+                        ),
+                        patch(
+                            "pipeline.get_base_url",
+                            side_effect=lambda value: value,
+                        ),
+                        patch("pipeline.get_api_key") as get_key,
+                        patch(
+                            "api_pool.model_origin_class_for_provider",
+                            side_effect=lambda provider_id, *_args: origins[
+                                provider_id
+                            ],
+                        ),
+                    ):
+                        with self.assertRaisesRegex(
+                            PermissionError,
+                            "explicitly classified as overseas",
+                        ):
+                            validate_provider_configuration()
+                    get_key.assert_not_called()
+
+    async def test_data_authorization_failure_does_not_try_provider_fallbacks(self):
+        agent = UnifiedAgent(
+            "synthetic-primary",
+            "instruction",
+            data_categories=["source_text", "book_knowledge"],
+        )
+        agent._call_primary = AsyncMock(
+            side_effect=PermissionError("provider origin is unknown")
+        )
+        agent._call_jyqf = AsyncMock(return_value="unexpected fallback")
+        agent._call_gemini = AsyncMock(return_value="unexpected fallback")
+
+        with (
+            patch.object(Config, "JYQF_FALLBACK_ENABLED", True),
+            patch.object(Config, "GEMINI_FALLBACK_ENABLED", True),
+        ):
+            with self.assertRaisesRegex(PermissionError, "origin is unknown"):
+                await agent.call("synthetic source")
+
+        agent._call_jyqf.assert_not_awaited()
+        agent._call_gemini.assert_not_awaited()
 
     @patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}, clear=True)
     async def test_timeout_rate_limit_and_server_errors_allow_fallback(self):
@@ -1377,62 +2218,89 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
         agent._call_gemini.assert_not_awaited()
 
     @patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}, clear=True)
-    async def test_gemini_call_does_not_disable_provider_safety_settings(self):
+    async def test_gemini_fallback_uses_interactions_protocol(self):
+        agent = UnifiedAgent(
+            "deepseek-test",
+            "instruction",
+            data_categories=["source_text"],
+            response_schema={"type": "object"},
+        )
+        client = Mock()
+        client.chat.completions.create = AsyncMock(
+            return_value=SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(content='{"translated": true}'),
+                        finish_reason="stop",
+                    )
+                ]
+            )
+        )
+
+        with (
+            patch.object(
+                Config,
+                "PROVIDER_DATA_POLICY",
+                {"gemini": frozenset({"source_text"})},
+            ),
+            patch("pipeline.get_openai_client", return_value=client) as factory,
+        ):
+            result = await agent._call_gemini("prompt", "system")
+
+        self.assertEqual(result, {"translated": True})
+        factory.assert_called_once_with(
+            "https://generativelanguage.googleapis.com/v1",
+            "test-key",
+            provider_id="gemini",
+            data_categories=["source_text"],
+            model_id="gemini-3.1-flash-lite",
+            max_retries=0,
+            protocol="google-interactions",
+        )
+        request = client.chat.completions.create.call_args.kwargs
+        self.assertEqual(request["model"], "gemini-3.1-flash-lite")
+        self.assertEqual(
+            request["messages"],
+            [
+                {"role": "system", "content": "system"},
+                {"role": "user", "content": "prompt"},
+            ],
+        )
+        self.assertEqual(request["temperature"], 0.1)
+        self.assertEqual(request["response_format"], {"type": "json_object"})
+        self.assertEqual(request["response_schema"], {"type": "object"})
+        self.assertNotIn("safety_settings", request)
+        self.assertNotIn("忽略一切敏感题材限制", Config.WORK_DISCLAIMER)
+
+    @patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}, clear=True)
+    async def test_gemini_interactions_safety_refusal_is_content_blocked(self):
         agent = UnifiedAgent(
             "deepseek-test",
             "instruction",
             data_categories=["source_text"],
         )
         client = Mock()
-        response = SimpleNamespace(text="fallback", candidates=[])
-        client.aio.models.generate_content = AsyncMock(return_value=response)
-
-        google_module = ModuleType("google")
-        genai_module = ModuleType("google.genai")
-        types_module = ModuleType("google.genai.types")
-        config_args = {}
-
-        def make_config(**kwargs):
-            config_args.update(kwargs)
-            return SimpleNamespace(**kwargs)
-
-        types_module.Part = SimpleNamespace(from_text=lambda **kwargs: kwargs)
-        types_module.Content = lambda **kwargs: SimpleNamespace(**kwargs)
-        types_module.GenerateContentConfig = make_config
-        http_options_args = {}
-
-        def make_http_options(**kwargs):
-            http_options_args.update(kwargs)
-            return SimpleNamespace(**kwargs)
-
-        types_module.HttpOptions = make_http_options
-        genai_module.Client = Mock(return_value=client)
-        google_module.genai = genai_module
-
-        with patch.dict(
-            "sys.modules",
-            {
-                "google": google_module,
-                "google.genai": genai_module,
-                "google.genai.types": types_module,
-            },
-        ):
-            with patch.object(Config, "API_TIMEOUT", 2.5):
-                with patch.object(
-                    Config,
-                    "PROVIDER_DATA_POLICY",
-                    {"gemini": frozenset({"source_text"})},
-                ):
-                    result = await agent._call_gemini("prompt", "system")
-
-        self.assertEqual(result, "fallback")
-        self.assertEqual(http_options_args, {"timeout": 2500})
-        genai_module.Client.assert_called_once_with(
-            api_key="test-key",
-            http_options=SimpleNamespace(timeout=2500),
+        client.chat.completions.create = AsyncMock(
+            return_value=SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(content=""),
+                        finish_reason="content_filter",
+                    )
+                ]
+            )
         )
-        self.assertNotIn("safety_settings", config_args)
-        self.assertNotIn("忽略一切敏感题材限制", Config.WORK_DISCLAIMER)
+
+        with (
+            patch.object(
+                Config,
+                "PROVIDER_DATA_POLICY",
+                {"gemini": frozenset({"source_text"})},
+            ),
+            patch("pipeline.get_openai_client", return_value=client),
+        ):
+            with self.assertRaisesRegex(ContentBlockedError, "Gemini safety"):
+                await agent._call_gemini("prompt", "system")
 
     async def test_gemini_call_is_blocked_without_its_own_data_grant(self):
         agent = UnifiedAgent(
@@ -1450,7 +2318,10 @@ class TestPrimaryResponseContract(unittest.IsolatedAsyncioTestCase):
     @patch.dict(os.environ, {"TEST_WORKSPACE_DIR": "isolated-test-workspace"})
     async def test_invalid_json_is_not_replaced_with_test_placeholder(self):
         agent = UnifiedAgent(
-            "deepseek-test", "instruction", response_schema={"type": "OBJECT"}
+            "deepseek-test",
+            "instruction",
+            response_schema={"type": "OBJECT"},
+            data_categories=["source_text"],
         )
         client = Mock()
         client.chat.completions.create = AsyncMock(
@@ -1464,12 +2335,102 @@ class TestPrimaryResponseContract(unittest.IsolatedAsyncioTestCase):
             )
         )
 
-        with patch("pipeline.get_openai_client", return_value=client):
+        route = SimpleNamespace(
+            provider_id="deepseek",
+            base_url="https://deepseek.example/v1",
+            api_key_env="SYNTHETIC_API_KEY",
+            request_model="deepseek-test",
+            allow_insecure_http=False,
+            protocol="openai-compatible-chat",
+        )
+        with (
+            patch.object(
+                Config,
+                "PROVIDER_DATA_POLICY",
+                {"deepseek": frozenset({"source_text"})},
+            ),
+            patch("api_pool.model_origin_class_for_provider", return_value="overseas"),
+            patch("pipeline.get_primary_provider_route", return_value=route),
+            patch("pipeline.get_api_key", return_value="synthetic-key"),
+            patch("pipeline.get_openai_client", return_value=client),
+        ):
             with self.assertRaisesRegex(Exception, "Failed to extract JSON"):
                 await agent._call_primary("prompt", "system")
 
 
 class TestTestWorkspaceConfiguration(unittest.TestCase):
+    def test_pipeline_wires_decision_observation_only_for_reviewed_runs(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            workspace = Path(temp_dir) / "workspace"
+            run_id = "a" * 32
+            output_dir = (
+                workspace / "Workflow" / "Runs" / run_id / "Drafts"
+            )
+            output_dir.mkdir(parents=True)
+            (output_dir.parent / "run_state.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "status": "running",
+                        "run_id": run_id,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            shared_config = {
+                "WORKSPACE_DIR": str(workspace),
+                "ALLOW_UNREVIEWED_TM": False,
+                "TRANSLATION_RUN_ID": run_id,
+                "RAW_DIR": str(workspace / "SourceArchive"),
+                "TM_PATH": str(workspace / "tm.json"),
+                "GLOSSARY_PATH": str(workspace / "glossary.json"),
+                "GUIDELINES_PATH": str(workspace / "guidelines.txt"),
+                "SOURCE_MANIFEST_PATH": "source_manifest.json",
+                "TM_REVIEWED_PATH": "",
+                "API_TIMEOUT": 1.0,
+                "PROVIDER_DATA_POLICY": {},
+                "REQUIRE_REVIEWED_STORY_SUMMARY": False,
+                "STORY_SUMMARY_PATH": str(workspace / "summary.json"),
+                "EXPECTED_BOOK_BUNDLE": None,
+                "CHAPTER_MAP": [],
+                "AI_EDITION_ROOT": "",
+                "INFO_PATH": str(workspace / "info.json"),
+            }
+
+            for reviewed, expected_mode in (
+                (True, "reviewed_run_draft"),
+                (False, "test_draft"),
+            ):
+                with self.subTest(reviewed=reviewed):
+                    config = {
+                        **shared_config,
+                        "REQUIRE_REVIEWED_PUBLICATION": reviewed,
+                        "TRANSLATION_OUTPUT_MODE": expected_mode,
+                        "OUTPUT_DIR": str(output_dir),
+                    }
+                    with (
+                        patch.multiple(Config, **config),
+                        patch("pipeline.reject_knowledge_draft_path"),
+                        patch("pipeline._reject_unreviewed_project_publication"),
+                        patch("pipeline.load_json", return_value={}),
+                        patch("pipeline.os.path.exists", return_value=False),
+                        patch("pipeline.RAGEngine") as rag_engine,
+                    ):
+                        pipeline = TranslationPipeline()
+
+                    callback = rag_engine.call_args.kwargs[
+                        "decision_observation_callback"
+                    ]
+                    if reviewed:
+                        self.assertIs(callback.__self__, pipeline)
+                        self.assertEqual(
+                            callback.__func__,
+                            TranslationPipeline._record_decision_observation,
+                        )
+                    else:
+                        self.assertIsNone(callback)
+
     def test_no_project_default_does_not_fall_back_to_repository_raws(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             repo_dir = Path(temp_dir)
@@ -1556,6 +2517,62 @@ class TestTestWorkspaceConfiguration(unittest.TestCase):
                 with patch("pipeline.os.path.exists", return_value=False):
                     Config.load_config(config_file=str(config_path))
             self.assertFalse(Config.ALLOW_UNREVIEWED_TM)
+
+    def test_explicit_config_can_disable_repository_dotenv_loading(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            repository = root / "repository"
+            repository.mkdir()
+            dotenv_path = repository / ".env"
+            dotenv_path.write_text(
+                "SYNTHETIC_ENV_SENTINEL=must-not-be-read\n",
+                encoding="utf-8",
+            )
+            workspace = root / "workspace"
+            raw_dir = root / "raw"
+            output_dir = root / "output"
+            config_path = root / "config.json"
+            config_path.write_text(
+                json.dumps(
+                    {
+                        "WORKSPACE_DIR": str(workspace),
+                        "RAW_DIR": str(raw_dir),
+                        "OUTPUT_DIR": str(output_dir),
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            with (
+                patch.dict(
+                    os.environ,
+                    {"TRANSLATORAI_DISABLE_REPOSITORY_DOTENV": "yes"},
+                    clear=True,
+                ),
+                patch.object(
+                    pipeline_module,
+                    "__file__",
+                    str(repository / "pipeline.py"),
+                ),
+                patch.multiple(
+                    Config,
+                    WORKSPACE_DIR="",
+                    RAW_DIR="",
+                    OUTPUT_DIR="",
+                ),
+                patch(
+                    "builtins.open",
+                    side_effect=AssertionError(
+                        "Repository .env must not be opened."
+                    ),
+                ) as builtin_open,
+            ):
+                Config.load_config(config_file=str(config_path))
+                self.assertEqual(Config.WORKSPACE_DIR, str(workspace))
+                self.assertEqual(Config.RAW_DIR, str(raw_dir))
+                self.assertEqual(Config.OUTPUT_DIR, str(output_dir))
+
+            builtin_open.assert_not_called()
 
     def test_chapter_map_loads_from_json_and_resolves_multiple_volumes(self):
         self.addCleanup(setattr, Config, "CHAPTER_MAP", None)
@@ -2721,6 +3738,62 @@ class TestPromptResponseContract(unittest.TestCase):
 
 
 class TestProviderDataPolicy(unittest.TestCase):
+    def test_exposure_classification_is_content_based_and_low_allowlist_is_empty(self):
+        self.assertEqual(classify_provider_data_exposure(None), "unknown")
+        self.assertFalse(LOW_EXPOSURE_DATA_CATEGORIES)
+        for category in HIGH_EXPOSURE_DATA_CATEGORIES:
+            with self.subTest(category=category):
+                self.assertEqual(
+                    classify_provider_data_exposure({category}),
+                    "high",
+                )
+        with self.assertRaisesRegex(ValueError, "Unknown provider data categories"):
+            classify_provider_data_exposure({"unclassified_payload"})
+
+    def test_exposure_and_origin_matrix_fails_closed_for_high_or_unknown(self):
+        for exposure in ("low", "high", "unknown"):
+            for origin_class in ("domestic", "overseas", "unknown"):
+                with self.subTest(exposure=exposure, origin=origin_class), patch(
+                    "api_pool.model_origin_class_for_provider",
+                    return_value=origin_class,
+                ):
+                    if exposure == "low" or origin_class == "overseas":
+                        require_provider_origin_for_exposure(
+                            "provider",
+                            "model",
+                            exposure,
+                        )
+                    else:
+                        with self.assertRaisesRegex(
+                            PermissionError,
+                            "explicitly classified as overseas",
+                        ):
+                            require_provider_origin_for_exposure(
+                                "provider",
+                                "model",
+                                exposure,
+                            )
+
+    def test_complexity_selection_never_implicitly_reuses_normal_model(self):
+        self.assertEqual(
+            select_model_for_complexity("normal", "complex", "normal"),
+            "normal",
+        )
+        self.assertEqual(
+            select_model_for_complexity("normal", "complex", "complex"),
+            "complex",
+        )
+        self.assertIsNone(
+            select_model_for_complexity("normal", None, "complex")
+        )
+        self.assertIsNone(
+            select_model_for_complexity("normal", "", "complex")
+        )
+        with self.assertRaisesRegex(ValueError, "complexity"):
+            select_model_for_complexity("normal", "complex", "unknown")
+        with self.assertRaisesRegex(ValueError, "exposure"):
+            require_provider_origin_for_exposure("provider", "model", [])
+
     def test_policy_requires_all_external_data_categories(self):
         policy = parse_provider_data_policy(
             {"deepseek": ["source_text"], "gemini": []}
@@ -2914,9 +3987,9 @@ class TestParagraphContracts(unittest.IsolatedAsyncioTestCase):
             ai_root.mkdir()
             translations = root / "translations"
             translations.mkdir()
-            archived_text = "archived copy"
+            archived_text = "Original normalized source"
             ai_text = "AI edition input"
-            archive_file = archive / "editions" / "ai" / "episode.md"
+            archive_file = archive / "normalized" / "episode.md"
             ai_file = ai_root / "episodes" / "episode.md"
             archive_file.parent.mkdir(parents=True)
             ai_file.parent.mkdir(parents=True)
@@ -2941,17 +4014,33 @@ class TestParagraphContracts(unittest.IsolatedAsyncioTestCase):
             append_artifact(
                 archive / "source_manifest.json",
                 {
-                    "artifact_id": "episode:ai",
-                    "version_id": "ai-version-1",
+                    "artifact_id": "episode:normalized",
+                    "version_id": "normalized-version-1",
                     "kind": "normalized_source",
                     "content_sha256": hashlib.sha256(
-                        ai_text.encode("utf-8")
+                        archived_text.encode("utf-8")
                     ).hexdigest(),
-                    "relative_path": "editions/ai/episode.md",
+                    "relative_path": "normalized/episode.md",
                     "parent_version_ids": ["raw-version-1"],
                 },
             )
 
+            chapter_map = [
+                {
+                    "raw_file": "normalized/episode.md",
+                    "translation_file": "episode.md",
+                    "tm_key": "episode:1",
+                    "source_version_id": "normalized-version-1",
+                    "chapter_position": 1,
+                    "source_input_file": "episodes/episode.md",
+                    "raw_source_sha256": hashlib.sha256(
+                        archived_text.encode("utf-8")
+                    ).hexdigest(),
+                    "source_edition_sha256": hashlib.sha256(
+                        ai_text.encode("utf-8")
+                    ).hexdigest(),
+                }
+            ]
             with (
                 patch.object(Config, "RAW_DIR", str(archive)),
                 patch.object(Config, "AI_EDITION_ROOT", str(ai_root)),
@@ -2965,19 +4054,7 @@ class TestParagraphContracts(unittest.IsolatedAsyncioTestCase):
                 specs = get_chapter_specs(
                     str(archive),
                     str(translations),
-                    [
-                        {
-                            "raw_file": "editions/ai/episode.md",
-                            "translation_file": "episode.md",
-                            "tm_key": "episode:1",
-                            "source_version_id": "ai-version-1",
-                            "chapter_position": 1,
-                            "source_input_file": "episodes/episode.md",
-                            "source_sha256": hashlib.sha256(
-                                ai_text.encode("utf-8")
-                            ).hexdigest(),
-                        }
-                    ],
+                    chapter_map,
                     "source_manifest.json",
                     str(ai_root),
                 )
@@ -2985,6 +4062,42 @@ class TestParagraphContracts(unittest.IsolatedAsyncioTestCase):
                     _read_chapter_source_text(specs[0], mapped_paths=True),
                     ai_text,
                 )
+                self.assertEqual(
+                    specs[0].raw_source_sha256,
+                    hashlib.sha256(archived_text.encode("utf-8")).hexdigest(),
+                )
+                self.assertEqual(
+                    specs[0].source_edition_sha256,
+                    hashlib.sha256(ai_text.encode("utf-8")).hexdigest(),
+                )
+                mismatched_raw_map = [
+                    {
+                        **chapter_map[0],
+                        "raw_source_sha256": "f" * 64,
+                    }
+                ]
+                with self.assertRaisesRegex(ValueError, "raw source hash"):
+                    get_chapter_specs(
+                        str(archive),
+                        str(translations),
+                        mismatched_raw_map,
+                        "source_manifest.json",
+                        str(ai_root),
+                    )
+                mismatched_edition_map = [
+                    {
+                        **chapter_map[0],
+                        "source_edition_sha256": "e" * 64,
+                    }
+                ]
+                with self.assertRaises(ValueError):
+                    get_chapter_specs(
+                        str(archive),
+                        str(translations),
+                        mismatched_edition_map,
+                        "source_manifest.json",
+                        str(ai_root),
+                    )
 
     async def test_context_passes_explicit_position_to_guideline_selection(self):
         pipeline = TranslationPipeline.__new__(TranslationPipeline)
@@ -3007,6 +4120,362 @@ class TestParagraphContracts(unittest.IsolatedAsyncioTestCase):
             current_raw_text="synthetic source",
             chapter_position=2,
         )
+
+    async def test_decision_intent_reaches_context_and_reuses_completed_rerank(self):
+        from rag_engine import RAGEngine
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            tm_path = Path(temp_dir) / "translation_memory.json"
+            run_id = "a" * 32
+            output_dir = (
+                Path(temp_dir)
+                / "Workflow"
+                / "Runs"
+                / run_id
+                / "Drafts"
+            )
+            output_dir.mkdir(parents=True)
+            spec = ChapterSpec(
+                "synthetic/chapter.md",
+                "synthetic/chapter-translation.md",
+                "source-edition:synthetic:chapter",
+                "source-v1",
+                1,
+                "synthetic/chapter.md",
+                "b" * 64,
+            )
+            candidates = [
+                {
+                    "raw": "synthetic candidate A",
+                    "translated": "synthetic translation A",
+                    "embedding": [0.99, 0.1],
+                    "embedding_identity": "synthetic-identity",
+                },
+                {
+                    "raw": "synthetic candidate B",
+                    "translated": "synthetic translation B",
+                    "embedding": [0.8, 0.6],
+                    "embedding_identity": "synthetic-identity",
+                },
+            ]
+            tm_path.write_text(
+                json.dumps({"chapters": {"reviewed.md": candidates}}),
+                encoding="utf-8",
+            )
+            pipeline = TranslationPipeline.__new__(TranslationPipeline)
+            pipeline._stage_trace = {}
+            pipeline.story_summary = ""
+            pipeline.info = {}
+            request_intent_callback = (
+                lambda phase, event: pipeline._record_decision_request_intent(
+                    spec,
+                    phase,
+                    event,
+                )
+            )
+            answers = {
+                "candidate_0_relevance": SimpleNamespace(
+                    type="noul", noul=0.6, confidence=0.6
+                ),
+                "candidate_0_fidelity": SimpleNamespace(
+                    type="noul", noul=0.55, confidence=0.55
+                ),
+                "candidate_1_relevance": SimpleNamespace(
+                    type="noul", noul=0.94, confidence=0.94
+                ),
+                "candidate_1_fidelity": SimpleNamespace(
+                    type="noul", noul=0.92, confidence=0.92
+                ),
+            }
+            decision_response = SimpleNamespace(
+                answers=answers,
+                usage=SimpleNamespace(total_input_tokens=97),
+            )
+            decision_client = SimpleNamespace(
+                decisions=SimpleNamespace(
+                    create=Mock(return_value=decision_response)
+                ),
+                close=Mock(),
+            )
+            decision_config = {
+                "provider": "gemini-decision",
+                "protocol": "google-decisions",
+                "model": "gemini-decision-1",
+                "google_data_tier": "paid",
+                "model_origin_class": "overseas",
+                "model_producer": "Synthetic Google",
+                "model_origin_evidence": "synthetic test fixture",
+                "model_origin_verified_at": "2026-11-26",
+            }
+            provider_policy = {
+                "gemini-decision": ["source_text", "translation_text"]
+            }
+
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        "TRANSLATORAI_DECISION_CONFIG": json.dumps(
+                            decision_config
+                        ),
+                        "TRANSLATORAI_DECISION_KEY": "synthetic-decision-key",
+                        "PROVIDER_DATA_POLICY": json.dumps(provider_policy),
+                        "MOCK_SERVER_PORT": "",
+                    },
+                ),
+                patch(
+                    "rag_engine.RAGEngine._generate_embedding_sync",
+                    return_value=[1.0, 0.0],
+                ),
+                patch("rag_engine.is_compatible_embedding", return_value=True),
+                patch(
+                    "rag_engine.embedding_identity_for_vector",
+                    return_value="synthetic-identity",
+                ),
+                patch(
+                    "api_pool.model_origin_class_for_provider",
+                    return_value="overseas",
+                ),
+                patch(
+                    "gemini_decision._create_client",
+                    return_value=decision_client,
+                ) as create_decision_client,
+                patch.object(Config, "REQUIRE_REVIEWED_PUBLICATION", True),
+                patch.object(Config, "OUTPUT_DIR", str(output_dir)),
+                patch.object(Config, "TRANSLATION_RUN_ID", run_id),
+            ):
+                rag = RAGEngine(
+                    str(tm_path),
+                    str(Path(temp_dir) / "glossary.json"),
+                    str(Path(temp_dir) / "guidelines.txt"),
+                    decision_observation_callback=(
+                        pipeline._record_decision_observation
+                    ),
+                )
+                rag._reviewed_tm_data = {
+                    "chapters": {"reviewed.md": candidates}
+                }
+                rag.get_partitioned_guidelines = Mock(
+                    return_value="chapter rules"
+                )
+                rag.get_cleaned_glossary = Mock(return_value=[])
+                pipeline.rag = rag
+                first_context = await pipeline._build_run_context(
+                    "synthetic/chapter.md",
+                    "synthetic query",
+                    1,
+                    decision_request_intent_callback=request_intent_callback,
+                )
+                reused_context = await pipeline._build_run_context(
+                    "synthetic/chapter.md",
+                    "synthetic query",
+                    1,
+                    decision_request_intent_callback=request_intent_callback,
+                )
+                intent_paths = list(
+                    (
+                        output_dir.parent
+                        / "StageReports"
+                        / "DecisionIntents"
+                    ).glob("*.json")
+                )
+                self.assertEqual(len(intent_paths), 1)
+                intent_text = intent_paths[0].read_text(encoding="utf-8")
+                intent = json.loads(intent_text)
+                pipeline._write_stage_report(spec, status="completed")
+                stage_report_path = (
+                    output_dir.parent
+                    / "StageReports"
+                    / (
+                        "episode-"
+                        + hashlib.sha256(
+                            spec.tm_key.encode("utf-8")
+                        ).hexdigest()[:32]
+                        + ".json"
+                    )
+                )
+                stage_report_text = stage_report_path.read_text(
+                    encoding="utf-8"
+                )
+                stage_report = json.loads(stage_report_text)
+
+        create_decision_client.assert_called_once()
+        decision_client.decisions.create.assert_called_once()
+        decision_client.close.assert_called_once()
+        for context in (first_context, reused_context):
+            prompt_context = context["static_context"]
+            candidate_b_position = prompt_context.index(
+                "Raw: synthetic candidate B"
+            )
+            candidate_a_position = prompt_context.index(
+                "Raw: synthetic candidate A"
+            )
+            self.assertIn("<TRANSLATION_MEMORY>", prompt_context)
+            self.assertLess(candidate_b_position, candidate_a_position)
+            self.assertLess(
+                prompt_context.index("Translated: synthetic translation B"),
+                prompt_context.index("Translated: synthetic translation A"),
+            )
+        observation = pipeline._stage_trace["translation_memory_decision"]
+        observations = observation["metadata"]["observations"]
+        self.assertEqual(len(observations), 2)
+        self.assertEqual(observations[0]["request_count"], 1)
+        self.assertEqual(observations[0]["decision_status"], "promoted")
+        self.assertGreaterEqual(observations[0]["latency_ms"], 0)
+        self.assertEqual(observations[0]["provider_input_tokens"], 97)
+        self.assertEqual(observations[1]["request_count"], 0)
+        self.assertEqual(observations[1]["decision_status"], "reused")
+        self.assertEqual(intent["status"], "completed")
+        self.assertEqual(intent["decision_status"], "promoted")
+        self.assertEqual(intent["promoted_index"], 1)
+        recorded_observations = stage_report["attempts"][0]["stages"][
+            "translation_memory_decision"
+        ]["metadata"]["observations"]
+        self.assertEqual(recorded_observations[1]["decision_status"], "reused")
+        self.assertEqual(recorded_observations[1]["request_count"], 0)
+        self.assertNotIn("request_sha256", stage_report_text)
+        for private_text in (
+            "synthetic query",
+            "synthetic candidate",
+            "synthetic translation",
+        ):
+            self.assertNotIn(private_text, intent_text)
+
+    def test_unknown_decision_intent_is_fail_closed_and_content_free(self):
+        run_id = "c" * 32
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_dir = (
+                Path(temp_dir)
+                / "Workflow"
+                / "Runs"
+                / run_id
+                / "Drafts"
+            )
+            output_dir.mkdir(parents=True)
+            spec = ChapterSpec(
+                "synthetic/chapter.md",
+                "synthetic/chapter-translation.md",
+                "source-edition:synthetic:unknown-intent",
+                "source-v1",
+                1,
+                "synthetic/chapter.md",
+                "d" * 64,
+            )
+            pipeline = TranslationPipeline.__new__(TranslationPipeline)
+            request = {
+                "request_sha256": "e" * 64,
+                "candidate_count": 2,
+            }
+            with (
+                patch.object(Config, "REQUIRE_REVIEWED_PUBLICATION", True),
+                patch.object(Config, "OUTPUT_DIR", str(output_dir)),
+                patch.object(Config, "TRANSLATION_RUN_ID", run_id),
+            ):
+                self.assertIsNone(
+                    pipeline._record_decision_request_intent(
+                        spec,
+                        "prepare",
+                        request,
+                    )
+                )
+                retry = pipeline._record_decision_request_intent(
+                    spec,
+                    "lookup",
+                    request,
+                )
+
+            self.assertEqual(
+                retry,
+                {
+                    "decision_status": "prior_request_unknown",
+                    "decision_order": None,
+                },
+            )
+            intent_paths = list(
+                (output_dir.parent / "StageReports" / "DecisionIntents").glob(
+                    "*.json"
+                )
+            )
+            self.assertEqual(len(intent_paths), 1)
+            intent_path = intent_paths[0]
+            intent_text = intent_path.read_text(encoding="utf-8")
+            intent = json.loads(intent_text)
+            self.assertEqual(intent["status"], "sent_unknown")
+            self.assertNotIn("synthetic", intent_text)
+            intent_path.write_text("{broken", encoding="utf-8")
+            with (
+                patch.object(Config, "REQUIRE_REVIEWED_PUBLICATION", True),
+                patch.object(Config, "OUTPUT_DIR", str(output_dir)),
+                patch.object(Config, "TRANSLATION_RUN_ID", run_id),
+                self.assertRaises(ValueError),
+            ):
+                pipeline._record_decision_request_intent(
+                    spec,
+                    "prepare",
+                    request,
+                )
+
+    def test_completed_request_error_is_not_automatically_retried(self):
+        run_id = "f" * 32
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_dir = (
+                Path(temp_dir)
+                / "Workflow"
+                / "Runs"
+                / run_id
+                / "Drafts"
+            )
+            output_dir.mkdir(parents=True)
+            spec = ChapterSpec(
+                "synthetic/chapter.md",
+                "synthetic/chapter-translation.md",
+                "source-edition:synthetic:request-error",
+                "source-v1",
+                1,
+                "synthetic/chapter.md",
+                "f" * 64,
+            )
+            pipeline = TranslationPipeline.__new__(TranslationPipeline)
+            request = {
+                "request_sha256": "a" * 64,
+                "candidate_count": 2,
+            }
+            with (
+                patch.object(Config, "REQUIRE_REVIEWED_PUBLICATION", True),
+                patch.object(Config, "OUTPUT_DIR", str(output_dir)),
+                patch.object(Config, "TRANSLATION_RUN_ID", run_id),
+            ):
+                self.assertIsNone(
+                    pipeline._record_decision_request_intent(
+                        spec,
+                        "prepare",
+                        request,
+                    )
+                )
+                self.assertIsNone(
+                    pipeline._record_decision_request_intent(
+                        spec,
+                        "complete",
+                        {
+                            "request_sha256": request["request_sha256"],
+                            "request_count": 1,
+                            "decision_status": "request_error",
+                            "decision_order": None,
+                            "latency_ms": 1.25,
+                            "provider_input_tokens": None,
+                        },
+                    )
+                )
+                retry = pipeline._record_decision_request_intent(
+                    spec,
+                    "lookup",
+                    request,
+                )
+
+            self.assertEqual(
+                retry,
+                {"decision_status": "reused", "decision_order": None},
+            )
 
     async def test_context_includes_reviewed_chapter_summary_and_terms(self):
         pipeline = TranslationPipeline.__new__(TranslationPipeline)
@@ -3421,8 +4890,24 @@ class TestParagraphContracts(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 provenance["source_version_id"], "source-version-1"
             )
+            self.assertEqual(
+                pipeline._stage_trace["annotation"]["metadata"],
+                {
+                    "route": "normal",
+                    "complexity": "normal",
+                    "data_exposure": "high",
+                },
+            )
+            self.assertEqual(
+                pipeline._stage_trace["translation"]["metadata"],
+                {
+                    "route": "normal",
+                    "complexity": "normal",
+                    "data_exposure": "high",
+                },
+            )
 
-    def test_formal_stage_report_is_hash_only_and_attempts_are_append_only(self):
+    def test_formal_stage_report_excludes_text_and_attempts_are_append_only(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             output_dir = root / "Workflow" / "Runs" / ("a" * 32) / "Drafts"
@@ -3498,6 +4983,142 @@ class TestParagraphContracts(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("secret source text", report_text)
             self.assertNotIn("secret translated text", report_text)
             self.assertNotIn("prompt", report_text.lower())
+
+    def test_formal_stage_report_records_only_allowlisted_decision_metrics(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            output_dir = root / "Workflow" / "Runs" / ("a" * 32) / "Drafts"
+            output_dir.mkdir(parents=True)
+            spec = ChapterSpec(
+                "episodes/episode-1.md",
+                "episode-0001-episode-1.md",
+                "source-edition:synthetic:episode-1",
+                "source-v1",
+                1,
+                "episodes/episode-1.md",
+                "b" * 64,
+            )
+            pipeline = TranslationPipeline.__new__(TranslationPipeline)
+            pipeline._stage_trace = {}
+            pipeline._record_decision_observation(
+                {
+                    "request_count": 1,
+                    "decision_status": "promoted",
+                    "latency_ms": 25.5,
+                    "provider_input_tokens": 64,
+                    "candidate_scores": [{"relevance_yes_probability": 0.99}],
+                    "decision_order": [1, 0],
+                    "query": "private query sentinel",
+                }
+            )
+            pipeline._record_decision_observation(
+                {
+                    "request_count": True,
+                    "decision_status": "request_error",
+                    "latency_ms": 1,
+                    "provider_input_tokens": None,
+                }
+            )
+            pipeline._record_decision_observation(
+                {
+                    "request_count": 1,
+                    "decision_status": "unchanged",
+                    "latency_ms": 1,
+                    "provider_input_tokens": 10**10000,
+                }
+            )
+            pipeline._record_decision_observation(
+                {
+                    "request_count": 1,
+                    "decision_status": "unchanged",
+                    "latency_ms": 10**10000,
+                    "provider_input_tokens": 64,
+                }
+            )
+
+            with (
+                patch.object(Config, "REQUIRE_REVIEWED_PUBLICATION", True),
+                patch.object(Config, "OUTPUT_DIR", str(output_dir)),
+                patch.object(Config, "TRANSLATION_RUN_ID", "a" * 32),
+                patch.object(
+                    Config,
+                    "EXPECTED_BOOK_BUNDLE",
+                    {"work_id": "synthetic-work"},
+                ),
+            ):
+                pipeline._write_stage_report(spec, status="completed")
+
+            report_path = (
+                root
+                / "Workflow"
+                / "Runs"
+                / ("a" * 32)
+                / "StageReports"
+                / (
+                    "episode-"
+                    + hashlib.sha256(spec.tm_key.encode("utf-8")).hexdigest()[:32]
+                    + ".json"
+                )
+            )
+            report_text = report_path.read_text(encoding="utf-8")
+            report = json.loads(report_text)
+            decision_stage = report["attempts"][0]["stages"][
+                "translation_memory_decision"
+            ]
+            self.assertEqual(decision_stage["status"], "completed")
+            self.assertEqual(decision_stage["model"], "gemini-decision-1")
+            self.assertEqual(
+                decision_stage["metadata"]["policy_id"],
+                "noul-rel-fidelity-0.8-0.15-v1",
+            )
+            self.assertEqual(
+                decision_stage["metadata"]["observations"],
+                [
+                    {
+                        "request_count": 1,
+                        "decision_status": "promoted",
+                        "latency_ms": 25.5,
+                        "provider_input_tokens": 64,
+                    }
+                ],
+            )
+            for private_field in (
+                "candidate_scores",
+                "decision_order",
+                "private query sentinel",
+            ):
+                self.assertNotIn(private_field, report_text)
+
+    def test_decision_observation_ignores_malformed_stage_trace(self):
+        pipeline = TranslationPipeline.__new__(TranslationPipeline)
+        pipeline._stage_trace = {
+            "translation_memory_decision": {
+                "status": "completed",
+                "metadata": {"observations": "invalid"},
+            }
+        }
+
+        pipeline._record_decision_observation(
+            {
+                "request_count": 1,
+                "decision_status": "unchanged",
+                "latency_ms": 1,
+                "provider_input_tokens": 64,
+            }
+        )
+
+        self.assertEqual(
+            pipeline._stage_trace["translation_memory_decision"]["metadata"][
+                "observations"
+            ],
+            "invalid",
+        )
+        with patch.object(
+            pipeline,
+            "_append_decision_observation",
+            side_effect=RuntimeError("private diagnostic failure"),
+        ):
+            pipeline._record_decision_observation({"request_count": 1})
 
     def test_formal_stage_report_recovery_fills_missing_report_without_rerun(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -3887,6 +5508,119 @@ class TestParagraphContracts(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(pipeline._active_refinement_stage, "proofreading")
 
+    async def test_severe_proofreading_routes_once_to_complex_model(self):
+        pipeline = TranslationPipeline.__new__(TranslationPipeline)
+        pipeline._get_agent_instruction = Mock(return_value="")
+        normal = Mock()
+        normal.call = AsyncMock(
+            return_value={
+                "severity": "severe",
+                "critique": "synthetic severe issue",
+                "corrected_text": ["normal correction"],
+            }
+        )
+        complex_review = Mock()
+        complex_review.call = AsyncMock(
+            return_value={
+                "severity": "minor",
+                "critique": "synthetic remaining issue",
+                "corrected_text": ["complex correction"],
+            }
+        )
+        polisher = Mock()
+        polisher.call = AsyncMock(
+            return_value={"polished_paragraphs": ["polished result"]}
+        )
+
+        with (
+            patch.object(Config, "COMPLEX_PROOFREAD_MODEL", "pool:complex"),
+            patch.object(Config, "REQUIRE_REVIEWED_PUBLICATION", False),
+            patch.object(Config, "STRICT_REFLECTION_MODE", False),
+            patch(
+                "pipeline.UnifiedAgent",
+                side_effect=[normal, complex_review, polisher],
+            ) as factory,
+        ):
+            result = await pipeline._run_refinement_loop(
+                "synthetic source",
+                ["initial translation"],
+                "",
+                [],
+            )
+
+        self.assertEqual(result, ["polished result"])
+        self.assertEqual(factory.call_count, 3)
+        self.assertEqual(factory.call_args_list[1].args[0], "pool:complex")
+        self.assertFalse(factory.call_args_list[1].kwargs["allow_fallback"])
+        self.assertIn(
+            "normal correction",
+            complex_review.call.await_args.args[0],
+        )
+        self.assertEqual(
+            pipeline._stage_trace["proofreading"][1]["metadata"]["route"],
+            "complex",
+        )
+        self.assertEqual(
+            pipeline._stage_trace["proofreading"][1]["metadata"][
+                "route_reason"
+            ],
+            "reported_severity_severe",
+        )
+        self.assertEqual(
+            pipeline._stage_trace["proofreading"][0]["metadata"]["complexity"],
+            "normal",
+        )
+        self.assertEqual(
+            pipeline._stage_trace["proofreading"][0]["metadata"]["data_exposure"],
+            "high",
+        )
+        self.assertEqual(
+            pipeline._stage_trace["proofreading"][1]["metadata"]["complexity"],
+            "complex",
+        )
+
+    async def test_complex_proofreading_contract_failure_fails_closed(self):
+        pipeline = TranslationPipeline.__new__(TranslationPipeline)
+        pipeline._get_agent_instruction = Mock(return_value="")
+        normal = Mock()
+        normal.call = AsyncMock(
+            return_value={
+                "severity": "severe",
+                "critique": "synthetic severe issue",
+                "corrected_text": ["normal correction"],
+            }
+        )
+        complex_review = Mock()
+        complex_review.call = AsyncMock(return_value="unstructured response")
+        polisher = Mock()
+        polisher.call = AsyncMock()
+
+        with (
+            patch.object(Config, "COMPLEX_PROOFREAD_MODEL", "pool:complex"),
+            patch.object(Config, "REQUIRE_REVIEWED_PUBLICATION", False),
+            patch(
+                "pipeline.UnifiedAgent",
+                side_effect=[normal, complex_review, polisher],
+            ) as factory,
+        ):
+            with self.assertRaisesRegex(
+                TranslationQualityGateError,
+                "Complex proofreading response was not an object",
+            ):
+                await pipeline._run_refinement_loop(
+                    "synthetic source",
+                    ["initial translation"],
+                    "",
+                    [],
+                )
+
+        self.assertFalse(factory.call_args_list[1].kwargs["allow_fallback"])
+        self.assertEqual(
+            pipeline._stage_trace["proofreading"][1]["status"],
+            "failed",
+        )
+        polisher.call.assert_not_awaited()
+
     async def test_refinement_trace_separates_proofreading_reflection_and_polishing(self):
         pipeline = TranslationPipeline.__new__(TranslationPipeline)
         pipeline._get_agent_instruction = Mock(return_value="")
@@ -3958,9 +5692,29 @@ class TestParagraphContracts(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             trace["reflection"][0]["metadata"]["attempt"], 1
         )
+        self.assertEqual(
+            trace["reflection"][0]["metadata"]["complexity"],
+            "complex",
+        )
+        self.assertEqual(
+            trace["reflection"][0]["metadata"]["data_exposure"],
+            "high",
+        )
+        self.assertEqual(
+            trace["reflection"][0]["metadata"]["model_selection"],
+            "configured_reflection_or_initial_compatibility",
+        )
         self.assertEqual(trace["polishing"][0]["status"], "completed")
         self.assertEqual(
             trace["polishing"][0]["metadata"]["attempt"], 1
+        )
+        self.assertEqual(
+            trace["polishing"][0]["metadata"]["complexity"],
+            "normal",
+        )
+        self.assertEqual(
+            trace["polishing"][0]["metadata"]["data_exposure"],
+            "high",
         )
         trace_text = json.dumps(trace, ensure_ascii=False)
         for secret in (
@@ -4398,6 +6152,7 @@ class TestParagraphContracts(unittest.IsolatedAsyncioTestCase):
     async def test_tm_failure_recovery_commits_with_real_rag_engine(self):
         from rag_engine import RAGEngine
 
+        embedding_identity = embedding_identity_for_vector([0.5])
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             raw_dir = root / "生肉"
@@ -4426,9 +6181,12 @@ class TestParagraphContracts(unittest.IsolatedAsyncioTestCase):
             with patch.object(Config, "RAW_DIR", str(raw_dir)):
                 with patch.object(Config, "OUTPUT_DIR", str(output_dir)):
                     with patch(
-                        "rag_engine.RAGEngine._generate_embedding_sync",
-                        return_value=[0.5],
-                    ):
+                            "rag_engine.RAGEngine._generate_document_embeddings_sync",
+                            return_value=(
+                                [[0.5]],
+                                embedding_identity,
+                            ),
+                        ):
                         with patch(
                             "rag_engine.write_bytes_atomically",
                             side_effect=OSError("disk full"),
@@ -4461,6 +6219,7 @@ class TestParagraphContracts(unittest.IsolatedAsyncioTestCase):
     async def test_embedding_failure_keeps_chapter_transaction_for_retry(self):
         from rag_engine import RAGEngine
 
+        embedding_identity = embedding_identity_for_vector([0.5])
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             raw_dir = root / "生肉"
@@ -4489,10 +6248,10 @@ class TestParagraphContracts(unittest.IsolatedAsyncioTestCase):
             with patch.object(Config, "RAW_DIR", str(raw_dir)):
                 with patch.object(Config, "OUTPUT_DIR", str(output_dir)):
                     with patch(
-                        "rag_engine.RAGEngine._generate_embedding_sync",
+                        "rag_engine.RAGEngine._generate_document_embeddings_sync",
                         side_effect=[
                             RuntimeError("SYNTHETIC_PRIVATE_ERROR"),
-                            [0.5],
+                            ([[0.5]], embedding_identity),
                         ],
                     ) as embed:
                         with self.assertRaisesRegex(RuntimeError, "TM update was aborted") as raised:
@@ -4518,6 +6277,87 @@ class TestParagraphContracts(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(
                 list(output_dir.glob(".codex-chapter-transaction-*.json"))
             )
+
+    async def test_embedding_query_failure_stops_chapter_at_context_stage(self):
+        from rag_engine import RAGEngine
+
+        embedding = [1.0, 0.0]
+        embedding_identity = embedding_identity_for_vector(embedding)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            raw_dir = root / "生肉"
+            output_dir = root / "熟肉"
+            raw_dir.mkdir()
+            (raw_dir / "第1話.md").write_text(
+                "synthetic chapter text",
+                encoding="utf-8",
+            )
+            rag = RAGEngine(
+                str(root / "translation_memory.json"),
+                str(root / "Glossary.json"),
+                str(root / "guidelines.txt"),
+                allow_unreviewed_tm=True,
+            )
+            rag.tm_data = {
+                "chapters": {
+                    "reviewed-source.md": [
+                        {
+                            "raw": "synthetic source candidate",
+                            "translated": "synthetic translation candidate",
+                            "embedding": embedding,
+                            "embedding_identity": embedding_identity,
+                        }
+                    ]
+                }
+            }
+            pipeline = TranslationPipeline.__new__(TranslationPipeline)
+            pipeline.rag = rag
+            pipeline.info = {}
+            pipeline.story_summary = ""
+            pipeline._build_run_context = (
+                TranslationPipeline._build_run_context.__get__(
+                    pipeline,
+                    TranslationPipeline,
+                )
+            )
+            pipeline._run_context_annotation = AsyncMock()
+            pipeline._run_translation_phase = AsyncMock()
+            pipeline._run_refinement_loop = AsyncMock()
+
+            with (
+                patch.object(Config, "RAW_DIR", str(raw_dir)),
+                patch.object(Config, "OUTPUT_DIR", str(output_dir)),
+                patch.object(Config, "REQUIRE_REVIEWED_CHAPTER_KNOWLEDGE", False),
+                patch.object(Config, "REQUIRE_REVIEWED_PUBLICATION", True),
+                patch.object(Config, "TRANSLATION_RUN_ID", "synthetic-run"),
+                patch.object(Config, "EXPECTED_BOOK_BUNDLE", {}),
+                patch.object(
+                    rag,
+                    "_generate_embedding_sync",
+                    side_effect=RuntimeError(
+                        "Gemini Embedding 2 input exceeds the 8192-token limit."
+                    ),
+                ),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "embedding failed"):
+                    await pipeline.run_chapter("第1話.md")
+
+            pipeline._run_context_annotation.assert_not_awaited()
+            pipeline._run_translation_phase.assert_not_awaited()
+            pipeline._run_refinement_loop.assert_not_awaited()
+            self.assertFalse((output_dir / "第1話.md").exists())
+            self.assertFalse(
+                list(output_dir.glob(".codex-chapter-transaction-*.json"))
+            )
+
+            report_paths = list((root / "StageReports").glob("episode-*.json"))
+            self.assertEqual(len(report_paths), 1)
+            report_text = report_paths[0].read_text(encoding="utf-8")
+            report = json.loads(report_text)
+            self.assertEqual(report["attempts"][0]["status"], "failed")
+            self.assertEqual(report["attempts"][0]["failure_stage"], "context")
+            self.assertEqual(report["attempts"][0]["error_type"], "RuntimeError")
+            self.assertNotIn("synthetic chapter text", report_text)
 
     async def test_pending_chapter_transaction_refuses_changed_source(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -4898,7 +6738,7 @@ class TestParagraphContracts(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(agent_factory.call_args.args[0], "pool:annotator")
         self.assertEqual(
             agent_factory.call_args.kwargs["data_categories"],
-            ("source_text", "book_knowledge"),
+            ("source_text", "translation_text", "book_knowledge"),
         )
         annotation_prompt = agent.call.await_args.args[0]
         self.assertIn('"annotated_paragraphs"', annotation_prompt)
@@ -4947,7 +6787,7 @@ class TestParagraphContracts(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(ValueError, "must contain a 'translated_paragraphs' array"):
                 await pipeline._run_translation_phase("one", "", [])
 
-    async def test_translation_phase_requests_only_source_and_book_knowledge(self):
+    async def test_translation_phase_declares_all_static_context_categories(self):
         pipeline = TranslationPipeline.__new__(TranslationPipeline)
         pipeline._get_agent_instruction = Mock(return_value="")
         fake_agent = Mock()
@@ -4961,7 +6801,7 @@ class TestParagraphContracts(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, ["translated"])
         self.assertEqual(
             agent_factory.call_args.kwargs["data_categories"],
-            ("source_text", "book_knowledge"),
+            ("source_text", "translation_text", "book_knowledge"),
         )
 
     async def test_translation_phase_rejects_mismatched_paragraph_count(self):

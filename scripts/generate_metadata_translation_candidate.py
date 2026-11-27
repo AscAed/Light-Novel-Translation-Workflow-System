@@ -73,6 +73,10 @@ def _make_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-estimated-cost", type=_positive_float, required=True)
     parser.add_argument("--max-provider-calls", type=int, default=100)
     parser.add_argument("--candidate-name")
+    parser.add_argument("--expected-provider-id")
+    parser.add_argument("--expected-endpoint-sha256")
+    parser.add_argument("--expected-protocol")
+    parser.add_argument("--expected-capability-sha256")
     parser.add_argument(
         "--execute",
         action="store_true",
@@ -84,18 +88,68 @@ def _make_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _load_execution_route(model_id: str):
+def _load_execution_route(
+    model_id: str,
+    *,
+    expected_provider_id: str | None = None,
+    expected_endpoint_sha256: str | None = None,
+    expected_protocol: str | None = None,
+    expected_capability_sha256: str | None = None,
+):
     from pipeline import (
         Config,
         get_api_key,
         get_openai_client,
         get_primary_provider_route,
         resolve_openai_client_settings,
+        validate_provider_request_route,
     )
+    from api_pool_diagnostics import load_api_profile_role_capability
+    from model_capability_store import endpoint_fingerprint
 
     categories = {"source_text"}
+    if not isinstance(model_id, str) or not model_id.startswith("pool:"):
+        raise ValueError(
+            "Metadata execution requires the saved metadata role route."
+        )
     Config.load_config()
     route = get_primary_provider_route(model_id)
+    request_model = route.request_model or model_id
+    role_capability = load_api_profile_role_capability(
+        role="METADATA_TRANSLATION_MODEL",
+    )
+    endpoint_sha256 = endpoint_fingerprint(route.base_url)
+    if (
+        role_capability["provider_id"] != route.provider_id
+        or role_capability["model_id"] != request_model
+        or role_capability["endpoint_sha256"] != endpoint_sha256
+        or role_capability["protocol"] != route.protocol
+    ):
+        raise ValueError("Selected route is not the saved metadata role.")
+    expected_route = (
+        expected_provider_id,
+        expected_endpoint_sha256,
+        expected_protocol,
+        expected_capability_sha256,
+    )
+    if any(value is not None for value in expected_route):
+        if not all(value is not None for value in expected_route):
+            raise ValueError("Expected provider route identity is incomplete.")
+        if (
+            role_capability["protocol"] != expected_protocol
+            or role_capability["provider_id"] != expected_provider_id
+            or endpoint_sha256 != expected_endpoint_sha256
+            or role_capability["capability_sha256"]
+            != expected_capability_sha256
+        ):
+            raise ValueError("Selected provider route or capability changed.")
+    validate_provider_request_route(
+        route.base_url,
+        provider_id=route.provider_id,
+        data_categories=categories,
+        model_id=route.request_model or model_id,
+        allow_insecure_http=getattr(route, "allow_insecure_http", False),
+    )
     api_key = get_api_key(route.api_key_env)
     resolve_openai_client_settings(
         route.base_url,
@@ -103,6 +157,7 @@ def _load_execution_route(model_id: str):
         provider_id=route.provider_id,
         data_categories=categories,
         model_id=route.request_model or model_id,
+        allow_insecure_http=getattr(route, "allow_insecure_http", False),
     )
     client = get_openai_client(
         route.base_url,
@@ -111,6 +166,8 @@ def _load_execution_route(model_id: str):
         data_categories=categories,
         model_id=route.request_model or model_id,
         max_retries=0,
+        allow_insecure_http=getattr(route, "allow_insecure_http", False),
+        protocol=route.protocol,
     )
     from ai_translation_review import _provider_fingerprint
 
@@ -134,6 +191,18 @@ async def _execute_and_close(client, **kwargs):
 
 def main(argv: list[str] | None = None) -> int:
     args = _make_parser().parse_args(argv)
+    expected_route_values = (
+        args.expected_provider_id,
+        args.expected_endpoint_sha256,
+        args.expected_protocol,
+        args.expected_capability_sha256,
+    )
+    if any(value is not None for value in expected_route_values) and (
+        not args.execute or not all(value is not None for value in expected_route_values)
+    ):
+        raise SystemExit(
+            "Expected provider route identity requires --execute and all four values."
+        )
     client = None
     try:
         plan = load_plan_from_workflow_plans(args.plan)
@@ -167,7 +236,17 @@ def main(argv: list[str] | None = None) -> int:
                 request_model,
                 provider_fingerprint,
                 client,
-            ) = _load_execution_route(args.model_id)
+            ) = (
+                _load_execution_route(
+                    args.model_id,
+                    expected_provider_id=args.expected_provider_id,
+                    expected_endpoint_sha256=args.expected_endpoint_sha256,
+                    expected_protocol=args.expected_protocol,
+                    expected_capability_sha256=args.expected_capability_sha256,
+                )
+                if any(value is not None for value in expected_route_values)
+                else _load_execution_route(args.model_id)
+            )
             plan_file = Path(args.plan).resolve(strict=True)
             execution_client = client
             client = None

@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import math
 import os
 import json
 import re
@@ -16,21 +17,33 @@ from chapter_transaction import (
     is_chapter_translation_committed,
     recover_chapter_translation,
 )
+from api_protocol_client import (
+    ApiProtocolConnectionError,
+    ApiProtocolClient,
+    ApiProtocolStatusError,
+)
+from api_protocols import (
+    DEFAULT_GENERATION_PROTOCOL,
+    SUPPORTED_GENERATION_PROTOCOLS,
+)
 from scripts.ingest_kakuyomu_pages import _load_catalog_snapshot
 from utils import (
     extract_chapter_num,
     open_regular_file,
     parse_api_timeout,
     parse_provider_data_policy,
+    classify_provider_data_exposure,
     read_child_text,
     read_relative_text,
     reject_knowledge_draft_path,
     require_provider_data_authorized,
     require_aligned_annotations,
     require_aligned_paragraphs,
+    select_model_for_complexity,
     resolve_child_path,
     resolve_relative_path,
     split_paragraphs,
+    write_new_child_bytes_atomically,
     write_text_atomically,
 )
 from openai import (
@@ -414,9 +427,12 @@ class Config:
     # Models
     INITIAL_MODEL = "sakura-14b"
     PROOFREAD_MODEL = "deepseek-v4-flash"
+    COMPLEX_PROOFREAD_MODEL = None
+    REWORK_MODEL = None
     STYLE_MODEL = "deepseek-v4-pro"
     ANNOTATION_MODEL = None
     KNOWLEDGE_MODEL = None
+    KNOWLEDGE_REVIEW_MODEL = None
     REFLECTION_MODEL = None
     FINAL_REVIEW_MODEL = None
     JYQF_FALLBACK_ENABLED = False
@@ -464,9 +480,12 @@ class Config:
         for name in (
             "INITIAL_MODEL",
             "PROOFREAD_MODEL",
+            "COMPLEX_PROOFREAD_MODEL",
+            "REWORK_MODEL",
             "STYLE_MODEL",
             "ANNOTATION_MODEL",
             "KNOWLEDGE_MODEL",
+            "KNOWLEDGE_REVIEW_MODEL",
             "REFLECTION_MODEL",
             "FINAL_REVIEW_MODEL",
         ):
@@ -478,6 +497,9 @@ class Config:
     def load_config(cls, project: Optional[str] = None, config_file: Optional[str] = None):
         cls.ANNOTATION_MODEL = None
         cls.KNOWLEDGE_MODEL = None
+        cls.KNOWLEDGE_REVIEW_MODEL = None
+        cls.COMPLEX_PROOFREAD_MODEL = None
+        cls.REWORK_MODEL = None
         cls.REFLECTION_MODEL = None
         cls.FINAL_REVIEW_MODEL = None
         cls.TRANSLATION_OUTPUT_MODE = None
@@ -495,8 +517,14 @@ class Config:
         if config_file and not Path(config_file).is_file():
             raise FileNotFoundError(f"Configuration file not found: {config_file}")
 
-        # Tests use an isolated environment and must not inherit the repository's .env.
-        if "TEST_WORKSPACE_DIR" not in os.environ:
+        disable_repository_dotenv = os.environ.get(
+            "TRANSLATORAI_DISABLE_REPOSITORY_DOTENV", ""
+        ).strip().casefold() in {"1", "true", "yes", "on"}
+        # Isolated runs can opt out without changing the legacy default.
+        if (
+            "TEST_WORKSPACE_DIR" not in os.environ
+            and not disable_repository_dotenv
+        ):
             env_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
             if os.path.exists(env_file):
                 with open(env_file, "r", encoding="utf-8") as f:
@@ -821,6 +849,8 @@ class ChapterSpec:
     chapter_position: Optional[int] = None
     source_input_file: Optional[str] = None
     source_sha256: Optional[str] = None
+    raw_source_sha256: Optional[str] = None
+    source_edition_sha256: Optional[str] = None
 
 
 def get_chapter_specs(
@@ -862,13 +892,15 @@ def get_chapter_specs(
                 "chapter_position",
                 "source_input_file",
                 "source_sha256",
+                "raw_source_sha256",
+                "source_edition_sha256",
             }
         ):
             raise ValueError(
                 f"CHAPTER_MAP entry {index} must contain exactly "
                 "raw_file, translation_file, and tm_key, with optional "
                 "source_version_id, chapter_position, source_input_file, "
-                "and source_sha256."
+                "source_sha256, raw_source_sha256, and source_edition_sha256."
             )
         raw_file = item["raw_file"]
         translation_file = item["translation_file"]
@@ -877,6 +909,11 @@ def get_chapter_specs(
         chapter_position = item.get("chapter_position")
         source_input_file = item.get("source_input_file")
         source_sha256 = item.get("source_sha256")
+        raw_source_sha256 = item.get("raw_source_sha256")
+        source_edition_sha256 = item.get(
+            "source_edition_sha256",
+            source_sha256,
+        )
         if (
             not isinstance(raw_file, str)
             or not raw_file.lower().endswith(".md")
@@ -907,6 +944,7 @@ def get_chapter_specs(
         )
         if source_input_file is None and not raw_path.is_file():
             raise ValueError(f"CHAPTER_MAP entry {index} source must be a regular file.")
+        source_artifact = None
         if "source_version_id" in item:
             if (
                 not isinstance(source_version_id, str)
@@ -948,26 +986,34 @@ def get_chapter_specs(
             if (
                 not isinstance(source_input_file, str)
                 or not source_input_file.lower().endswith(".md")
-                or not isinstance(source_sha256, str)
-                or not re.fullmatch(r"[0-9a-f]{64}", source_sha256)
+                or not isinstance(source_edition_sha256, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", source_edition_sha256)
+                or (
+                    source_sha256 is not None
+                    and source_sha256 != source_edition_sha256
+                )
                 or source_version_id is None
-                or source_artifact["content_sha256"] != source_sha256
                 or not isinstance(source_input_root, str)
                 or not source_input_root
             ):
                 raise ValueError(
                     f"CHAPTER_MAP entry {index} has an invalid AI edition input."
                 )
-            if source_artifact["content_sha256"] != source_sha256:
+            if raw_source_sha256 is not None and (
+                not isinstance(raw_source_sha256, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", raw_source_sha256)
+                or source_artifact["content_sha256"] != raw_source_sha256
+            ):
                 raise ValueError(
-                    f"CHAPTER_MAP entry {index} AI input hash does not match "
+                    f"CHAPTER_MAP entry {index} raw source hash does not match "
                     "its archived source version."
                 )
             read_verified_ai_edition_bytes(
                 source_input_root,
                 source_input_file,
-                source_sha256,
+                source_edition_sha256,
             )
+            source_sha256 = source_edition_sha256
         elif source_sha256 is not None and (
             not isinstance(source_sha256, str)
             or not re.fullmatch(r"[0-9a-f]{64}", source_sha256)
@@ -978,6 +1024,16 @@ def get_chapter_specs(
         ):
             raise ValueError(
                 f"CHAPTER_MAP entry {index} has an invalid source_sha256."
+            )
+        if raw_source_sha256 is not None and (
+            not isinstance(raw_source_sha256, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", raw_source_sha256)
+            or source_version_id is None
+            or source_artifact["content_sha256"] != raw_source_sha256
+        ):
+            raise ValueError(
+                f"CHAPTER_MAP entry {index} raw source hash does not match "
+                "its archived source version."
             )
         if "chapter_position" in item and (
             isinstance(chapter_position, bool)
@@ -1013,6 +1069,12 @@ def get_chapter_specs(
                 chapter_position,
                 source_input_file,
                 source_sha256,
+                raw_source_sha256 or (
+                    source_artifact["content_sha256"]
+                    if source_artifact is not None
+                    else None
+                ),
+                source_edition_sha256 if source_input_file is not None else None,
             )
         )
     return specs
@@ -1107,7 +1169,12 @@ def get_base_url(default_url: str) -> str:
     return default_url
 
 def get_api_key(env_name: str) -> Optional[str]:
-    return os.environ.get(env_name) or None
+    api_key = os.environ.get(env_name)
+    if api_key:
+        return api_key
+    from api_pool_runtime import get_runtime_pool_api_key
+
+    return get_runtime_pool_api_key(env_name)
 
 
 @dataclass(frozen=True)
@@ -1117,17 +1184,94 @@ class PrimaryProviderRoute:
     api_key_env: str
     request_model: Optional[str] = None
     allow_insecure_http: bool = False
+    protocol: str = "openai-compatible-chat"
 
 
-SOURCE_AND_KNOWLEDGE_CATEGORIES = (
-    "source_text",
-    "book_knowledge",
-)
 FULL_TRANSLATION_CATEGORIES = (
     "source_text",
     "translation_text",
     "book_knowledge",
 )
+GEMINI_FALLBACK_MODEL = "gemini-3.1-flash-lite"
+GEMINI_INTERACTIONS_BASE_URL = (
+    "https://generativelanguage.googleapis.com/v1"
+)
+
+
+def _configured_pipeline_stage_requests():
+    """Return the model routes and payload categories used by pipeline stages."""
+    requests = [
+        (
+            "translation",
+            "normal",
+            Config.INITIAL_MODEL,
+            FULL_TRANSLATION_CATEGORIES,
+            True,
+        ),
+        (
+            "annotation",
+            "normal",
+            Config.ANNOTATION_MODEL or Config.PROOFREAD_MODEL,
+            FULL_TRANSLATION_CATEGORIES,
+            True,
+        ),
+        (
+            "proofreading",
+            "normal",
+            Config.PROOFREAD_MODEL,
+            FULL_TRANSLATION_CATEGORIES,
+            True,
+        ),
+        (
+            "polishing",
+            "normal",
+            Config.STYLE_MODEL,
+            FULL_TRANSLATION_CATEGORIES,
+            True,
+        ),
+    ]
+    if Config.COMPLEX_PROOFREAD_MODEL:
+        requests.append(
+            (
+                "proofreading",
+                "complex",
+                Config.COMPLEX_PROOFREAD_MODEL,
+                FULL_TRANSLATION_CATEGORIES,
+                False,
+            )
+        )
+    if Config.STRICT_REFLECTION_MODE:
+        requests.append(
+            (
+                "reflection",
+                "complex",
+                Config.REFLECTION_MODEL or Config.INITIAL_MODEL,
+                FULL_TRANSLATION_CATEGORIES,
+                True,
+            )
+        )
+    return requests
+
+
+def _provider_stage_metadata(
+    data_categories,
+    *,
+    complexity: str,
+    route_reason: Optional[str] = None,
+    model_selection: Optional[str] = None,
+) -> dict:
+    if complexity not in {"normal", "complex"}:
+        raise ValueError("Stage complexity must be normal or complex.")
+    metadata = {
+        "route": complexity,
+        "complexity": complexity,
+        "data_exposure": classify_provider_data_exposure(data_categories),
+    }
+    if route_reason is not None:
+        metadata["route_reason"] = route_reason
+    if model_selection is not None:
+        metadata["model_selection"] = model_selection
+    return metadata
 
 
 def get_primary_provider_route(model_name: str) -> PrimaryProviderRoute:
@@ -1146,6 +1290,7 @@ def get_primary_provider_route(model_name: str) -> PrimaryProviderRoute:
             entry["key_env"],
             entry["model"],
             entry.get("allow_insecure_http", False),
+            entry["protocol"],
         )
 
     lowered_name = model_name.lower()
@@ -1185,8 +1330,10 @@ def get_primary_provider_route(model_name: str) -> PrimaryProviderRoute:
 
 
 def _is_retryable_provider_error(error: Exception) -> bool:
-    if isinstance(error, APIConnectionError):
+    if isinstance(error, (APIConnectionError, ApiProtocolConnectionError)):
         return True
+    if isinstance(error, ApiProtocolStatusError):
+        return error.retryable
     if isinstance(error, APIStatusError):
         return (
             error.status_code in (408, 429)
@@ -1215,24 +1362,41 @@ def provider_url_requires_http_consent(base_url: str) -> bool:
 def validate_provider_configuration() -> None:
     """Validate every configured pipeline stage before reading source chapters."""
     required_keys = set()
-    has_jojo_stage = False
-    stage_requests = [
-        (Config.INITIAL_MODEL, SOURCE_AND_KNOWLEDGE_CATEGORIES),
-        (
-            Config.ANNOTATION_MODEL or Config.PROOFREAD_MODEL,
-            SOURCE_AND_KNOWLEDGE_CATEGORIES,
-        ),
-        (Config.PROOFREAD_MODEL, FULL_TRANSLATION_CATEGORIES),
-        (Config.STYLE_MODEL, FULL_TRANSLATION_CATEGORIES),
-    ]
-    if Config.STRICT_REFLECTION_MODE:
-        stage_requests.append(
-            (
-                Config.REFLECTION_MODEL or Config.INITIAL_MODEL,
-                FULL_TRANSLATION_CATEGORIES,
-            )
+    has_jojo_fallback_stage = False
+    if Config.COMPLEX_PROOFREAD_MODEL:
+        _, _, complex_identity = _resolve_provider_route_identity(
+            Config.COMPLEX_PROOFREAD_MODEL
         )
-    for model, data_categories in stage_requests:
+        _, _, proofread_identity = _resolve_provider_route_identity(
+            Config.PROOFREAD_MODEL
+        )
+        if not _provider_routes_are_independent(
+            complex_identity,
+            proofread_identity,
+        ):
+            raise ValueError(
+                "Complex proofreader must use a different endpoint and model."
+            )
+        if Config.FINAL_REVIEW_MODEL:
+            _, _, final_review_identity = _resolve_provider_route_identity(
+                Config.FINAL_REVIEW_MODEL
+            )
+            if not _provider_routes_are_independent(
+                complex_identity,
+                final_review_identity,
+            ):
+                raise ValueError(
+                    "Complex proofreader must use a different endpoint and model "
+                    "from final review."
+                )
+    stage_requests = _configured_pipeline_stage_requests()
+    for (
+        _stage_name,
+        _complexity,
+        model,
+        data_categories,
+        allow_fallback,
+    ) in stage_requests:
         route = get_primary_provider_route(model)
         base_url = validate_provider_base_url(
             get_base_url(route.base_url),
@@ -1249,7 +1413,11 @@ def validate_provider_configuration() -> None:
         if not endpoint_is_local:
             required_keys.add(route.api_key_env)
         from api_pool import FALLBACK_ENV
-        pool_fallback = os.environ.get(FALLBACK_ENV, "") if model.startswith("pool:") else ""
+        pool_fallback = (
+            os.environ.get(FALLBACK_ENV, "")
+            if allow_fallback and model.startswith("pool:")
+            else ""
+        )
         if pool_fallback:
             if not pool_fallback.startswith("pool:") or pool_fallback == model:
                 raise ValueError("API pool fallback must be a different configured pool slot.")
@@ -1274,8 +1442,12 @@ def validate_provider_configuration() -> None:
             )
             if not fallback_is_local:
                 required_keys.add(fallback_route.api_key_env)
-        if route.provider_id == "jojo":
-            has_jojo_stage = True
+        if (
+            allow_fallback
+            and not pool_fallback
+            and route.provider_id == "jojo"
+        ):
+            has_jojo_fallback_stage = True
             if Config.JYQF_FALLBACK_ENABLED:
                 fallback_route = get_primary_provider_route(
                     "deepseek-v4.1-flash"
@@ -1302,11 +1474,14 @@ def validate_provider_configuration() -> None:
                 if not fallback_is_local:
                     required_keys.add(fallback_route.api_key_env)
         jyqf_handles_jojo_failures = (
-            Config.JYQF_FALLBACK_ENABLED
+            allow_fallback
+            and Config.JYQF_FALLBACK_ENABLED
+            and not pool_fallback
             and route.provider_id == "jojo"
         )
         if (
-            Config.GEMINI_FALLBACK_ENABLED
+            allow_fallback
+            and Config.GEMINI_FALLBACK_ENABLED
             and not jyqf_handles_jojo_failures
             and not pool_fallback
         ):
@@ -1314,17 +1489,14 @@ def validate_provider_configuration() -> None:
                 "gemini",
                 data_categories,
                 Config.PROVIDER_DATA_POLICY,
-                model_id="gemini-3.1-flash-lite",
+                model_id=GEMINI_FALLBACK_MODEL,
             )
             required_keys.add("GEMINI_API_KEY")
-    if Config.JYQF_FALLBACK_ENABLED and not has_jojo_stage:
+    if Config.JYQF_FALLBACK_ENABLED and not has_jojo_fallback_stage:
         raise ValueError(
-            "JYQF fallback is enabled, but no pipeline stage uses the JOJO provider."
+            "JYQF fallback is enabled, but no fallback-enabled pipeline stage "
+            "uses the JOJO provider."
         )
-    if "source_text" in Config.PROVIDER_DATA_POLICY.get(
-        "gemini", frozenset()
-    ):
-        required_keys.add("GEMINI_API_KEY")
     missing = sorted(name for name in required_keys if not get_api_key(name))
     if os.environ.get("MOCK_SERVER_PORT"):
         missing = [name for name in missing if name != "GEMINI_API_KEY"]
@@ -1375,16 +1547,26 @@ def validate_final_review_provider_configuration(
     reviewer, reviewer_url, reviewer_identity = _resolve_provider_route_identity(
         model
     )
-    _, _, translator_identity = _resolve_provider_route_identity(
-        Config.INITIAL_MODEL
+    compared_routes = (
+        ("translation", Config.INITIAL_MODEL),
+        ("proofreading", Config.PROOFREAD_MODEL),
+        ("rework", Config.REWORK_MODEL),
+        ("complex proofreading", Config.COMPLEX_PROOFREAD_MODEL),
     )
-    if not _provider_routes_are_independent(
-        reviewer_identity,
-        translator_identity,
-    ):
-        raise ValueError(
-            "Final review must use a different endpoint and model from translation."
+    for role, configured_model in compared_routes:
+        if not configured_model:
+            continue
+        _, _, configured_identity = _resolve_provider_route_identity(
+            configured_model
         )
+        if not _provider_routes_are_independent(
+            reviewer_identity,
+            configured_identity,
+        ):
+            raise ValueError(
+                "Final review must use a different endpoint and model "
+                f"from {role}."
+            )
 
     reviewer_is_local = _is_loopback_url(reviewer_url)
     require_provider_data_authorized(
@@ -1408,15 +1590,15 @@ def validate_final_review_provider_configuration(
 def validate_translation_rework_provider_configuration(
     model_name: str | None = None,
 ) -> None:
-    """Validate the proofreading route used to generate bounded rework."""
+    """Validate the configured rework route used to generate bounded rework."""
     if not isinstance(Config.FINAL_REVIEW_MODEL, str) or not Config.FINAL_REVIEW_MODEL.strip():
         raise RuntimeError("FINAL_REVIEW_MODEL is not configured.")
     explicit_model = model_name is not None
     if not explicit_model:
         validate_provider_configuration()
-    model = model_name or Config.PROOFREAD_MODEL
+    model = model_name or Config.REWORK_MODEL or Config.PROOFREAD_MODEL
     if not isinstance(model, str) or not model.strip():
-        raise RuntimeError("PROOFREAD_MODEL is not configured for AI rework.")
+        raise RuntimeError("No provider is configured for AI rework.")
     rework_route, rework_url, rework_identity = (
         _resolve_provider_route_identity(model)
     )
@@ -1431,11 +1613,11 @@ def validate_translation_rework_provider_configuration(
             "Translation rework must use a different endpoint and model "
             "from the final reviewer."
         )
-    if explicit_model:
+    if explicit_model or model != Config.PROOFREAD_MODEL:
         endpoint_is_local = _is_loopback_url(rework_url)
         require_provider_data_authorized(
             rework_route.provider_id,
-            ("source_text", "translation_text"),
+            FULL_TRANSLATION_CATEGORIES,
             Config.PROVIDER_DATA_POLICY,
             model_id=getattr(rework_route, "request_model", None) or model,
             endpoint_is_local=endpoint_is_local,
@@ -1478,15 +1660,14 @@ def validate_provider_base_url(
     return base_url
 
 
-def resolve_openai_client_settings(
+def validate_provider_request_route(
     base_url: str,
-    api_key: Optional[str],
     *,
     provider_id: Optional[str] = None,
     data_categories=None,
     model_id: Optional[str] = None,
     allow_insecure_http: bool = False,
-) -> Tuple[str, str]:
+) -> str:
     resolved_base_url = validate_provider_base_url(
         get_base_url(base_url),
         allow_insecure_http=allow_insecure_http,
@@ -1497,6 +1678,25 @@ def resolve_openai_client_settings(
         Config.PROVIDER_DATA_POLICY,
         model_id=model_id,
         endpoint_is_local=_is_loopback_url(resolved_base_url),
+    )
+    return resolved_base_url
+
+
+def resolve_openai_client_settings(
+    base_url: str,
+    api_key: Optional[str],
+    *,
+    provider_id: Optional[str] = None,
+    data_categories=None,
+    model_id: Optional[str] = None,
+    allow_insecure_http: bool = False,
+) -> Tuple[str, str]:
+    resolved_base_url = validate_provider_request_route(
+        base_url,
+        provider_id=provider_id,
+        data_categories=data_categories,
+        model_id=model_id,
+        allow_insecure_http=allow_insecure_http,
     )
     if not api_key:
         if not _is_loopback_url(resolved_base_url):
@@ -1514,7 +1714,10 @@ def get_openai_client(
     model_id: Optional[str] = None,
     max_retries: Optional[int] = None,
     allow_insecure_http: bool = False,
-) -> AsyncOpenAI:
+    protocol: str = DEFAULT_GENERATION_PROTOCOL,
+):
+    if protocol not in SUPPORTED_GENERATION_PROTOCOLS:
+        raise ValueError("Unsupported generation protocol.")
     resolved_base_url, resolved_api_key = resolve_openai_client_settings(
         base_url,
         api_key,
@@ -1523,6 +1726,14 @@ def get_openai_client(
         model_id=model_id,
         allow_insecure_http=allow_insecure_http,
     )
+    if protocol != DEFAULT_GENERATION_PROTOCOL:
+        return ApiProtocolClient(
+            base_url=resolved_base_url,
+            api_key=resolved_api_key,
+            protocol=protocol,
+            timeout=Config.API_TIMEOUT,
+            max_retries=max_retries,
+        )
     http_client = DefaultAsyncHttpxClient(
         timeout=Config.API_TIMEOUT,
         follow_redirects=False,
@@ -1572,6 +1783,17 @@ class UnifiedAgent:
     ) -> Any:
         route = route or get_primary_provider_route(self.model_name)
         request_model = route.request_model or model_name or self.model_name
+        validate_provider_request_route(
+            route.base_url,
+            provider_id=route.provider_id,
+            data_categories=self.data_categories,
+            model_id=request_model,
+            allow_insecure_http=getattr(
+                route,
+                "allow_insecure_http",
+                False,
+            ),
+        )
         api_key = get_api_key(route.api_key_env)
         
         client_options = {}
@@ -1585,6 +1807,7 @@ class UnifiedAgent:
             provider_id=route.provider_id,
             data_categories=self.data_categories,
             model_id=request_model,
+            protocol=route.protocol,
             **client_options,
         )
         messages = [
@@ -1594,13 +1817,20 @@ class UnifiedAgent:
         
         response_format = {"type": "json_object"} if self.response_schema else None
         
+        response_options = {}
+        if (
+            route.protocol != DEFAULT_GENERATION_PROTOCOL
+            and self.response_schema is not None
+        ):
+            response_options["response_schema"] = self.response_schema
         response = await client.chat.completions.create(
             model=request_model,
             messages=messages,
             temperature=self.temperature,
             top_p=self.top_p,
             response_format=response_format,
-            max_tokens=4096
+            max_tokens=4096,
+            **response_options,
         )
         
         choice = response.choices[0]
@@ -1655,49 +1885,56 @@ class UnifiedAgent:
             "gemini",
             self.data_categories,
             Config.PROVIDER_DATA_POLICY,
-            model_id="gemini-3.1-flash-lite",
+            model_id=GEMINI_FALLBACK_MODEL,
         )
-        from google import genai
-        from google.genai import types
-        
+
         gemini_key = get_api_key("GEMINI_API_KEY")
-        client = genai.Client(
-            api_key=gemini_key,
-            http_options=types.HttpOptions(
-                timeout=int(Config.API_TIMEOUT * 1000)
+        if not gemini_key:
+            raise RuntimeError(
+                "Gemini fallback is enabled, but GEMINI_API_KEY is not configured."
+            )
+
+        client = get_openai_client(
+            get_base_url(GEMINI_INTERACTIONS_BASE_URL),
+            gemini_key,
+            provider_id="gemini",
+            data_categories=self.data_categories,
+            model_id=GEMINI_FALLBACK_MODEL,
+            max_retries=0,
+            protocol="google-interactions",
+        )
+
+        response = await client.chat.completions.create(
+            model=GEMINI_FALLBACK_MODEL,
+            messages=[
+                {"role": "system", "content": system_instr},
+                {"role": "user", "content": prompt},
+            ],
+            temperature=0.1,
+            response_format=(
+                {"type": "json_object"} if self.response_schema else None
             ),
+            response_schema=self.response_schema,
         )
-        
-        config_args = {
-            "system_instruction": system_instr,
-            "temperature": 0.1,
-        }
-        if self.response_schema:
-            config_args["response_mime_type"] = "application/json"
-            config_args["response_schema"] = self.response_schema
-            
-        config = types.GenerateContentConfig(**config_args)
-        
-        resp = await client.aio.models.generate_content(
-            model="gemini-3.1-flash-lite",
-            contents=[types.Content(role="user", parts=[types.Part.from_text(text=prompt)])],
-            config=config
-        )
-        
-        if not resp or not resp.text:
-            if resp and resp.candidates and resp.candidates[0].finish_reason in ["SAFETY", "content_filter"]:
-                raise Exception("Gemini Safety Blocked")
+
+        choice = response.choices[0]
+        if choice.finish_reason == "content_filter":
+            raise ContentBlockedError(
+                "Content blocked by Gemini safety filter."
+            )
+        text = choice.message.content or ""
+        if not text:
             raise Exception("Gemini returned empty response")
-            
+
         if self.response_schema:
-            res_dict = extract_json(resp.text)
+            res_dict = extract_json(text)
             if not res_dict:
                 raise ResponseContractError(
                     "Failed to extract JSON from Gemini response"
                 )
             return res_dict
-            
-        return resp.text
+
+        return text
 
     async def call(self, user_prompt: str, enable_thinking: bool = False) -> Any:
         full_sys = Config.WORK_DISCLAIMER + "\n"
@@ -1740,10 +1977,6 @@ class UnifiedAgent:
                 return await self._call_jyqf(user_prompt, full_sys)
             if not Config.GEMINI_FALLBACK_ENABLED:
                 raise
-            if not get_api_key("GEMINI_API_KEY"):
-                raise RuntimeError(
-                    "Gemini fallback is enabled, but GEMINI_API_KEY is not configured."
-                )
             logger.warning(
                 "Primary model invocation failed with retryable provider error (%s); "
                 "explicit Gemini fallback is enabled.",
@@ -1925,6 +2158,11 @@ class TranslationPipeline:
             require_full_book_coverage=Config.REQUIRE_REVIEWED_GLOSSARY,
             source_input_root=source_input_root,
             source_input_map=source_input_map,
+            decision_observation_callback=(
+                self._record_decision_observation
+                if Config.REQUIRE_REVIEWED_PUBLICATION
+                else None
+            ),
         )
 
     @staticmethod
@@ -1998,6 +2236,485 @@ class TranslationPipeline:
         attempt["output_sha256"] = self._stage_digest(output_value)
         if metadata:
             attempt.setdefault("metadata", {}).update(metadata)
+
+    def _record_decision_observation(self, observation: dict) -> None:
+        try:
+            self._append_decision_observation(observation)
+        except Exception as error:
+            logger.warning(
+                "Could not record Gemini Decision observation (%s).",
+                type(error).__name__,
+            )
+
+    @staticmethod
+    def _decision_intent_json_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("Decision request intent contains duplicate keys.")
+            result[key] = value
+        return result
+
+    def _decision_intent_paths(
+        self,
+        spec: ChapterSpec,
+        request_sha256: str,
+    ) -> tuple[Path, Path]:
+        report_path = self._stage_report_path(spec)
+        if report_path is None:
+            raise ValueError("Decision request intents require a reviewed run.")
+        reports_root = report_path.parent
+        if reports_root.is_symlink():
+            raise ValueError("Stage report directory cannot be a symbolic link.")
+        reports_root.mkdir(parents=True, exist_ok=True)
+        intents_root = reports_root / "DecisionIntents"
+        if intents_root.is_symlink():
+            raise ValueError("Decision intent directory cannot be a symbolic link.")
+        intents_root.mkdir(parents=True, exist_ok=True)
+        if intents_root.is_symlink() or not intents_root.is_dir():
+            raise ValueError("Decision intent directory is invalid.")
+        episode_digest = hashlib.sha256(
+            spec.tm_key.encode("utf-8")
+        ).hexdigest()
+        filename = (
+            f"episode-{episode_digest[:32]}-request-{request_sha256}.json"
+        )
+        return intents_root, intents_root / filename
+
+    def _load_decision_request_intent(
+        self,
+        path: Path,
+        spec: ChapterSpec,
+        request_sha256: str,
+    ) -> dict:
+        if path.is_symlink():
+            raise ValueError("Decision request intent cannot be a symbolic link.")
+        if not path.exists():
+            raise FileNotFoundError("Decision request intent is missing.")
+        if path.stat().st_size > 16 * 1024:
+            raise ValueError("Decision request intent exceeds the size limit.")
+        with open_regular_file(path, binary=True) as stream:
+            payload = json.loads(
+                stream.read(16 * 1024 + 1).decode("utf-8"),
+                object_pairs_hook=self._decision_intent_json_object,
+            )
+        expected_fields = {
+            "schema_version",
+            "run_id",
+            "episode_sha256",
+            "request_sha256",
+            "candidate_count",
+            "status",
+            "decision_status",
+            "promoted_index",
+            "latency_ms",
+            "provider_input_tokens",
+        }
+        candidate_count = (
+            payload.get("candidate_count") if isinstance(payload, dict) else None
+        )
+        decision_status = (
+            payload.get("decision_status") if isinstance(payload, dict) else None
+        )
+        promoted_index = (
+            payload.get("promoted_index") if isinstance(payload, dict) else None
+        )
+        latency_ms = payload.get("latency_ms") if isinstance(payload, dict) else None
+        input_tokens = (
+            payload.get("provider_input_tokens")
+            if isinstance(payload, dict)
+            else None
+        )
+        episode_digest = hashlib.sha256(
+            spec.tm_key.encode("utf-8")
+        ).hexdigest()
+        if (
+            not isinstance(payload, dict)
+            or set(payload) != expected_fields
+            or type(payload.get("schema_version")) is not int
+            or payload.get("schema_version") != 1
+            or payload.get("run_id") != Config.TRANSLATION_RUN_ID
+            or payload.get("episode_sha256") != episode_digest
+            or payload.get("request_sha256") != request_sha256
+            or isinstance(candidate_count, bool)
+            or not isinstance(candidate_count, int)
+            or not 2 <= candidate_count <= 8
+        ):
+            raise ValueError("Decision request intent identity is invalid.")
+        if payload["status"] == "sent_unknown":
+            if any(
+                value is not None
+                for value in (
+                    decision_status,
+                    promoted_index,
+                    latency_ms,
+                    input_tokens,
+                )
+            ):
+                raise ValueError("Unknown Decision intent contains an outcome.")
+            return payload
+        try:
+            latency_value = float(latency_ms)
+        except (OverflowError, TypeError, ValueError) as error:
+            raise ValueError("Completed Decision intent metrics are invalid.") from error
+        allowed_statuses = {
+            "promoted",
+            "unchanged",
+            "uncertain",
+            "prompt_blocked",
+            "invalid_response",
+            "request_error",
+        }
+        if (
+            payload["status"] != "completed"
+            or not isinstance(decision_status, str)
+            or decision_status not in allowed_statuses
+            or (
+                decision_status == "promoted"
+                and (
+                    isinstance(promoted_index, bool)
+                    or not isinstance(promoted_index, int)
+                    or not 0 <= promoted_index < candidate_count
+                )
+            )
+            or (
+                decision_status != "promoted"
+                and promoted_index is not None
+            )
+        ):
+            raise ValueError("Completed Decision request intent is invalid.")
+        if (
+            isinstance(latency_ms, bool)
+            or not isinstance(latency_ms, (int, float))
+            or not math.isfinite(latency_value)
+            or latency_value < 0
+            or (
+                input_tokens is not None
+                and (
+                    isinstance(input_tokens, bool)
+                    or not isinstance(input_tokens, int)
+                    or input_tokens < 0
+                    or input_tokens > (2**63 - 1)
+                )
+            )
+        ):
+            raise ValueError("Completed Decision intent metrics are invalid.")
+        return payload
+
+    @staticmethod
+    def _decision_request_intent_reuse(
+        existing: dict,
+        candidate_count: int,
+    ) -> dict:
+        if existing["candidate_count"] != candidate_count:
+            raise ValueError("Decision request candidate count changed.")
+        if existing["status"] == "sent_unknown":
+            return {
+                "decision_status": "prior_request_unknown",
+                "decision_order": None,
+            }
+        order = None
+        if existing["decision_status"] == "promoted":
+            promoted_index = existing["promoted_index"]
+            order = [
+                promoted_index,
+                *[
+                    index
+                    for index in range(candidate_count)
+                    if index != promoted_index
+                ],
+            ]
+        return {"decision_status": "reused", "decision_order": order}
+
+    def _record_decision_request_intent(
+        self,
+        spec: ChapterSpec,
+        phase: str,
+        event: dict,
+    ) -> Optional[dict]:
+        if not isinstance(spec, ChapterSpec):
+            raise ValueError("Decision request has no active chapter identity.")
+        if not isinstance(event, dict):
+            raise ValueError("Decision request intent event is invalid.")
+        request_sha256 = event.get("request_sha256")
+        candidate_count = event.get("candidate_count")
+        if (
+            not isinstance(request_sha256, str)
+            or re.fullmatch(r"[0-9a-f]{64}", request_sha256) is None
+        ):
+            raise ValueError("Decision request fingerprint is invalid.")
+        intents_root, intent_path = self._decision_intent_paths(
+            spec,
+            request_sha256,
+        )
+        episode_digest = hashlib.sha256(
+            spec.tm_key.encode("utf-8")
+        ).hexdigest()
+
+        if phase == "lookup":
+            if intent_path.is_symlink():
+                raise ValueError(
+                    "Decision request intent cannot be a symbolic link."
+                )
+            if not intent_path.exists():
+                return None
+            existing = self._load_decision_request_intent(
+                intent_path,
+                spec,
+                request_sha256,
+            )
+            return self._decision_request_intent_reuse(
+                existing,
+                candidate_count,
+            )
+
+        if phase == "prepare":
+            if (
+                isinstance(candidate_count, bool)
+                or not isinstance(candidate_count, int)
+                or not 2 <= candidate_count <= 8
+                or set(event) != {"request_sha256", "candidate_count"}
+            ):
+                raise ValueError("Decision request intent input is invalid.")
+            payload = {
+                "schema_version": 1,
+                "run_id": Config.TRANSLATION_RUN_ID,
+                "episode_sha256": episode_digest,
+                "request_sha256": request_sha256,
+                "candidate_count": candidate_count,
+                "status": "sent_unknown",
+                "decision_status": None,
+                "promoted_index": None,
+                "latency_ms": None,
+                "provider_input_tokens": None,
+            }
+            created = True
+            try:
+                write_new_child_bytes_atomically(
+                    str(intents_root),
+                    intent_path.name,
+                    json.dumps(
+                        payload,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    ).encode("ascii"),
+                )
+            except FileExistsError:
+                created = False
+            if created:
+                return None
+            existing = self._load_decision_request_intent(
+                intent_path,
+                spec,
+                request_sha256,
+            )
+            return self._decision_request_intent_reuse(
+                existing,
+                candidate_count,
+            )
+
+        if phase != "complete":
+            raise ValueError("Decision request intent phase is invalid.")
+        existing = self._load_decision_request_intent(
+            intent_path,
+            spec,
+            request_sha256,
+        )
+        candidate_count = existing["candidate_count"]
+        if (
+            set(event)
+            - {
+                "request_count",
+                "latency_ms",
+                "decision_status",
+                "candidate_scores",
+                "decision_order",
+                "provider_input_tokens",
+                "choice_experiment",
+                "score_experiment",
+                "request_sha256",
+            }
+            or isinstance(event.get("request_count"), bool)
+            or event.get("request_count") != 1
+            or event.get("request_sha256") != request_sha256
+        ):
+            raise ValueError("Decision request completion event is invalid.")
+        decision_status = event.get("decision_status")
+        decision_order = event.get("decision_order")
+        if (
+            not isinstance(decision_status, str)
+            or decision_status not in {
+                "promoted",
+                "unchanged",
+                "uncertain",
+                "prompt_blocked",
+                "invalid_response",
+                "request_error",
+            }
+            or (
+                decision_status == "promoted"
+                and (
+                    not isinstance(decision_order, list)
+                    or len(decision_order) != candidate_count
+                    or any(
+                        isinstance(index, bool) or not isinstance(index, int)
+                        for index in decision_order
+                    )
+                    or sorted(decision_order) != list(range(candidate_count))
+                )
+            )
+            or (
+                decision_status != "promoted"
+                and decision_order is not None
+            )
+        ):
+            raise ValueError("Decision request outcome is invalid.")
+        latency_ms = event.get("latency_ms")
+        input_tokens = event.get("provider_input_tokens")
+        try:
+            latency_value = float(latency_ms)
+        except (OverflowError, TypeError, ValueError) as error:
+            raise ValueError("Decision request metrics are invalid.") from error
+        if (
+            isinstance(latency_ms, bool)
+            or not isinstance(latency_ms, (int, float))
+            or not math.isfinite(latency_value)
+            or latency_value < 0
+            or (
+                input_tokens is not None
+                and (
+                    isinstance(input_tokens, bool)
+                    or not isinstance(input_tokens, int)
+                    or input_tokens < 0
+                    or input_tokens > (2**63 - 1)
+                )
+            )
+        ):
+            raise ValueError("Decision request metrics are invalid.")
+        completed = {
+            **existing,
+            "status": "completed",
+            "decision_status": decision_status,
+            "promoted_index": (
+                decision_order[0]
+                if decision_status == "promoted"
+                else None
+            ),
+            "latency_ms": latency_value,
+            "provider_input_tokens": input_tokens,
+        }
+        if existing["status"] == "completed":
+            if existing != completed:
+                raise ValueError("Decision request outcome conflicts with intent.")
+            return None
+        if existing["status"] != "sent_unknown":
+            raise ValueError("Decision request intent state is invalid.")
+        write_text_atomically(
+            str(intent_path),
+            json.dumps(
+                completed,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            + "\n",
+        )
+        return None
+
+    def _append_decision_observation(self, observation: dict) -> None:
+        if not isinstance(observation, dict):
+            return
+        request_count = observation.get("request_count")
+        status = observation.get("decision_status")
+        latency_ms = observation.get("latency_ms")
+        input_tokens = observation.get("provider_input_tokens")
+        latency_value = None
+        if latency_ms is not None:
+            if isinstance(latency_ms, bool) or not isinstance(
+                latency_ms, (int, float)
+            ):
+                logger.warning("Ignoring invalid Gemini Decision observation.")
+                return
+            try:
+                latency_value = float(latency_ms)
+            except (OverflowError, ValueError):
+                logger.warning("Ignoring invalid Gemini Decision observation.")
+                return
+            if not math.isfinite(latency_value) or latency_value < 0:
+                logger.warning("Ignoring invalid Gemini Decision observation.")
+                return
+        if (
+            isinstance(request_count, bool)
+            or not isinstance(request_count, int)
+            or not isinstance(status, str)
+            or not (
+                (
+                    request_count == 1
+                    and status
+                    in {
+                        "promoted",
+                        "unchanged",
+                        "uncertain",
+                        "prompt_blocked",
+                        "invalid_response",
+                        "request_error",
+                    }
+                )
+                or (
+                    request_count == 0
+                    and status in {"reused", "prior_request_unknown"}
+                    and latency_ms is None
+                    and input_tokens is None
+                )
+            )
+            or (
+                input_tokens is not None
+                and (
+                    isinstance(input_tokens, bool)
+                    or not isinstance(input_tokens, int)
+                    or input_tokens < 0
+                    or input_tokens > (2**63 - 1)
+                )
+            )
+        ):
+            logger.warning("Ignoring invalid Gemini Decision observation.")
+            return
+
+        from gemini_decision import DECISION_MODEL, DECISION_POLICY_ID
+
+        if not isinstance(getattr(self, "_stage_trace", None), dict):
+            logger.warning("Ignoring Gemini Decision observation without a stage trace.")
+            return
+        stage = self._stage_trace.get("translation_memory_decision")
+        if stage is None:
+            stage = {
+                "status": "completed",
+                "input_sha256": None,
+                "output_sha256": None,
+                "model": DECISION_MODEL,
+                "metadata": {
+                    "policy_id": DECISION_POLICY_ID,
+                    "observations": [],
+                },
+            }
+            self._stage_trace["translation_memory_decision"] = stage
+        metadata = stage.get("metadata") if isinstance(stage, dict) else None
+        observations = (
+            metadata.get("observations") if isinstance(metadata, dict) else None
+        )
+        if not isinstance(observations, list):
+            logger.warning("Ignoring Gemini Decision observation with an invalid stage.")
+            return
+        if len(observations) >= 16:
+            logger.warning("Gemini Decision observation limit reached.")
+            return
+        observations.append(
+            {
+                "request_count": request_count,
+                "decision_status": status,
+                "latency_ms": latency_value,
+                "provider_input_tokens": input_tokens,
+            }
+        )
 
     def _stage_report_path(self, spec: ChapterSpec) -> Optional[Path]:
         if not Config.REQUIRE_REVIEWED_PUBLICATION:
@@ -2326,7 +3043,14 @@ class TranslationPipeline:
                 )
         return {"summary": summary, "terms": chapter_terms}
 
-    async def _build_run_context(self, chapter_filename: str, raw_text: str, current_chap_num: Optional[float]) -> dict:
+    async def _build_run_context(
+        self,
+        chapter_filename: str,
+        raw_text: str,
+        current_chap_num: Optional[float],
+        *,
+        decision_request_intent_callback=None,
+    ) -> dict:
         chapter_knowledge = None
         if Config.REQUIRE_REVIEWED_CHAPTER_KNOWLEDGE:
             chapter_knowledge = self._load_reviewed_chapter_knowledge(
@@ -2337,7 +3061,15 @@ class TranslationPipeline:
             current_raw_text=raw_text,
             chapter_position=current_chap_num,
         )
-        tm_matches = await self.rag.query_translation_memory(raw_text)
+        if decision_request_intent_callback is None:
+            tm_matches = await self.rag.query_translation_memory(raw_text)
+        else:
+            tm_matches = await self.rag.query_translation_memory(
+                raw_text,
+                decision_request_intent_callback=(
+                    decision_request_intent_callback
+                ),
+            )
         tm_prompt = ""
         if tm_matches:
             tm_prompt = "Few-shot examples from translation memory:\n"
@@ -2415,7 +3147,7 @@ class TranslationPipeline:
             annotator_instr,
             response_schema=annotator_schema,
             static_context=static_context,
-            data_categories=SOURCE_AND_KNOWLEDGE_CATEGORIES,
+            data_categories=FULL_TRANSLATION_CATEGORIES,
             **Config.PROOFREADER_PARAMS
         )
         
@@ -2482,7 +3214,7 @@ class TranslationPipeline:
             translator_instr,
             response_schema=translator_schema,
             static_context=static_context,
-            data_categories=SOURCE_AND_KNOWLEDGE_CATEGORIES,
+            data_categories=FULL_TRANSLATION_CATEGORIES,
             **Config.TRANSLATOR_PARAMS
         )
         res = await translator.call(prompt)
@@ -2531,14 +3263,45 @@ class TranslationPipeline:
         require_aligned_paragraphs(raw_paras, current_translation, "Initial translation")
         
         max_retries = 2
-        for attempt in range(max_retries + 1):
+        max_proofread_attempts = max_retries + 1 + int(
+            bool(Config.COMPLEX_PROOFREAD_MODEL)
+        )
+        reflection_retries = 0
+        complex_review_pending = False
+        complex_review_used = False
+        for attempt in range(max_proofread_attempts):
             self._active_refinement_stage = "proofreading"
-            proofreader = UnifiedAgent(
+            use_complex_route = complex_review_pending
+            complex_review_pending = False
+            if use_complex_route:
+                complex_review_used = True
+            proofread_complexity = (
+                "complex" if use_complex_route else "normal"
+            )
+            proofread_model = select_model_for_complexity(
                 Config.PROOFREAD_MODEL,
+                Config.COMPLEX_PROOFREAD_MODEL,
+                proofread_complexity,
+            )
+            if proofread_model is None:
+                raise TranslationQualityGateError(
+                    "Complex proofreading was requested without a configured "
+                    "complex model."
+                )
+            proofread_route_metadata = _provider_stage_metadata(
+                FULL_TRANSLATION_CATEGORIES,
+                complexity=proofread_complexity,
+                route_reason=(
+                    "reported_severity_severe" if use_complex_route else None
+                ),
+            )
+            proofreader = UnifiedAgent(
+                proofread_model,
                 proofread_instr,
                 response_schema=proofread_schema,
                 static_context=static_context,
                 data_categories=FULL_TRANSLATION_CATEGORIES,
+                allow_fallback=not use_complex_route,
                 **Config.PROOFREADER_PARAMS,
             )
             
@@ -2549,8 +3312,11 @@ class TranslationPipeline:
             proofread_attempt = self._begin_stage_attempt(
                 "proofreading",
                 input_value=proofread_input,
-                model=Config.PROOFREAD_MODEL,
-                metadata={"attempt": attempt + 1},
+                model=proofread_model,
+                metadata={
+                    "attempt": attempt + 1,
+                    **proofread_route_metadata,
+                },
             )
             try:
                 proofread_res = await proofreader.call(proofread_prompt)
@@ -2559,6 +3325,10 @@ class TranslationPipeline:
                     proofread_attempt, status="failed"
                 )
                 logger.warning("Proofreader returned an unreadable response.")
+                if use_complex_route:
+                    raise TranslationQualityGateError(
+                        "Complex proofreading response could not be read."
+                    ) from error
                 if formal_quality_gate:
                     raise TranslationQualityGateError(
                         "Formal translation quality gate blocked: "
@@ -2575,6 +3345,10 @@ class TranslationPipeline:
                     proofread_attempt, status="failed"
                 )
                 logger.warning("Proofreader returned a non-object response.")
+                if use_complex_route:
+                    raise TranslationQualityGateError(
+                        "Complex proofreading response was not an object."
+                    )
                 if formal_quality_gate:
                     raise TranslationQualityGateError(
                         "Formal translation quality gate blocked: "
@@ -2601,6 +3375,10 @@ class TranslationPipeline:
                     proofread_attempt, status="failed"
                 )
                 logger.warning("Proofreader returned an invalid response schema.")
+                if use_complex_route:
+                    raise TranslationQualityGateError(
+                        "Complex proofreading response did not match its contract."
+                    )
                 if formal_quality_gate:
                     raise TranslationQualityGateError(
                         "Formal translation quality gate blocked: "
@@ -2620,6 +3398,10 @@ class TranslationPipeline:
                     proofread_attempt, status="failed"
                 )
                 logger.warning("Proofreader returned invalid paragraph data.")
+                if use_complex_route:
+                    raise TranslationQualityGateError(
+                        "Complex proofreading paragraph data was invalid."
+                    ) from error
                 if formal_quality_gate:
                     raise TranslationQualityGateError(
                         "Formal translation quality gate blocked: "
@@ -2637,12 +3419,29 @@ class TranslationPipeline:
                 proofread_attempt,
                 status="completed",
                 output_value=corrected_list,
-                metadata={"reported_severity": severity},
+                metadata={
+                    "reported_severity": severity,
+                    **proofread_route_metadata,
+                },
             )
-            if severity == "severe" and Config.STRICT_REFLECTION_MODE and attempt < max_retries:
+            if (
+                severity == "severe"
+                and Config.COMPLEX_PROOFREAD_MODEL
+                and not use_complex_route
+                and not complex_review_used
+                and attempt < max_proofread_attempts - 1
+            ):
+                complex_review_pending = True
+                current_translation = corrected_list
+                continue
+            if (
+                severity == "severe"
+                and Config.STRICT_REFLECTION_MODE
+                and reflection_retries < max_retries
+            ):
                 print(
                     "Severe proofreading issues detected. "
-                    f"Triggering reflection loop (Retry {attempt+1}/{max_retries})..."
+                    f"Triggering reflection loop (Retry {reflection_retries+1}/{max_retries})..."
                 )
                 # Need to update corrected_list if we trigger reflection successfully
 
@@ -2703,7 +3502,17 @@ class TranslationPipeline:
                         "critique": critique,
                     },
                     model=reflection_model,
-                    metadata={"attempt": attempt + 1},
+                    metadata={
+                        "attempt": reflection_retries + 1,
+                        **_provider_stage_metadata(
+                            FULL_TRANSLATION_CATEGORIES,
+                            complexity="complex",
+                            route_reason="reported_severity_severe",
+                            model_selection=(
+                                "configured_reflection_or_initial_compatibility"
+                            ),
+                        ),
+                    },
                 )
                 try:
                     res = await translator.call(reflection_prompt)
@@ -2739,6 +3548,7 @@ class TranslationPipeline:
                     output_value=reflection_translation,
                 )
                 current_translation = reflection_translation
+                reflection_retries += 1
             elif severity == "severe" and formal_quality_gate:
                 raise TranslationQualityGateError(
                     "Formal translation quality gate blocked: "
@@ -2776,6 +3586,10 @@ class TranslationPipeline:
             "polishing",
             input_value=polish_input,
             model=Config.STYLE_MODEL,
+            metadata=_provider_stage_metadata(
+                FULL_TRANSLATION_CATEGORIES,
+                complexity="normal",
+            ),
         )
         try:
             polish_res = await polisher.call(polish_prompt)
@@ -3024,7 +3838,20 @@ class TranslationPipeline:
 
         try:
             ctx_data = await self._build_run_context(
-                spec.raw_file, raw_text, current_chap_num
+                spec.raw_file,
+                raw_text,
+                current_chap_num,
+                decision_request_intent_callback=(
+                    (
+                        lambda phase, event: self._record_decision_request_intent(
+                            spec,
+                            phase,
+                            event,
+                        )
+                    )
+                    if Config.REQUIRE_REVIEWED_PUBLICATION
+                    else None
+                ),
             )
         except Exception as error:
             record_failure("context", error)
@@ -3040,11 +3867,23 @@ class TranslationPipeline:
         )
         
         print(f"[0/3] {spec.raw_file}: Annotating context...")
+        annotation_model = Config.ANNOTATION_MODEL or Config.PROOFREAD_MODEL
+        annotation_metadata = _provider_stage_metadata(
+            FULL_TRANSLATION_CATEGORIES,
+            complexity="normal",
+        )
         try:
             annotated_context = await self._run_context_annotation(
                 raw_text, static_context
             )
         except Exception as error:
+            self._record_stage(
+                "annotation",
+                status="failed",
+                input_value=raw_text,
+                model=annotation_model,
+                metadata=annotation_metadata,
+            )
             record_failure("annotation", error)
             raise
         self._record_stage(
@@ -3052,20 +3891,39 @@ class TranslationPipeline:
             status="completed",
             input_value=raw_text,
             output_value=annotated_context,
-            model=Config.ANNOTATION_MODEL or Config.PROOFREAD_MODEL,
+            model=annotation_model,
+            metadata=annotation_metadata,
         )
 
         print(f"[1/3] {spec.raw_file}: Initial translation...")
+        translation_metadata = _provider_stage_metadata(
+            FULL_TRANSLATION_CATEGORIES,
+            complexity="normal",
+        )
         try:
             raw_translation_list = await self._run_translation_phase(
                 raw_text, static_context, glossary_matches, annotated_context
             )
         except Exception as error:
+            self._record_stage(
+                "translation",
+                status="failed",
+                input_value=raw_text,
+                model=Config.INITIAL_MODEL,
+                metadata=translation_metadata,
+            )
             record_failure("translation", error)
             raise
         if not raw_translation_list:
             error = RuntimeError(
                 f"FAILED: {spec.raw_file}: Initial translator returned empty results."
+            )
+            self._record_stage(
+                "translation",
+                status="failed",
+                input_value=raw_text,
+                model=Config.INITIAL_MODEL,
+                metadata=translation_metadata,
             )
             record_failure("translation", error)
             raise error
@@ -3075,6 +3933,7 @@ class TranslationPipeline:
             input_value=raw_text,
             output_value=raw_translation_list,
             model=Config.INITIAL_MODEL,
+            metadata=translation_metadata,
         )
             
         print(f"[2/3 & 3/3] {spec.raw_file}: Proofread & Polish...")

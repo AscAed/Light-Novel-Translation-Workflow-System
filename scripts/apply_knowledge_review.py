@@ -258,6 +258,19 @@ def _verify_source_evidence(
                 != source["source_version_id"]
                 or source_input.get("source_input_file")
                 != source.get("source_input_file")
+                or (
+                    source.get("source_edition_sha256") is not None
+                    and source.get("source_edition_sha256")
+                    != source_input.get(
+                        "source_edition_sha256",
+                        source_input.get("source_sha256"),
+                    )
+                )
+                or (
+                    source.get("raw_source_sha256") is not None
+                    and source.get("raw_source_sha256")
+                    != source_input.get("raw_source_sha256")
+                )
             ):
                 raise ValueError(
                     "Knowledge source does not match the current AI edition map."
@@ -265,7 +278,8 @@ def _verify_source_evidence(
             source_bytes = read_verified_ai_edition_bytes(
                 source_input_root,
                 source_input["source_input_file"],
-                source_input["source_sha256"],
+                source_input.get("source_edition_sha256")
+                or source_input.get("source_sha256"),
                 max_bytes=_MAX_SOURCE_BYTES,
             )
             version = verify_current_normalized_source_metadata(
@@ -292,6 +306,17 @@ def _verify_source_evidence(
             or version["relative_path"] != filename
         ):
             raise ValueError("Knowledge source version does not match its path.")
+        raw_source_digest = source.get("raw_source_sha256")
+        if (
+            raw_source_digest is None
+            and source_input is not None
+        ):
+            raw_source_digest = source_input.get("raw_source_sha256")
+        if (
+            raw_source_digest is not None
+            and raw_source_digest != version["content_sha256"]
+        ):
+            raise ValueError("Knowledge raw source hash does not match its version.")
         total_source_bytes += len(source_bytes)
         if total_source_bytes > _MAX_TOTAL_SOURCE_BYTES:
             raise ValueError("Knowledge review sources exceed the total size limit.")
@@ -833,6 +858,11 @@ def main(argv=None) -> int:
                         "source_version_id": episode.get("source_version_id"),
                         "source_input_file": episode.get("source_input_file"),
                         "source_sha256": episode.get("source_sha256"),
+                        "source_edition_sha256": episode.get(
+                            "source_edition_sha256",
+                            episode.get("source_sha256"),
+                        ),
+                        "raw_source_sha256": episode.get("raw_source_sha256"),
                     }
                 if len(source_input_map) != verified_bundle.get("episode_count"):
                     raise ValueError(

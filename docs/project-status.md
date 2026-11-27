@@ -2,6 +2,711 @@
 
 本页按当前状态优先记录；较早的日期条目是其记录时点的快照，不能覆盖本节。通用验证环境、命令及边界见[开发与验证](development.md)。
 
+## 2026-11-27 Windows API action 凭据与 Google 协议状态
+
+- `已实现` CLI provider action 按用途选择 generation-only、embedding-only 或通用配置；profile activation 只传脱敏 metadata、路径和摘要，pool/Decision/Embedding secret 在对应 route 授权后惰性读取。临时 API session 会清除 profile 懒加载上下文，Decision trial 在写 `sent_unknown` 前完成 preflight 与凭据解析，Embedding async batch 在 `SEND` 后读 key。直接环境 Key 的兼容优先级保留。
+- `已实现` profile activation 仍校验全 profile HTTP route 的结构；公网 HTTP 同意针对当前 Provider 子进程环境中已分配职责/fallback routes，以及该操作装载的 Embedding route。未分配 pool slot 和未装载的专用 route 不触发确认或读取其 Key。生成环境会包含全部已分配职责 routes，所以确认范围不一定只对应某个单独阶段实际发出的请求。细节见[开发记录](development.md#2026-11-27-windows-http-consent-按活动-action-路由限定)。
+- `已补齐` Gemini Decision rerank/shadow/trial 和 Embedding 2 sync/async 的若干来源、grant 拒绝顺序测试。D1 shadow 与 trial 在来源 unknown 时、trial 在 grant 缺失时，均于密钥解析和发送状态前失败。
+- `已验证` 当前 Windows checkout `.venv\Scripts\python.exe scripts\run_unit_tests.py`：1,515 项运行、9 项 Windows 能力跳过、0 失败（159.271 秒）；`.venv\Scripts\python.exe tests\run_tests.py`：7 项本机 mock E2E 通过、0 失败（231.342 秒，退出码 0）。负向 fixture 的 content-filter/段落错配堆栈是预期输出。回归使用 synthetic profile/vault 或 loopback；未调用真实 Provider。
+- `已复核` Google Interactions adapter 默认使用稳定 `v1`、请求显式 `store: false`，Decision 1 与 Embedding 2 继续走各自 Developer API 专用 SDK route。当前 D1 生产用途是 reviewed-TM relevance/fidelity 保守重排；Choice/Score 与风险分类仍处受控试验，Embedding 2 仍是文本索引/查询路径。
+- `边界` 没有读取真实 profile、Credential Manager 或项目正文。实际 Windows Credential Manager 读取、真实 endpoint、价格、配额、延迟、召回与译文质量均未验证；HTTP 同意只覆盖当前子进程环境的 route，不验证网络路径安全。
+- `下一步` 继续完成 R8b-1 其余 action 的 payload/grant/source/protocol/fallback 拒绝矩阵；G3 等待获准 development/held-out 样本、独立标签与仲裁、Google 接收用途授权、预算和事前质量门槛。详见[最新验证](development.md#2026-11-27-r8b-1-外部调用授权拒绝与-key-读取顺序)、[配置计划](model-provider-configuration-plan.md#2026-11-27-r8b-剩余职责矩阵与执行顺序)、[续接点](handoffs/2026-11-22-unified-cli.md#2026-11-27-最新续接点google-调用授权拒绝矩阵)。
+
+## 2026-11-27 Windows API runtime 凭据范围
+
+- `已实现` Provider runtime 只从系统密钥库读取被职责分配或 fallback 实际引用的 API pool 凭据；未分配 slot 保留在 profile，但不进入运行环境。配置向导和管理流程的全量读取行为未变。
+- `已验证` API pool、runtime、CLI 与 Windows TUI smoke 279 项通过、1 项平台能力跳过；没有访问真实用户凭据或 Provider。
+- `边界` 已绑定的生成凭据及配置中的 Gemini Decision/Embedding 凭据仍在明确启动 Provider 操作时读入环境；单条请求执行时仍有各自的授权和来源门禁。详见[开发验证](development.md#2026-11-27-windows-api-运行时跳过未分配凭据)。
+- `下一步` R8b-1 仍需逐入口完成实际 payload × grant × route 契约；更细的凭据延迟加载需要覆盖 CLI 的每种 Provider action。
+
+## 2026-11-27 Windows API 向导四协议复验
+
+- `已验证` Chat Completions、Responses、Anthropic Messages、Google Interactions 四条 Windows 键盘 TTY loopback 场景均通过模型目录查询、模型选择/保存及一次固定 synthetic 请求；每条仅有一次 catalog GET 和一次 generation POST，认证、payload 和 profile 状态通过 harness 断言。
+- `已验证` 四协议、API probe、Windows TUI smoke 定向回归 58 项通过；无真实 Google 或其他 Provider 请求。
+- `范围` 这闭合 R8b-3 中 API 池四协议 TTY 子项，不代表 R8b-1 所有职责授权矩阵或 R8b 整体完成。
+- 证据：[开发验证记录](development.md#2026-11-27-windows-api-向导四协议-loopback-全链路复验)、[API 向导 smoke harness](../tests/run_windows_api_pool_tui_smoke.py)。
+
+## 2026-11-27 Gemini Embedding 超限失败边界全量回归
+
+- `已验证` Windows 当前工作树 `.venv\Scripts\python.exe scripts\run_unit_tests.py`：1,492 项运行、9 项 Windows 能力跳过、0 失败；`.venv\Scripts\python.exe tests\run_tests.py`：7 项 loopback mock E2E 通过、0 失败。E2E 的内容过滤与段落错配异常属于预期负向 fixture，HTTP 测试只访问本机 mock。
+- `已验证` 合成 pipeline regression 确认 Gemini Embedding 2 query token 预检失败会停止章节的 context 阶段，不调用 annotation/translation/refinement，也不生成译文、chapter transaction 或包含正文的错误报告。
+- `未验证` 没有真实 Google 请求、项目章节 token 统计或实际质量/性能评测；本地 mock/SDK 测试不能证明 Google 账号、endpoint、费用或模型行为。
+- 证据：[开发与验证记录](development.md#2026-11-27-gemini-embedding-查询超限的章节失败边界)、[pipeline contract](../tests/test_pipeline_contracts.py)。
+
+## 2026-11-27 API 配置与路由矩阵续接
+
+- `已验证` 本轮 Windows 当前树整仓单测 1,491 项运行、9 项能力跳过、0 失败；loopback mock E2E 7 项通过、0 失败。Embedding 相关扩大回归 155 项通过；没有真实 Provider 请求。详细时长和边界见[开发记录](development.md#2026-11-27-gemini-embedding-2-token-preflight)。
+- `已核实` 四种生成协议与 Google Decision/Embedding 专用路线已在当前代码接线；实际 pipeline 与专用脚本的 payload categories、复杂度及 fallback 状态见[模型/API 阶段方案](model-provider-configuration-plan.md#2026-11-27-r8b-剩余职责矩阵与执行顺序)。
+- `当前边界` R8b 全职责逐入口契约矩阵仍未验收；本轮没有新增运行时行为。除了 severe 校对升级和 strict-mode 反思，没有为其他职责确认复杂任务触发规则。
+- `已实现` Gemini Embedding 2 同步和异步路径现在在 embedding 请求前调用 `countTokens`，递归检查 aggregate，并在单项超 8,192 或计数失败时拒绝发送；异步超限不会创建 durable send intent。38 项 Embedding SDK/批任务定向回归通过，具体证据见[开发记录](development.md#2026-11-27-gemini-embedding-2-token-preflight)。
+- `未验证` token 预检只通过本机 SDK loopback 验证；真实 Google endpoint/model/account 是否支持该调用、实际调用开销及费用未知。额外计数请求可能增加延迟；未实施文本切块。
+- `下一步` 为具体未覆盖的 route/授权拒绝组合补定向测试；R8b 全职责矩阵仍未验收。获准 Google synthetic endpoint/层级和预算到位后，再验证真实 token 计数；G3 质量验收仍需获批样本、独立标签/仲裁、用途授权及预设门槛。
+- 证据：[本轮开发记录](development.md#2026-11-27-api-route-矩阵复核与整仓验证)。
+
+## 2026-11-27 R8b fallback 按实际可达职责预检
+
+- `已修复` 复杂校对主 route 仍做完整来源、授权、URL 和凭据 preflight；因其运行时禁止 fallback，不再要求不可达的 API-pool/JYQF/Gemini fallback 授权或 Key。JYQF 只对运行时可达的 JOJO fallback stage 生效。
+- `已验证` pipeline contract 182 项通过；整仓单测 1487 项运行、9 项 Windows 能力跳过、0 失败；loopback mock E2E 7 项通过、0 失败；`py_compile` 与 `git diff --check` 通过。证据见[开发记录](development.md#2026-11-27-r8b-按阶段可达性校验回退路由)。
+- `当前边界` 不改 profile/schema、不扩大授权；这是 R8b 的 fallback 可达性子项，不代表全职责矩阵完成。没有真实 Provider 调用或作品数据验收。
+- `下一步` 继续逐职责覆盖实际 payload、normal/complex 选择、来源/协议及 fallback 错误边界；R8c reasoning mapping 和 Gemini G3 获批 held-out 评测仍待推进。
+
+## 2026-11-27 R8b 终审 route runtime 独立性
+
+- `已修复` 显式终审执行前除初译外，现检查已配置的常规校对、返工及复杂校对 endpoint/model identity；任何冲突都会在授权与 Key 读取前失败。
+- `已复核` 终审和返工 prompt 含本地 review-policy definitions，按既有 `book_knowledge` 类别授权；不含 glossary、summary、TM 等作品知识。翻译流程及架构说明已同步修正。
+- `已验证` 定向 pipeline contract、AI 终审、API pool 共 `396` 项通过、`1` 项平台能力跳过；随后整仓单测 `1485` 项运行、9 项 Windows 能力跳过、0 失败，loopback mock E2E `7` 项通过、0 失败。E2E 负向 fixture traceback 属预期输出。完整范围见[开发记录](development.md#2026-11-27-r8b-终审-route-独立性与-review-policy-授权)。
+- `当前边界` 只补齐该终审 route 子项，不表示 R8b 完成；其他职责的 complexity/provider-source/protocol matrix 与 R8c reasoning mapping 仍待实现。没有真实 Provider/作品内容验证。
+- `下一步` 继续逐职责核对真实 payload、complexity trigger、route/protocol 和授权拒绝不回退边界；Gemini G3 仍等待独立批准的样本/授权/预算/held-out 门槛。
+
+## 2026-11-27 R8b AI rework 授权类别对齐
+
+- `已修复` AI rework prompt 包含作品级 review-policy definitions；运行时 preflight 和实际 agent 都按 `source_text`、`translation_text`、`book_knowledge` 三类授权。缺少 `book_knowledge` 时在读取 Key 前拒绝。
+- `已验证` `tests.test_pipeline_contracts` 179 项通过；默认 rework agent 契约失败回归 1 项通过，覆盖完整类别、禁止 fallback、无效响应不落候选。整仓单测 1484 项运行、9 项 Windows 能力跳过、0 失败；mock E2E 7 项通过、0 失败（224.564 秒）。编译和 `git diff --check` 通过。
+- `当前边界` profile schema v14 对 `REWORK_MODEL` 已要求三类 grant，不需迁移；历史授权不自动扩大。本修正未改变 Gemini D1/Embedding 2 路由或生产策略。
+- `下一步` 继续完成 R8b 其余职责的实际 payload × complexity × source/protocol preflight 矩阵；G3 仍等待获批样本、接收用途/类别授权、独立标签、预算及预设门槛。详见[开发记录](development.md#2026-11-27-r8b-ai-rework-授权类别对齐)和[断点交接](handoffs/2026-11-22-unified-cli.md#2026-11-27-最新续接点r8b-ai-rework-授权类别对齐)。
+
+## 2026-11-27 Gemini Decision 1 / Embedding 2 当前状态
+
+- `已实现` 本地 D1 reviewed-TM 保守重排、受控 Choice/Score 评测与风险 shadow；Embedding 2 文本路径接入 RAG、TM 向量和章节对齐，candidate 可隔离比较。
+- `已验证` 当前 Gemini/API/RAG/trial/evaluator/shadow 定向 222 项通过；Windows TTY 配置及两种 Google SDK 本机 loopback 探针通过，没有外发到 Google。
+- `已验证` 本轮整仓单测 1483 项运行、9 项 Windows 能力跳过、0 失败（160.525 秒）；mock E2E 7 项通过（228.201 秒）。E2E 中的过滤/段落错配堆栈来自预期负向 fixture。
+- `已验证` 2026-11-27 复跑 Gemini 12 模块仍为 222 项通过；同步与异步 Embedding SDK loopback 都断言不发 `autoTruncate`，因为本机 google-genai 3.6.1 的 Developer API 转换器不支持该字段。
+- `已实现` Gemini Embedding 2 同步及异步请求在 embedding 前调用 `countTokens`；单项超过 8,192 或计数不可用时 fail closed。RAG 当前仍把整章作为单个 query，不自动切块。
+- `已验证` 合成章节集成回归确认超限拒绝会记录 StageReport `failure_stage=context` 并停止章节，不进入 annotation/translation/refinement、不产生译文或事务，也不把章节正文写入报告。命令和结果见[开发记录](development.md#2026-11-27-gemini-embedding-查询超限的章节失败边界)。
+- `部分实现` 尚无项目 token 计数样本、切块候选评测或经人工审核的 Embedding gold set。D1 evaluator 证明的是候选排序，不证明下游生成译文质量；配对盲评方案见[Decision 评测契约](decision-ranking-evaluation.md#d1-排序到译文输出的验收)。
+- `未验证` 真实模型效果、召回、费用、配额、外网延迟和完整 pipeline 性能。尚无人工 gold set；D1 生产阈值未校准；旧 TM snapshot 未切换。
+- `当前断点` G3 仍需要获批样本、独立标签/仲裁、Google 接收端与用途/类别授权、预算及预设 held-out 门槛；真实 token endpoint 兼容性、超限频率与长查询策略也未验证。细节见[开发记录](development.md#2026-11-27-gemini-embedding-查询超限的章节失败边界)与[模型/API 配置方案](model-provider-configuration-plan.md#2026-11-27-r8b-剩余职责矩阵与执行顺序)。
+
+## 2026-11-27 Gemini fallback 使用 Interactions
+
+- `已实现` 内置 Gemini fallback 现复用 Google Interactions adapter，stable `/v1/interactions`、`store=false`、结构化 JSON 与 safety refusal 走统一协议处理；Decision 1 和 Embedding 2 专用 API 保持不变。
+- `已验证` fallback loopback contract 与两组显式 fallback E2E 通过；整仓单测 1483 项运行、9 项 Windows 能力跳过、0 失败；mock E2E 7 项通过。
+- `边界` 测试只使用 loopback，没有请求真实 Google。真实 endpoint/model 权限、质量、费用和延迟仍未知；production fallback model 沿用现有配置。
+- 依据：[开发验证记录](development.md#2026-11-27-gemini-fallback-迁移到-interactions)；Google 将 Interactions API 说明为默认并推荐新项目采用，legacy generateContent 继续受支持。[官方公告](https://blog.google/innovation-and-ai/technology/developers-tools/interactions-api-general-availability/)
+
+## 2026-11-27 Gemini fallback 按实际路由检查凭据
+
+- `已修复` 仅有 Gemini `source_text` grant、但没有配置 Gemini fallback route 时，不再读取或要求 `GEMINI_API_KEY`。启用 fallback 后仍先按实际 stage 校验 grant 和模型来源。
+- `已验证` 整仓单测 1481 项运行、9 项 Windows 能力跳过、0 失败；loopback mock E2E 7 项通过。新回归曾在旧行为上失败，修复后通过。
+- `边界` 未请求真实 Provider；R8b 全职责 route/复杂度矩阵仍未完成，Gemini G3 的数据授权和 held-out 验收条件仍待落实。
+- 详见[开发验证记录](development.md#2026-11-27-gemini-fallback-按实际路由读取凭据)和[断点交接](handoffs/2026-11-22-unified-cli.md#2026-11-27-gemini-fallback-按实际路由检查凭据续接点)。
+
+## 2026-11-27 Gemini fallback 授权顺序修复
+
+- `已修复` 显式 Gemini fallback 在读取 `GEMINI_API_KEY` 前检查数据类别 grant 和模型来源；已授权但缺 Key 时保留明确配置错误。
+- `已验证` 两项回归通过；整仓单测 1480 项运行、9 项 Windows 能力跳过、0 失败；loopback mock E2E 7 项通过。没有真实 Provider 请求。
+- `当前边界` R8b 的跨职责 payload/复杂度/preflight 矩阵仍未完成；Gemini G3 仍需获批样本、接收用途授权、独立标签、预算与预设门槛。
+- 详见[开发验证记录](development.md#2026-11-27-gemini-fallback-授权前置修复)和[断点交接](handoffs/2026-11-22-unified-cli.md#2026-11-27-gemini-fallback-授权顺序修复续接点)。
+
+## 2026-11-27 API 授权前置校验与 Gemini 配置复验
+
+- `已实现` 主 pipeline、全书知识抽取、知识候选审核和元数据翻译执行路径在读取 API Key 前校验 endpoint、数据类别 grant 与 high-exposure 模型来源；不满足时 fail closed。
+- `已验证` Windows keyboard TTY 的 Gemini Decision 1 与 Embedding 2 独立配置均保存并回读当前 profile v14。Embedding binding 保留 paid 声明、`source_text` grant、来源证据及 768 维；普通生成 route 未变，未请求 Google endpoint。
+- `已验证` 整仓单测 1478 项运行、9 项 Windows 能力跳过、0 失败；mock E2E 7 项通过（222.436 秒）；本轮 Python 编译检查与 `git diff --check` 通过。
+- `当前边界` Gemini Decision 1 继续用于 reviewed-TM 的保守 Noul 重排；译文风险 shadow 仅提供旁路信号，Choice/Score 限受控评测。Gemini Embedding 2 已接入 RAG/TM/章节对齐。没有真实 Google 请求、项目质量/召回、费用、延迟或端到端性能证据。
+- `后续` R8b 仍需完成其他职责的输入类别、normal/complex 触发器和 route preflight 矩阵。G3 需获批 development/held-out 样本、Google 接收端及用途/类别授权、独立标签、预算和预设门槛；条件未齐前不发送项目文本、不调整 D1 阈值或切换 TM snapshot。
+- 详见[开发验证记录](development.md#2026-11-27-api-授权前置校验与-gemini-windows-配置复验)、[配置方案](model-provider-configuration-plan.md#2026-11-27-r8b-风险判级与显式复杂度选择基础)及[断点交接](handoffs/2026-11-22-unified-cli.md#2026-11-27-api-授权前置校验与-gemini-配置复验续接点)。
+
+## 2026-11-27 R8b 风险判级与复杂度策略基础
+
+- `已实现` provider payload 判级统一到 `utils.py`：全部现有内容类别均为 high；空类别为 unknown；当前 low-exposure whitelist 为空；high/unknown 内容只允许显式登记为 `overseas` 的模型来源。Provider grant 与类别检查仍独立执行。
+- `已修复` 已按真实静态 payload 修正标注/初译 API 类别声明：二者均携带 TM 原译上下文，运行时与 preflight 现声明 `source_text`、`translation_text`、`book_knowledge`。profile schema 当前为 v14；历史 v1–v13 grants 保持原样，缺少 `translation_text` 时在读取 Key 前拒绝，不静默扩权。
+- `已实现` pipeline 校对 trace 记录 normal/complex 选择、high 暴露度和严重度升级原因；complex route 必须显式配置，不隐式回落到 normal。
+- `部分实现` R8b 目前覆盖共享暴露判级和 proofreading complex route；其余职责的复杂候选、统一 preflight 矩阵、low 白名单及 R8c 推理 intent 映射仍未完成。
+- `已验证` 标注/初译授权与 API pool 定向测试分别为 173、135 项通过；Windows TTY smoke 单测 7 项通过；`--new-profile-complex` 与统一 `/api` 新建保存 TTY 均保存并回读正确授权和隔离凭据，统一路径 endpoint 请求为 0。整仓单测 1476 项运行、9 项 Windows 能力跳过、0 失败；loopback mock E2E 7 项通过（235.662 秒）。`py_compile` 和 `git diff --check` 通过；本次没有 Provider 外网请求。
+- `未验证` Gemini G3 真实质量/召回、费用、延迟与端到端性能；继续等待获批样本、独立标签、Google 接收用途授权、预算及预设门槛。
+- 详见[开发记录](development.md#2026-11-27-r8b-标注初译数据授权修正与统一-api-tty-复验)、[配置方案](model-provider-configuration-plan.md#2026-11-27-r8b-风险判级与显式复杂度选择基础)及[续接点](handoffs/2026-11-22-unified-cli.md#2026-11-27-r8b-标注初译授权修正续接点)。
+
+## 2026-11-27 R8a 首次 API 配置的可选复杂校对职责
+
+- `已实现` 新建 API 向导可显式配置 `COMPLEX_PROOFREAD_MODEL`；候选必须与 `PROOFREAD_MODEL` 和可选 `FINAL_REVIEW_MODEL` 使用不同 endpoint/model。选定候选时向导要求填写该模型的来源分类、生产方、依据与日期；只有显式 `overseas` 才保存绑定，`domestic`/`unknown` 会被排除。拒绝复杂模型授权时，grant 确认仍先于 Key 读取。profile 自动保存为 v13，旧 profile 读取不自动分配该职责。
+- `已实现` 运行时仅在常规校对报告 `severe` 时把已修订候选送至复杂校对一次；该 route 不允许自动 fallback，复杂响应契约失败时停止该话质量门禁。未配置复杂职责时沿用原常规校对流程。
+- `已验证` `tests.test_api_pool` 133 项通过；API pool/runtime/pipeline contract/Windows TTY 合计 318 项通过，协议/Gemini Decision/Embedding/RAG/评测子集另有 284 项通过。Windows keyboard TTY 新建 profile 完成复杂职责选择、overseas 来源声明、grant 确认、v13 保存/回读及 Key 不入 profile 检查。smoke 未联网或调用 Provider。
+- `未完成` R8 全职责的 low/high/unknown × normal/complex 风险决策矩阵、低暴露白名单及四档推理强度映射仍未实现；当前 low-exposure whitelist 为空。此增量仅闭合严重校对的复杂 route 初始配置，不代表全局风险/复杂度路由已完成。
+- `未验证` 没有真实模型质量、延迟、费用或端点兼容性结论；Gemini D1/Embedding 的 G3 仍需获批开发/留出样本、独立标签、接收端/用途授权、预算和预设门槛。
+- 详见[API 配置计划](model-provider-configuration-plan.md#2026-11-27-r8a-首次-api-向导复杂校对配置)与[Windows TTY smoke](development.md#2026-11-27-windows-api-向导复杂校对职责)。
+
+## 2026-11-27 Gemini Decision / Embedding 当前树集成复验
+
+- `已验证` Gemini/API/RAG/trial/evaluator 13 个定向模块 381 项通过；Windows keyboard TTY 通过统一 CLI 完成 synthetic D1 risk-shadow 请求到本机 loopback；整仓单测 1463 项运行、9 项 Windows 能力跳过、0 失败；mock E2E 7 项通过。
+- `已确认` 当前本地实现包括 reviewed-TM Noul 保守重排、独立译文风险 shadow、受控 Choice/Score 评测、Embedding 2 RAG/TM/章节对齐及离线比较工具。未调整生产阈值或切换 TM snapshot。
+- `未验证` 没有真实 Google 请求、项目质量/召回/成本/延迟对照或端到端性能证据。G3 仍需获批 development/held-out 样本、独立标签、接收端/用途授权、预算及预设门槛；未满足前不发送项目文本。
+- 详见[当前树集成复验](development.md#2026-11-27-gemini-decision--embedding-当前树集成复验)。
+
+## 2026-11-27 Gemini Embedding 2 并发 query 去重
+
+- `已实现` 每个 `RAGEngine` 对相同 embedding 配置和 query 的并发缓存未命中执行 single-flight；每个调用仍先重新检查 grant、tier、Key 与 route。兼容向量才进入原有 64 项内存 LRU；错误只共享给当前等待者、不缓存，后续可重试。
+- `已验证` RAG 定向回归 50 项通过；整仓单测 1452 项运行、9 项 Windows 能力跳过、0 失败；loopback mock E2E 7 项通过（222.235 秒，退出码 0）。新增并发单请求、失败共享和后续重试覆盖。
+- `边界` 当前 `TranslationPipeline.run_all` 按章节顺序运行；没有端到端加速证据。此项仅减少同一进程、同一 RAGEngine、同 route/query 同时 miss 的重复请求，不覆盖多进程，也不改变 D1 排序、生产 TM snapshot 或 Embedding identity。
+- `未验证` 未请求真实 Google；费用、模型质量、服务延迟及整体 pipeline 性能均无本项目实测数据。详见[开发记录](development.md#2026-11-27-gemini-embedding-2-同-query-并发-single-flight)。
+
+## 2026-11-27 Gemini Decision 译文风险 shadow
+
+- `已实现` Windows 工作树新增统一 CLI/TUI 的“Gemini D1 译文风险旁路”动作，对当前 run 候选发送单次固定三问题 Noul 请求；双重确认、输入摘要预览、24,000 序列化字符硬上限、每话锁和 hash-bound `sent_unknown` 恢复均沿用本地工作流边界。
+- `已验证` D1 相关定向测试 159 项运行、1 项平台能力跳过、0 失败；整仓单测 1450 项运行、9 项 Windows 能力跳过、0 失败；loopback mock E2E 7 项通过、退出码 0。最新 TTY 运行细节见[Windows keyboard TTY 闭环记录](development.md#2026-11-27-gemini-decision-shadow-windows-keyboard-tty-闭环)。
+- `已验证` `tests\run_windows_translation_decision_shadow_tui_smoke.py` 实际驱动 Windows keyboard TTY 菜单及双重确认；只向本机 loopback 发出一条真实 SDK 序列化的 Decisions 请求，确认完成 ledger、输入哈希绑定、凭据隔离、review/run/policy 不变、无发布产物且外部 Provider 请求为 0。
+- `已修复` shadow completion 回调必须携带与准备记录相同的 `google_data_tier`；不一致时拒绝完成并保留 `sent_unknown`，tier mismatch 回归覆盖此失败关闭路径。
+- `未验证` 未执行真实 Google 请求，也未将原文/译文发往任何 Provider；没有 D1 风险准确率、误报漏报、质量提升或延迟/成本证据。旁路不进入 AI 终审 verdict、返工或发布；G3 仍需获批样本、接收端/用途授权、独立标签、预算和预设门槛。
+- `当前路线` G4a 本地实现和 Windows TTY/loopback 闭环已完成；真实 Google 请求、质量/成本收益和 G3 held-out 评估未完成。G4 决策阈值或自动升级复核仍为计划，不能凭固定 probability/未校准 confidence 改变现有审核流程。
+
+## 2026-11-27 Gemini Decision Windows TTY 闭环
+
+- `已验证` Windows keyboard TTY 从统一 API 向导保存 Decision 1 synthetic binding 后，能完成双重确认并经真实 Google SDK 向 `127.0.0.1` loopback 发送单次 `/v1beta/decisions`；响应捕获 trial 结果，外部 Provider 请求为 0。profile 版本断言引用 `CURRENT_PROFILE_VERSION`，当前为 v13。
+- `未验证` loopback 只验证本地交互、SDK 请求形状和 trial 持久化，不验证 Google 服务、费用或模型质量。生产 Decision 排序边界不变；G3 的获批样本、接收用途授权、预算、独立标签和预设门槛仍未满足。
+- 命令与覆盖边界见[开发记录](development.md#2026-11-27-gemini-decision-windows-tty-配置与-trial-发送闭环)。
+
+## 2026-11-27 Gemini Embedding 2 RAG query cache
+
+- `已实现` 每个 `RAGEngine` 为查询向量保留最多 64 项内存 LRU；缓存键使用逐实例随机 HMAC 的精确 query 指纹和已验证 embedding route 配置摘要，不保存 query 明文、Key 或磁盘状态。命中前仍重新验证当前数据授权、Key、Google 数据层级；仅复用与当前 embedding identity 兼容的向量。
+- `已验证` RAG 单测 48 项通过；Decision/Embedding/RAG 聚焦回归 98 项通过；整仓单测 1436 项运行、9 项 Windows 能力跳过、0 失败；loopback mock E2E 7 项通过（230.151 秒）；Python 编译通过。覆盖重复 query 命中、授权/Key/tier 门禁、输出维度/路由变化隔离和 LRU 淘汰。
+- `边界` 该 LRU 快照形成时还未合并并发首次 miss；同日较新的 single-flight 增量已补齐此项。缓存不缓存 Decision、不改变余弦或 Decision 排序，也不证明真实 Google 延迟、费用、召回或译文质量改善。Embedding paired-ranking collector 不经过此缓存。
+
+## 2026-11-26 R7c Metadata translation 独立职责
+
+- `已实现` profile v12 新增 `METADATA_TRANSLATION_MODEL`，最小类别授权为 `source_text`；配置向导、runtime、diagnostics、metadata 生成脚本及统一 CLI 预检已使用该持久职责。
+- `已实现` metadata 执行 route 必须引用 `pool:<slot>`，且 provider/model/endpoint/protocol 必须与 profile 中该角色的精确 capability 一致。旧 v1–v11 profile 仍可读取，但不会默默添加或重分配该角色；用户明确配置后才写 v12。
+- `已验证` API pool/runtime/diagnostics、CLI 和 metadata 相关定向回归 329 项通过、1 项平台能力跳过；Windows API TUI 与 Gemini Decision/Embedding/RAG 相关回归 85 项通过；整仓单测 1432 项运行、9 项 Windows 能力跳过、0 失败。`.venv\Scripts\python.exe tests\run_tests.py` 的 7 项 loopback mock E2E 通过，237.221 秒，退出码 0。
+- `已验证` Windows `tests\run_windows_api_pool_tui_smoke.py --new-profile` 经真实键盘 TUI 建立并回读 v12 临时 profile；metadata `--m1-loopback` TTY smoke 完成 8 字段只读预算预检和一次 `127.0.0.1` 请求，候选为 `review_pending` 且来源计划字节未变。
+- `未验证` 没有调用真实模型服务、读取真实用户 profile/凭据或项目元数据。模型来源/能力与 metadata 翻译质量仍以实际配置和外部验收为准。
+- `当前路线` R7c 本地验证闭环已完成；下一阶段推进 R8 风险/复杂度路由。Gemini G3 真实质量评估仍未完成，需要获准数据、用途/接收方授权、独立标签、预算和预设门槛。
+
+## 2026-11-26 Gemini Decision / Embedding saved-binding TTY probe
+
+- `已实现` Windows API smoke runner 增加已保存 Decision 1 与 Embedding 2 binding 的 SDK loopback TTY 场景；Embedding 路径按本机 `google-genai 3.6.1` 的 Developer API 实际 `batchEmbedContents` 调用契约校验单个输入和保存的 768 维配置。
+- `已验证` 成功与 HTTP 429 两类场景均由 PowerShell 交互键盘路径实跑：只发一个 `127.0.0.1` SDK 请求，成功响应形状通过，429 显示 `rate_limited`，profile 字节保持不变。定向 API pool/probe/Windows smoke 162 项通过；整仓单测 1428 项运行、9 项 Windows 能力跳过、0 失败；编译和 diff 检查通过。
+- `已修复` Gemini SDK HTTP 错误状态兼容 Decision `status_code`、Embedding `APIError.code` 及 response status，限流不会误报成通用 Provider 错误。
+- `未验证` 没有真实 Google 请求、用户 profile/凭据、作品/TM 数据；本地 TTY/SDK loopback 不能证明线上服务、费用或模型质量。Decision/Embedding G3 仍待获准评测数据、标签、接收用途授权、预算与门槛。
+- 详见[开发记录](development.md#2026-11-26-gemini-decision--embedding-saved-binding-tty-probe)。
+
+## 2026-11-26 Gemini Decision / Embedding 配置探测
+
+- `已实现` API 池已保存 Decision 1 与 Gemini Embedding 2 binding 可从 Windows 键盘管理菜单运行一次性 synthetic probe；发送前需 `yes` 确认，取消不会读取 Key，探测不改 profile、不记录响应正文、无自动重试/回退。
+- `已验证` API pool/probe/Windows TTY 定向回归 160 项通过；SDK loopback 验证 Decisions `v1beta` 200 响应可解析，429 只发一个请求。
+- `未验证` 未请求 Google 或读取用户配置/凭据/作品数据。单次 probe 不代表持续可用、质量、费用或 G3 验收；G3 仍待获准样本、授权、预算及预设门槛。
+- 详细命令和边界见[开发记录](development.md#2026-11-26-gemini-decision--embedding-配置连通性探测)。
+
+## 2026-11-26 Gemini Embedding 2 截断回执保护
+
+- `部分实现` 同步与异步 Embedding 2 路径在响应明确提供 `truncated=true` 或逐项 `statistics.truncated=true` 时拒绝结果；但 Gemini Developer API 不支持这些响应字段。官方说明每项最多 8,192 tokens，超限输入会静默截断；当前没有精确预检，因此长章节 query 是否完整尚未得到保证。
+- `已实现` Gemini Decision 1 在每个 query 的一次共享输入请求内评估最多 8 个 reviewed-TM 候选的相关性与译文忠实度；Choice/Score 仅用于受控 trial。跨 query 合批尚未验证，也不是当前性能计划。
+- `已验证` Embedding/provider batch/API runtime 定向 43 项、整仓单测 1413 项（9 项 Windows 能力跳过）和 loopback mock E2E 7 项通过。
+- `未验证` 未调用真实 Google。保护不能代替逐项 token 预检；Developer API 是否支持/返回逐项 token 数或截断状态、超限请求行为均未知。
+
+## 2026-11-26 API 池 v11 Gemini Embedding binding
+
+- `已修复` 独立 Embedding binding 加载器现接受 profile v11。之前 v11 虽能保存并由通用 profile loader 读取 Gemini Embedding 2，但专用运行时加载会返回空配置，导致 RAG 子进程拿不到已保存的 embedding route。
+- `已验证` API runtime 9 项、API pool 119 项、Embedding/RAG 66 项定向测试通过；回归测试以一个 v11 profile 同时加载 Decision 1 和 Embedding 2 binding，确认模型配置与独立 Key 进入 Provider 子进程环境，且 Key 不写入 profile。详细结果见[开发记录](development.md#2026-11-26-api-池-v11-gemini-embedding-binding-加载修复)。
+- `已验证` 修复后整仓单测为 1411 项运行、9 项 Windows 能力跳过、0 失败；mock E2E 为 7 项通过、退出码 0。E2E 日志中的 content-filter 与段落数量失败来自预期负向 fixture。
+- `未验证` 未调用真实 Google endpoint 或读取用户 profile/凭据及作品数据；Google 质量、召回、延迟与费用仍待 G3。
+
+## 2026-11-26 API 池 v11 知识审核职责
+
+- `已实现` API 池 profile v11 新增 `KNOWLEDGE_REVIEW_MODEL`，知识候选审核可使用独立模型；最小授权为 `book_knowledge` 与 `source_text`。旧 profile 缺少该绑定时仍兼容回退到 `PROOFREAD_MODEL`。
+- `已实现` v1–v11 profile 可读取且不会因读取自动迁移；用户在 `/api` 明确重分配职责后才写入 v11。配置和读取仍不验证真实端点能力或审核质量。
+- `已验证` API pool/diagnostics/runtime、Windows API smoke、CLI 与知识审核定向回归 297 项运行、1 项能力跳过、0 失败；整仓单测 1410 项运行、9 项 Windows 能力跳过、0 失败。随后 Windows PTY v11 新建 profile smoke、359 项 Gemini/API/RAG 定向回归和 7 项 loopback mock E2E 通过，详见[开发记录](development.md#2026-11-26-api-池-v11-知识审核职责与整仓复验)。
+- `未验证` 本轮未访问 Google、真实 profile/凭据或项目文本。知识审核语义质量与 Gemini D1/Embedding 质量、费用、延迟和召回收益均无新增证据。
+- `未验证` Gemini Developer API 的 Embedding 2 对单项超 8,192 tokens 输入如何处理尚未实测；当前 SDK 不允许在该 API 路径显式设置 Vertex 专用 `auto_truncate`。Interactions、Decisions、Embeddings 三类端点边界和后续 synthetic 验证条件见[模型与 API 配置方案](model-provider-configuration-plan.md#2026-11-26-gemini-developer-api-与模型专用端点边界)及[最新复验](development.md#2026-11-26-gemini-decision--embedding-当前树全量复验)。
+
+## 2026-11-26 Gemini Decision / Embedding 评测现状
+
+- `已实现` Decision 与 Embedding 已有受控采集、匿名数据契约和离线 evaluator；Decision 比较候选内 Noul/Choice/Score 与 cosine，Embedding 比较 reviewed baseline/candidate 的 paired Top-8 排名。两个 evaluator 可选读取仓库外匿名章节分组 sidecar，计算可复现的 cluster-bootstrap 95% 区间。
+- `已验证` `.venv\Scripts\python.exe -m unittest tests.test_tm_evaluation_statistics tests.test_tm_decision_evaluation tests.test_tm_embedding_evaluation tests.test_translator_cli -q`：175 项运行、1 项平台能力跳过、0 失败。覆盖 sidecar 完整性、跨 split 组拒绝、区间重现、计算量上限、报告脱敏、CLI/TUI argv 与旧报告兼容。
+- `已验证` loopback mock E2E 7 项通过；整仓最新单测 1410 项运行、9 项 Windows 能力跳过、0 失败。此前 5 项失败来自仍按旧职责顺序/v10 编写的测试夹具，已在 v11 续接中修正并通过完整复验；相关记录见[开发与验证](development.md#2026-11-26-api-池-v11-知识审核职责与整仓复验)。
+- `未验证` 在仓库及其上级 TranslatorAI 工作区按匿名 trial/gold/ranking 常见文件名未找到预生成评测 JSON；没有项目人工 gold set、held-out 结果、真实 Google 请求、账单、并发吞吐或端到端翻译质量数据，因此没有项目区间或效果数值。Embedding Top-8 pooled 结果不代表完整语料 recall，也不评估章节配对准确率。
+- `下一步` 用户提及的预生成匿名 trial/evaluation 文件尚未定位；需要提供其目录，或先按章节隔离准备获准的匿名样本、双人独立标签及仲裁、接收用途/费用条件和预先量化门槛。数据具备前不调整 D1 阈值、不启用 Choice/Score 生产排序、不切换 Embedding snapshot。
+
+## 2026-11-26 API 池 v10 返工职责增量
+
+- `已实现` 新建 API 向导和已保存职责重分配包含独立 `REWORK_MODEL`；定向返工优先用该 route，缺少时继续走 `PROOFREAD_MODEL`。v10 grants、Windows runtime env、provider preflight、诊断及终审 route 隔离已接通。
+- `已实现` 现有 v1–v9 profile 不会在加载时自动迁移。新建 profile 使用 v10；已保存 profile 经 `/api` 明确重新分配后才迁移，v9 Google Decision/Embedding binding 保留。
+- `已验证` API pool/diagnostics/runtime/pipeline/Windows selector 定向回归 320 项通过；返工/审阅/编排回归 100 项通过、1 项平台能力跳过。Windows PTY 新建 profile smoke 保存并回读 v10，配置七项职责并确认 grants，Provider 请求为 0。
+- `已验证` 整仓单测 1391 项运行、9 项 Windows 能力跳过、0 失败；loopback mock E2E 7 项通过。验证详情见[开发与验证](development.md#2026-11-26-api-池-v10-独立返工职责)。
+- `未验证` 未访问真实 Provider/Google、真实用户 profile/凭据或项目内容；尚无模型质量、费用或延迟试点证据。旧版程序不识别 v10，当前无自动 v10→v9 降级。
+- 后续顺序：R7 的返工、知识审核和 Metadata translation 独立职责已接入当前工作树；继续完成整仓与 Windows 新建 v12 profile/metadata TTY 验证，再推进 R8 复杂度/风险模型。Gemini D1 的 G3 获批数据、接收用途授权、预算和预设门槛未变化。
+
+## 2026-11-26 Gemini Decision / Embedding 当前树复验
+
+- `已验证` 当前 Gemini/API/RAG/trial/evaluator/TUI runner 16 个定向模块重跑 516 项通过；Windows PTY D1 v8 与 Gemini Embedding 2 v9/768 维配置 smoke 通过。两者保留普通生成 route，使用合成 profile/credentials，Provider 请求数为 0。详细记录见[开发记录](development.md#2026-11-26-gemini-decision--embedding-当前树复验)。
+- `已修复` smoke runner 的旧 profile fixture 不再把新增 `REWORK_MODEL` 塞入 v6 profile；旧版本迁移验证和新建 v10 配置验证现在分别使用各自的职责集合。
+- `未验证` 本次未重跑整仓或 mock E2E，也未连接 Google 或访问真实 profile/凭据/项目数据；质量、费用、延迟及 Embedding 召回收益仍待 G3。
+
+## 2026-11-26 Gemini RAG 调用并发性修复
+
+- `已修复` RAG 的异步 TM 检索此前直接在事件循环线程调用同步 Embedding/Decisions SDK；检索及 provider 调用现在线程池执行。取消会等待已启动调用收尾后再传播，不留下脱离调用方的模型请求或观测写入。
+- `已验证` RAG 与 pipeline 契约回归共 206 项通过；包括 Embedding/Decision 阻塞不占用事件循环和 Decision 取消收束。未调用 Google endpoint。详见[开发记录](development.md#2026-11-26-gemini-rag-模型调用异步隔离)。
+- `已验证` 后续整仓单测为 1386 项运行、9 项 Windows 能力跳过、0 失败；loopback mock E2E 为 7 项通过。本地 synthetic/loopback 不代表 Google 服务验收。
+- `已验证` 当前 venv 为 Python 3.14.7、`google-genai` 3.6.1、`prompt-toolkit` 3.0.53，`pip check` 无依赖冲突。
+- `未验证` 未测真实模型延迟、用户可见吞吐或翻译质量；G3 的质量/费用验收仍待获准数据、标签、用途授权、预算和门槛。
+
+## 2026-11-26 Gemini Decision / Embedding Windows TTY 复验
+
+- `已验证` 当前 Gemini/Decision/Embedding/RAG/pipeline/API pool/protocol/trial/evaluator 定向回归 506 项通过；整仓非 E2E 1383 项运行、9 项 Windows 能力跳过、0 失败；loopback mock E2E 7 项通过。Decision profile v8 与 Embedding 2 profile v9/768 维 Windows 键盘 TTY 保存/回读均通过，普通生成 route 未变，外部 endpoint 请求为 0。详细范围见[开发记录](development.md#2026-11-26-gemini-decision--embedding-windows-tty-复验)。
+- `未验证` 本轮未运行整仓单测或 mock E2E；未访问真实 Google endpoint/profile/凭据/项目文本。质量、账户可用性、费用、延迟与 Embedding 召回收益仍未知；G3 授权样本、人工标签、接收用途、预算和预设门槛未满足。
+
+## 2026-11-26 Google Decisions 当前能力复核
+
+- `已核对` 官方 Decisions API 支持最多 1,000 个共享输入 `noul`/`choice`/`score` 问题；共享输入按请求计量一次，每题 instructions/criteria 仍增加输入 tokens。no-cost tier 可用，paid tier 公开输入价 `$0.10`/百万 tokens，output tokens 不计费，两个 tier 的数据条款不同。供应商宣称的 150–250 ms 不是本项目实测。
+- `已实现` 项目正式 reviewed-TM 路径每次一个请求承载最多 16 个 Noul 判断；受控 trial 同请求最多 25 个问题。已利用共享输入减少请求次数，但生产仍为 Noul 保守重排，Choice/Score 未启用，8 候选上限不变。
+- `未验证` 没有获准 gold set、真实 endpoint、账单或延迟数据，不能据供应商能力或本地模拟声称提升质量、性能或成本；公开单价也不是账户实际费用。详见[Decision 计价与能力复核](model-provider-configuration-plan.md#2026-11-26-google-decisions-能力与计价复核)。
+
+## 2026-11-26 Gemini Decision / Embedding 2 当前验证
+
+- `已验证` Gemini async Batch helper 与 TM candidate recovery 定向测试 21 项通过；整仓 `scripts\run_unit_tests.py` 当前发现 1367 项并以退出码 0 完成；loopback mock E2E 7 项退出码 0。详情见[开发记录](development.md#2026-11-26-gemini-embedding-2-异步-batch-实施)。
+- `已实现` Gemini Decision 1 仍只对 reviewed-TM cosine top-k 执行至多 8 条候选的 Noul relevance/fidelity 重排，Choice/Score 仅受控评测。Embedding 2 继续服务 RAG/TM/章节对齐，并新增只用于 paid 离线 TM candidate 的可续接 async Batch；同步和在线行为未改变。
+- `未验证` 未访问 Google endpoint 或真实 profile/项目数据；Noul 门槛无项目 gold set 校准，Embedding candidate 未在项目样本上比较，真实模型可用性、质量、费用和延迟未知。G3 所需的获准数据、人工标签、接收方/用途授权、预算与预设门槛尚未满足。
+- `部分实现` async Batch 使用 `--google-async-batch-state` 和仓库外 state，要求 source 来源/授权、paid tier 与 TTY `SEND`；支持未知提交对账和候选写入恢复。SDK 方法标注 experimental；未请求真实服务、没有项目级质量或成本证据，也未切换 snapshot。具体边界见[模型与 API 配置方案](model-provider-configuration-plan.md#2026-11-26-gemini-embedding-2-异步-batch-路线)。
+
+## 2026-11-26 Gemini/API 当前树集成复核
+
+- `已验证` 当前工作树专项 469 项通过、1 项 Windows 能力跳过；整仓 Windows 单测 1352 项运行、9 项跳过、0 失败；loopback mock E2E 7 项通过。Python 编译通过。详见[开发记录](development.md#2026-11-26-gemini-api-集成复核)。
+- `已复核` 本地已接通四种生成协议、独立 Gemini Decisions API 与 Gemini Embedding 2 的 RAG/TM/章节对齐路径；D1 的 Choice/Score 仍仅用于受控评测，Embedding snapshot 未切换。该复核没有改变运行时策略。
+- `已实现` Windows API 新增/编辑 Google Interactions 配置会展示实际生成与模型目录 endpoint；默认稳定 `v1` 与 `v1beta` 目录组合会警告模型版本差异及无自动 beta 降级，明确设置 `/v1beta` 时则展示 beta 两条路径。135 项 API pool/protocol/Windows TUI 回归通过，协议编辑键盘 TTY smoke 实测提示与保存边界。
+- `已实现` Windows D1 binding 向导会提示配置后正式 RAG 将自动启用未按项目人工 gold set 校准的 `0.8/0.15` Noul 重排；不配置或停用 D1 可保持 cosine-only。115 项 API pool 测试和 D1 binding keyboard TTY smoke 通过；配置 schema 和生产策略未变。
+- `未验证` 未调用真实 Google 服务、读取用户 profile/凭据或项目文本；没有 D1 质量、Embedding 召回、费用、延迟或模型服务可用性证据。G3 的获批样本、授权和预设门槛仍待满足。
+
+## 2026-11-26 Gemini Decision trial Windows TTY 发送与恢复
+
+- `已修复` trial 保存的 grants 在 runtime adapter 前统一解析为 set-like policy，修复真实 TTY send 首次暴露的 list/set 类型错误；新增回归覆盖该传递契约。
+- `已验证` Windows 键盘 TTY 经统一菜单先运行 `/api` 保存 Gemini Decision 1 profile v8 binding，再运行 `/tm-decision-trial` 完成合成发送；同时通过 development 冻结和服务响应后模拟进程崩溃、再把 `sent_unknown` 记录为 `request_error` 的恢复流程。恢复不重发，冻结只创建一个标记；发送仅到本机 `127.0.0.1` stub。synthetic Credential Manager 项已清理，真实凭据和 Google endpoint 未使用。
+- `已验证` 修复后的整仓回归为 1352 项运行、9 项 Windows 能力跳过、0 失败；mock E2E 7 项通过；trial 定向测试 20 项通过。详见[开发记录](development.md#2026-11-26-windows-gemini-decision-trial-tty-发送冻结与恢复)。
+- `未验证` 未测真实 Gemini Decision 服务、项目质量、召回收益、费用或延迟；G3 的获批样本/标签、接收项目与用途授权、预算和数值验收门槛仍待提供。
+
+## 2026-11-26 API 四协议当前工作树复核
+
+- `已验证` Chat Completions、Responses、Anthropic Messages、Google Interactions 的协议/探测/pipeline 定向测试共 203 项通过；Anthropic Messages payload 丢弃流水线通用 `temperature`/`top_p`，与当前请求版本契约测试一致。详见[开发记录](development.md#2026-11-26-api-四协议当前工作树复核)。
+- `已验证` 当前代码最近完整 Windows 回归为 1351 项运行、9 项能力跳过、0 失败，loopback mock E2E 7 项通过；计数绑定于[开发验证记录](development.md#2026-11-26-gemini-decision-noul-概率范围-契约)，本轮未重跑全量。
+- `未验证` 真实 provider/代理 endpoint 的协议兼容、模型权限、实际翻译质量及部署状态；本地协议契约和 loopback 测试不替代真实服务验收。
+
+## 2026-11-26 Gemini Decision HTTP 拦截错误观测
+
+- `已实现` D1 观测按当前 Decisions SDK 的 `BadRequestError.status_code/body` 区分结构化 HTTP 400 拦截与一般错误，并兼容 `code/details` 形态；不持久化 provider 错误详情，拦截仍终止重排并保留 cosine fallback。
+- `已验证` Decisions/观测/恢复/评测定向回归 68 项通过；Windows 整仓单测 1348 项运行、9 项能力跳过、0 失败；loopback mock E2E 7 项通过。细节见[开发记录](development.md#2026-11-26-gemini-decision-http-拦截错误观测)。
+- `未验证` 未收到真实 Google 拦截响应，也未验证模型质量、账单、时延或真实 endpoint 兼容性；G3 仍依赖获准标注集和预算。
+
+## 2026-11-26 Gemini Decision / Embedding 2 定向复验
+
+- `已验证` Decision、Embedding、RAG、API pool/probe 与离线 trial/evaluator 定向测试共 314 项通过；四种 Windows API TTY synthetic 场景均通过。本轮另复验 v9/768 维 binding TTY 与 116 项 API pool/smoke 回归；当前整仓 1344 项运行、9 项 Windows 能力跳过、0 失败，loopback mock E2E 7 项通过。详细记录见[开发验证](development.md#2026-11-26-gemini-当前工作树整仓与-loopback-e2e-复验)及[定向/TTY 验证](development.md#2026-11-26-gemini-decision-与-embedding-2-定向及-windows-tty-复验)。
+- `未验证` 未请求 Google endpoint 或触碰真实 profile/凭据/项目数据；模型质量、账单与服务延迟仍无项目级证据。
+- `计划` 生产仍保持 reviewed-TM Noul 路径和现有 Embedding identity。Choice/Score 生产用途及向量 candidate 切换须等待获批 development/held-out 标签、接收方/用途授权、预算和预设门槛。
+
+## 2026-11-26 Windows Google Interactions TTY
+
+- `已验证` `.venv\Scripts\python.exe tests\run_windows_api_pool_tui_smoke.py --loopback-probe-google` 从统一 `/api` 管理菜单完成一次模型目录查询、方向键选模/确认保存及一次固定合成生成；请求分别为 `/v1beta/models` GET 与 `/v1/interactions` POST，Harness 检查 payload 和无重试。
+- `已验证` `--loopback-generation-429-google` 在 TTY 下只发一次 Interactions POST，429 被识别为 `rate_limited`，profile 字节与 endpoint/model/grant/Key 引用不变，无自动重试。
+- `已验证` 仅使用隔离 synthetic profile/key 与 `127.0.0.1` loopback；未连接 Google、未读取真实 profile/凭据或项目内容。
+- `未验证` 真实 Provider 协议兼容、模型身份、账户权限、内容政策与质量仍未验收；此项不改变 G3 数据/预算门禁。
+
+## 2026-11-26 Gemini Decision trial 统一 CLI/TUI
+
+- `已实现` 新增 `/tm-decision-trial` 统一入口，覆盖仓库外 trial 的 dry-run、显式发送、development 冻结和 `sent_unknown` 消歧；确认未收到与记录为错误使用独立操作，并保留子脚本的精确二次确认。
+- `已验证` `tests.test_translator_cli` 与 `tests.test_tm_decision_trial` 共 138 项运行、1 项 Windows 能力跳过、0 失败；Windows 键盘 TTY 从统一菜单实际完成 synthetic development dry-run，trial 字节不变、结果目录为空、临时 API profile 未创建、Provider 请求为 0。当前 Windows 工作树整仓回归为 1344 项运行、9 项 Windows 能力跳过、0 失败；loopback mock E2E 7 项通过。`py_compile` 与 `git diff --check` 通过。
+- `未验证` 未执行 send/freeze/recovery 的真实 TTY 操作、未请求 Google endpoint 或读取用户 profile/凭据/项目样本。G3 质量与费用验收仍需获准样本、人工标签、接收端、授权、预算和预设门槛。
+
+## 2026-11-26 Windows API TUI smoke 参数保护
+
+- `已修复` API TUI smoke runner 的 `--help`、未知参数和互斥场景会在进入配置向导前处理；协议编辑参数默认 `openai-responses`，并校验支持列表。
+- `已验证` 新增参数入口测试，与 API pool/protocol 定向回归共 133 项通过；随后当前工作树整仓 1338 项运行、9 项 Windows 能力跳过、0 失败，loopback mock E2E 7 项通过；`py_compile`、`pip check`、`git diff --check` 通过。
+- `未验证` 未请求 Google endpoint，也未触碰真实 profile/凭据或项目数据。该记录不改变 Gemini Decision/Embedding 的实际服务验收状态；G3 仍受获准样本、数据授权、接收项目与预算等条件阻塞。
+
+## 2026-11-26 Gemini 当前完整回归
+
+- `已验证` 整仓单测 1338 项运行、9 项 Windows 能力跳过、0 失败；仓库 runner loopback mock E2E 7 项通过。覆盖当前 Google Decisions/Embedding SDK 契约、协议 adapter 与本地工作流接线。
+- `未验证` 未请求真实 Google endpoint、未读取用户配置/密钥/TM/书籍数据；没有人工 held-out 质量、账单或真实服务时延证据。Gemini G3 扩展门槛未通过验收，生产仍保持 reviewed-TM Noul 和当前 Embedding identity。
+
+## 2026-11-26 Gemini Decision 与 Embedding 2 拓展路线
+
+- `已实现` 当前 D1 生产接点为 reviewed-TM rerank，Embedding 2 接于 RAG 查询、TM 向量写入及章节对齐；两者有独立 profile binding、数据类别门禁和 Windows TTY 配置路径。本轮没有改运行时代码或生产策略。
+- `已验证` 本轮 Windows TTY 重新保存/回读 D1 binding 与 Embedding 2 profile v9/768 维配置；普通生成 route 不变，两次都没有 endpoint 请求。Decision、Embedding、trial/evaluator、API、RAG 与 pipeline 定向 unittest 模块通过；未重跑整仓单测/E2E。具体边界见[开发记录](development.md#2026-11-26-gemini-decision-能力扩展路线与-windows-配置复验)。
+- `计划` 先用获准的 development/held_out 人工样本验证 Choice 弃权、Score 校准和 Embedding candidate；质量门槛通过后才考虑“无可用 TM 时不注入示例”或译文风险升级。知识 triage 需额外 `book_knowledge` grant，多模态路径需来源资产契约。阶段依赖、验收和回退见[模型与 API 配置方案](model-provider-configuration-plan.md#gemini-decision-1-集成顺序)。
+- `未验证` 没有项目 gold set、真实 Google endpoint/账单或 held-out 质量数据；不能声称质量、召回、费用或延迟已经改善。真实评测仍需数据接收端、用途授权、Google 项目层级、预算和预先确定的数值门槛。
+
+## 2026-11-26 Gemini Embedding 2 输出维度配置
+
+- `已实现` Windows API 向导可为 `gemini-embedding-2` 选择 API 默认维度、3072、1536 或 768；显式设置写入 profile v9 并传入 Google Gen AI SDK。v1–v8 文件保持原样，默认请求不添加 dimension config。
+- `已实现` 返回向量维度必须与所请求维度相等；向量身份继续记录实际返回维度，RAG 不会把不同维度混用。向导在保存前提示该更改不会重建或切换 TM，并要求明确确认。
+- `已验证` 定向 API pool/runtime/Embedding adapter 回归 179 项通过；Windows 键盘 TTY 保存/回读 v9 的 768 维配置，并重新确认 Decision-only v8 保存/回读；两个场景 endpoint 请求均为 0。整仓单测 1328 项运行、9 项 Windows 能力跳过、0 失败；loopback mock E2E 7 项通过。`py_compile`、`pip check` 通过。细节见[开发记录](development.md#2026-11-26-gemini-embedding-2-输出维度配置)。
+- `未验证` 未调用真实 Google endpoint，也未创建候选索引或评测真实召回/延迟/费用；降低维度是否带来项目收益尚无数据。生产切换前仍需隔离候选、development/held-out 对照和人工审核。
+
+## 2026-11-26 Gemini Embedding API 路径修正
+
+- `已修复` Gemini Embedding SDK 显式采用 `v1beta`，与当前 Google `batchEmbedContents` 方法参考路径一致；此前未固定版本的 loopback 请求落在 `/v1`。测试现逐字检查完整 endpoint path。
+- `已验证` Embedding 定向 19 项通过，Embedding 加章节对齐/RAG timeout 定向 21 项通过；整仓 1321 项运行、9 项 Windows 能力跳过、0 失败；本机 loopback mock E2E 7 项通过。细节见[开发与验证](development.md#2026-11-26-gemini-embedding-api-version-correction)。
+- `未验证` 未调用 Google endpoint 或用户凭据。真实模型可用性、召回质量、延迟和费用仍未验收；Embedding 2 candidate 评估与显式向量切换门禁不变。
+
+## 2026-11-26 Gemini Decision 正式运行观测
+
+- `已实现` formal reviewed translation run 将 RAG 的 D1 observation 接入现有 `StageReports`。只保留状态、请求数、SDK 时延和输入 token 数，并绑定固定模型/策略；候选分数、排序与文本均不落盘。Choice/Score 仍不参与生产决策。
+- `已实现` 诊断回调校验非法/超大数值并隔离内部异常；损坏或缺失的轨迹结构不会被重置，也不会让诊断失败改变 RAG 排序。
+- `已验证` pipeline/RAG/Decision observation/API runtime 定向回归 213 项通过；整仓非 E2E 1321 项运行、9 项 Windows 能力跳过、0 失败，loopback mock E2E 7 项通过。覆盖 formal-only callback wiring、content-free metrics 落盘及异常回调隔离；未调用 Provider。详细记录见[开发记录](development.md#2026-11-26-gemini-decision-正式运行观测接入)。
+- `未验证` 尚无真实 formal run 的观测样本、Google endpoint 兼容/质量数据、账单或 held-out gold set。进程若在请求返回后、StageReports 写入前终止，观测会丢失；这不是请求幂等或完整计费账本。细节见[开发记录](development.md#2026-11-26-gemini-decision-正式运行观测接入)。
+
+## 2026-11-26 Gemini Decision 输入拦截状态
+
+- `已实现` D1 adapter 将 SDK 返回的非 unspecified `prompt_feedback.block_reason` 降为无内容的 `prompt_blocked` observation；Noul、Choice、Score 均回退 cosine，计入一次已发请求，不重试、不改写 prompt、不换 provider。trial/evaluator 状态契约与 fallback 指标已同步。
+- `已验证` D1 observation/trial/evaluator 定向测试 48 项通过；当前整仓单测 1318 项、9 项 Windows 能力跳过、0 失败。新增跨模块合约测试实际贯通 RAG rerank 到翻译提示上下文，断言候选次序随合成 D1 结果改变。loopback mock E2E 最近一次 7 项通过；本次仅增加测试和文档，未改应用运行时代码。
+- `已验证` Windows 键盘 TTY 重新通过 Gemini Embedding 2 profile v9/768 维配置/回读，以及 D1 盲标 trial v2 + 0–4 sidecar + dry-run。两者仅使用临时合成配置/样本，endpoint 请求数均为 0。
+- `已验证` Windows API 管理 TTY 保存/回读 Gemini Decision 1 profile v8 binding、双文本授权、来源证据及普通生成 route 不变；Google Interactions 统一 API 向导 loopback TTY 成功读取本机模型目录并完成一次合成生成。所有调用均指向本机 loopback 或内存凭据后端，没有访问 Google endpoint/真实 Credential Manager。
+- `未验证` 尚未用真实 Google Decision endpoint 验证此反馈形态；没有真实质量、费用、配额或延迟数据。跨模块测试 stub 了 Decision 排序结果，不能作为真实模型证据。Windows 本地 TTY 证据见[开发记录](development.md#2026-11-26-gemini-decision-与-embedding-windows-键盘-tty-复验)；拦截状态与数据契约见[Decision 排序评测](decision-ranking-evaluation.md)及[开发记录](development.md#2026-11-26-gemini-decision-输入拦截观测)。
+
+## 2026-11-25 Gemini Decision 本地人工标签闭环
+
+- `已实现` 新增 `scripts/label_tm_decision.py` 与统一 CLI `/tm-decision-label`。工具读取仓库外 worksheet，在本机终端随机排列候选并逐项记录 relevance、translation-faithfulness 判断及 0–4 复用分；确认摘要显示 trial 与 sidecar 两个仓库外 create-only 输出；不读取 API profile/凭据、不联网、不调用模型。
+- `已实现` 一次标注生成兼容既有 trial v2 的二元标签文件和独立 `translatorai.tm-decision-human-score-labels.v1` sidecar。二者带相同的 worksheet SHA-256/reviewer/UTC/数量回执；manifest 仍按 development/held-out 分开绑定 trial 回执。旧 trial v1 输入仍可用。
+- `已实现` `scripts/evaluate_tm_decision.py --human-score-labels <path>` 和统一 CLI `/tm-decision-evaluate` 的可选 sidecar 路径校验 sidecar 与所选 gold split 的数据集/索引/rubric、query/candidate coverage 和二元判断一致性。带 sidecar 的聚合报告为 schema v3，增加 cosine/Noul/Choice/Score 的人工等级 NDCG、Score 等级误差/Brier 与等级 3 阈值的一致性；不带 sidecar 仍使用原 schema v2。完整字段及命令见[Decision 评测契约](decision-ranking-evaluation.md#人工评分评估)。
+- `已验证` `.venv\Scripts\python.exe -m unittest tests.test_tm_decision_labeling tests.test_tm_decision_trial tests.test_translator_cli -q`：133 项运行、1 项 Windows 能力条件跳过、0 失败。覆盖随机展示与 ID 映射、标签契约、uncertain 停止、仓库外 create-only 输出、receipt 验证、逐 split manifest 绑定与菜单路由。
+- `已验证` 评分 sidecar 与统一入口回归 `.venv\Scripts\python.exe -m unittest tests.test_tm_decision_labeling tests.test_tm_decision_evaluation tests.test_translator_cli -q`：145 项运行、1 项 Windows 能力跳过、0 失败。除参数/边界检查外，新增统一 dispatch 启动本地 evaluator 子进程并验证 v3 聚合结果与匿名 ID 不泄漏。
+- `已验证` 当前工作区整仓单测 `.venv\Scripts\python.exe scripts\run_unit_tests.py`：1314 项运行、9 项 Windows 能力跳过、0 失败；`.venv\Scripts\python.exe tests\run_tests.py`：7 项本机 loopback mock E2E 通过（214.533 秒）。历史 1306/1310 计数保留为各自当时的快照。
+- `已验证` 初始本地标注增量整仓 `.venv\Scripts\python.exe scripts\run_unit_tests.py`：1306 项运行、9 项按 Windows 能力跳过、0 失败；`.venv\Scripts\python.exe tests\run_tests.py`：7 项 loopback mock E2E 通过、runner 退出码 0。该历史回归早于本次评分 sidecar CLI 路由；具体耗时及 E2E fixture 边界见[旧续接点](handoffs/2026-11-22-unified-cli.md#2026-11-25-最新续接点gemini-decision-本地人工标签入口)。
+- `已验证` `tests\run_windows_tm_decision_label_tui_smoke.py` 已在 Windows 键盘 TTY 运行：真实菜单筛选与 slash 路由、trial+sidecar 两路径摘要与新建确认、人工输入均通过；输出为 v2、回执匹配 worksheet SHA-256、候选 identity 保留、输入字节不变。生成的 trial 继续通过无联网 dry-run，且没有 profile/凭据读取、正文回显或 trial state 写入；Provider 请求 0，退出码 0。
+- `未验证` 还没有真实人工标签或项目 gold set。synthetic TTY 不是人工质量证据；审核者标签未经身份认证，随机展示只是界面层偏差控制，不能证明 reviewer 独立性。真实样本授权、Google endpoint/grants、预算与预设 held-out 验收门槛仍待数据所有者确认。完整状态与本次增量测试见[开发记录](development.md#2026-11-25-gemini-decision-人工评分校准)。
+
+## 2026-11-25 Gemini 离线评估 CLI/TUI
+
+- `已实现` 统一 CLI/TUI 提供 `/tm-decision-evaluate` 与 `/tm-embedding-evaluate` 本地离线聚合入口；要求仓库外普通 JSON 文件、选择 development/held-out 并二次确认。D1 可选提供仓库外 human-score sidecar；固定 argv 启动现有 evaluator，不读取 API profile/凭据、不联网、不改写输入。
+- `已修复` D1 与 Embedding evaluator 均可读取单 split 或合并 split 文件；默认只报告 `development`，选择 held-out 只报告 held-out。由此可在 held-out 采集前先评估 development；D1 门槛 sweep 仍只读 development。
+- `已验证` `.venv\Scripts\python.exe -m unittest tests.test_tm_decision_evaluation tests.test_tm_decision_trial tests.test_tm_embedding_evaluation tests.test_translator_cli -q`：158 项运行、1 项按 Windows 能力条件跳过、0 失败。结果只证明本地数据隔离和菜单路由，不是 D1/Embedding 模型质量证据。
+- `已验证` Windows line-mode 与默认键盘 TTY 均分别实跑 D1、Embedding 评测菜单项。line-mode 使用 development-only 数据；键盘 TTY 使用临时合成合并数据并选择默认 development。四份结果均只含 development 聚合报告。TTY 随后回到菜单并以 exit code 0 退出；没有读取用户 profile/凭据或发送 Provider 请求。详见[开发验证记录](development.md#2026-11-25-gemini-离线评估-统一入口与-held-out-隔离)。
+- `未验证` 尚无经人工审核的项目 gold set，未加载真实 profile/Key、未发送 Google 请求；真实排序/召回质量、费用和延迟仍未知。后续真实 held-out 验收继续依赖数据所有者批准、development 冻结及预先约定的门槛。
+
+## 2026-11-25 Gemini Decision Noul 契约复核
+
+- `已修复` D1 adapter、受控 trial observation、checkpoint 恢复与离线 evaluator 统一验证二元 Noul 的 confidence 与 `max(yes_probability, 1 - yes_probability)` 相符，容差 0.01；矛盾的服务响应回退到 cosine，矛盾数据不能进入评测聚合。Choice 和 Score 各自保留独立契约。
+- `已验证` 相关 48 项通过；当前整仓非 E2E 为 1292 项运行、9 项 Windows 能力跳过、0 失败；loopback mock E2E 为 7 项通过。精确命令和边界见[开发记录](development.md#2026-11-25-gemini-decision-noul-confidence-契约复核)。
+- `部分实现` 此复核只加强结果契约，不是模型准确率证据。生产仍仅以 Noul 辅助重排已审核 TM；Choice/Score 仍限受控评测。真实 Google endpoint、人工 gold set、held-out 质量/成本/延迟和任何 production 扩展均未验收。
+
+## 2026-11-25 Windows K5 知识候选键盘 TTY
+
+- `已实现` 统一 CLI 在启动领域脚本前规范化已知相对路径参数；Windows 风格 `\` 转为 `/`，绝对路径保持原样，后续仍经既有安全路径解析。覆盖知识、来源、翻译和元数据入口。
+- `已验证` Windows 键盘 TTY 使用合成 bundle 与临时 profile 完成预检及一个 loopback mock Provider 请求；候选 artifact 和来源哈希核验通过，未发布 reviewed 知识。CLI 定向模块 108 项运行、0 失败、1 项平台跳过。详见[开发记录](development.md#2026-11-25-windows-知识候选生成键盘-tty-与相对路径兼容)。
+- `部分实现` 这只验证 Windows 本地交互、路径和合成 Provider 闭环；实际 K5 数据、真实 Provider、知识审核发布及端到端翻译仍未验收。
+
+## 2026-11-25 Windows 已保存 API 协议编辑
+
+- `已实现` API 池管理菜单允许编辑已保存 route 的 endpoint、生成协议或模型 ID；切换协议时显示旧/新协议，并保留同一 endpoint 的 grant、Key 与模型来源。endpoint 改变仍按新接收方重新确认授权和 Key。
+- `已验证` Windows TTY synthetic profile 已分别实走保存后切换到 Chat Completions、Responses、Anthropic Messages、Google Gemini Interactions；保存/回读均通过，endpoint、model、来源证据、职责、grant 和 Key 保持不变，未请求 endpoint。API pool/protocol/probe 定向回归 150 项通过。详情见[开发验证](development.md#2026-11-25-windows-已保存-api-协议切换-tty)。
+- `已验证` 本轮整仓非 E2E 为 1288 项运行、9 项 Windows 能力跳过、0 失败；仓库 mock E2E 为 7 项通过、0 失败。完整记录见[开发验证](development.md#2026-11-25-windows-已保存-api-协议切换-tty)。
+- `未验证` 没有连接目标服务；配置中的协议 ID 不证明 endpoint 支持该协议或当前模型可用。
+
+## 2026-11-25 Windows Gemini Embedding 配置生命周期
+
+- `已实现` 已保存 API 池菜单可配置/轮换/停用 Gemini Embedding 2；profile v8 提供独立 Google Embedding binding、`source_text` grant、数据层级与凭据引用，显式记录 Gemini Embedding 2 输出维度时使用 v9。取消配置或拒绝停用不会改写 profile；停用只清理该 binding 并保留普通 API route 与 Gemini Decision 1。
+- `已验证` Windows 真实键盘 TTY synthetic smoke `tests\run_windows_api_pool_tui_smoke.py --embedding-binding` 和 `--embedding-disable` 均通过；API 池定向回归 108 项、完整非 E2E 1287 项（9 项 Windows 能力跳过）、mock E2E 7 项均通过。完整命令和边界见[开发记录](development.md#2026-11-25-windows-gemini-embedding-2-已保存配置管理-tty)。
+- `未验证` 未连接真实 Google 服务、未读取用户 profile/Key/TM/书籍，也没有模型质量、费用、配额、延迟或检索召回结果；现有 TM 向量没有重建/切换。真实质量评测仍需获准样本、人工标签与预先冻结的 held-out 门槛。
+
+## 2026-11-25 Gemini Decision Score 受控评测增量
+
+- `已实现` Gemini Decision 1 的 Noul 与现有受控 Choice 之外，新增逐候选有序 Score rubric。固定 0–4 rubric 评估 TM 候选的 query 相关性与原译可复用度；仅受控 trial 显式启用，同一 Decisions 请求内收集，不改变生产 RAG。
+- `已实现` trial/evaluator 升为 v5 独立工件命名空间，保留 v4 私有结果。严格校验五档概率、加权期望分、legend、confidence 和稳定排序；Score 无效时仍可保留 Noul/Choice 结果。Evaluator 并列报告 Score usable 排名与等级 3/4 概率对人工 usable 标签的 Brier 分数。
+- `已验证` 定向回归 `.venv\Scripts\python.exe -m unittest tests.test_gemini_decision tests.test_gemini_decision_observation tests.test_tm_decision_trial tests.test_tm_decision_evaluation -q`：45 项通过。该验证覆盖 Google SDK loopback request/response、本地 schema、隐私及未知请求恢复，不代表真实模型能力。
+- `已验证` `.venv\Scripts\python.exe scripts\run_unit_tests.py`：1283 项运行、9 项 Windows 能力跳过、0 失败；`.venv\Scripts\python.exe tests\run_tests.py`：7 项 loopback mock E2E 通过、退出码 0。涉及模块 `py_compile`、v5 JSON 样例经 evaluator 校验、trial/evaluator `--help` 和 `git diff --check` 均通过。
+- `部分实现` Score 目前只完成本地协议与评测设施；本项目无人工 D1 gold set，真实 Google endpoint、质量、成本、延迟及 rubric 与人工标签的一致性均未验证。production Score、译文审核分流和知识 triage 保持关闭。
+- 数据所有者仍需批准仓库外样本、Google 接收端、`source_text`/`translation_text` grants、费用上限、人工标签责任和预设 held-out 标准。完成 development 并冻结后才执行一次 held-out；Embedding 2 也尚需实际同 query 质量评估，旧 TM 向量未重建或切换。
+
+## 2026-11-25 Gemini Embedding 跨 identity 排名采集
+
+- `已实现` Windows 受控采集器可为 baseline/candidate 分别加载已保存 Embedding profile，并按各索引自身的向量身份生成 query 向量。要求章节顺序及 reviewed 原文/译文 pair map 完全相同；每个 query 在各自向量空间独立排序，绝不跨空间比较 cosine。
+- `已实现` dry-run 不读取 profile/凭据；真实发送须显式 `--send` 并输入 `SEND`。相同 profile 路径和相同 identity 共用一次 query 请求；不同 profile 各发送一次。逐 profile 核对模型 identity、API Key、来源和 `source_text` 授权；请求前 create-only intent、未知状态禁止自动重发、development freeze 与 held-out 封存继续有效。状态文件使用 v2 命名空间，保留旧 v1 工件。
+- `已验证` `.venv\Scripts\python.exe -m unittest tests.test_tm_embedding_trial tests.test_embedding_provider_unit tests.test_api_pool_runtime -q`：40 项通过。跨 identity、profile 授权隔离、SEND 前不加载凭据、取消不读 profile、未知双接收端确认与身份不符时停止第二次外发均有测试。
+- `已验证` `.venv\Scripts\python.exe scripts\run_unit_tests.py`：1280 项运行、9 项 Windows 能力跳过、0 失败（128.898 秒）；`.venv\Scripts\python.exe tests\run_tests.py`：7 项 loopback mock E2E 通过（212.579 秒，退出码 0）。
+- `未验证` 没有读取用户 profile/Key/TM/书籍或发送真实 Google 请求，也没有人工 gold set。真实 Embedding 2 召回、质量、延迟和费用未知；没有重建或切换 reviewed snapshot / `TM_REVIEWED_PATH`。整仓回归结果见[开发记录](development.md#2026-11-25-gemini-embedding-cross-identity-ranking-capture)。
+
+## 2026-11-25 Gemini TM 文档向量修正
+
+- `已修复` 新 TM 原文向量改用 document 模式，并将同次更新中缺失的向量批量交给 Embedding adapter（每批最多 50 条）；query embedding 继续使用 query 模式。失败/响应不完整时 TM 不落盘。
+- `已验证` 定向 93 项、章节事务恢复 2 项、整仓 1263 项（9 项 Windows 能力跳过）均通过；loopback mock E2E 7 项通过。精确命令与测试范围见[开发记录](development.md#2026-11-25-gemini-tm-文档向量批处理修正)。
+- `未验证` 旧 TM 向量没有自动迁移；真实模型召回、费用、延迟及翻译质量未验证。后续需获准数据集、隔离 candidate、人工排名标签与显式索引切换。
+
+## 2026-11-25 Gemini 本地复核续接
+
+- `已验证` 当前工作树 Gemini Decision 1、Embedding 2、RAG、TM candidate 与章节对齐定向回归 144 项通过；完整 Windows 非 E2E runner 为 1261 项运行、9 项平台能力跳过、0 失败。记录见[当前工作区复核](development.md#2026-11-25-gemini-decision-1-与-embedding-2-当前工作区复核)。
+- `已实现` 本地集成面为 reviewed TM 的保守 D1 重排、仅限受控评测的 Choice、Embedding 2 批量向量生成与旧身份隔离；这不是质量提升证据。Decision `score` 尚未接入生产。
+- `未验证` 未调用真实 Google endpoint、未访问用户凭据/本机 TM、未建人工 gold set，亦未重建或切换真实 embedding snapshot。D1 排序和 Embedding 召回的真实质量、费用、配额与延迟未知。
+- 该复核时点的下一断点是数据所有者批准样本、接收 endpoint、最小数据类别授权、预算与人工标签/held-out 门槛；paired ranking collector 已由顶部最新续接点实现。相关阶段和回滚边界见[Decision 排序评测](decision-ranking-evaluation.md)、[Embedding 检索评测](embedding-ranking-evaluation.md)。
+
+## 2026-11-25 Gemini Decision 1 与 Embedding 2 本地接入
+
+- `已实现` Gemini Decision 1 经独立 `gemini_decision.py` 接入 RAG 的已审核 TM 候选排序；生产 RAG 仍仅使用 `noul` yes/no，每批最多 8 条候选共用一个 Decisions API 请求，为相关性和译文忠实度分别提问。另有仅供受控评测调用的 `choice` 试验臂，同一请求同时返回两种判断，不改变生产排序。模型 ID 使用裸 `gemini-decision-1`。D1 不生成或批准内容；未审核兼容 TM 不发送给 Decision。
+- `已实现` 当前 Decision adapter 使用 Gemini API / Google AI Studio API key；没有接 Vertex / Google Cloud auth 或 endpoint。
+- `已实现` Google Decision 与 Google GenAI Embedding 配置使用 API profile v8 数据层级扩展，具有独立模型/凭据 binding、数据授权、来源资格及 `google_data_tier` 声明；schema v9 仅扩展 Gemini Embedding 2 的可选 `output_dimensionality`。普通文本生成路由仍遵循 schema v6。旧 profile 不自动迁移；旧 Decision binding 缺少层级时按 `unknown` 处理并阻止 live request。向导支持配置、轮换和停用 Decision；两种 CLI 激活入口都可传递独立 Decision Key。Windows 使用隔离凭据后端验证了 profile 生命周期。
+- `已实现` Google 层级由操作者依据目标 AI Studio 项目和对应模型的当前条款声明，向导无法读取账户状态。`paid` 表示操作者确认该模型当前付费层的数据使用条款；`free_approved` 要求明确接受免费层内容可能用于产品改进；`unknown` 不发送真实请求。该声明不是账户或 Provider 的远程验证。
+- `已修复` 统一 `/translation-run` 外发摘要明确列出可选 D1 的独立 Google 接收端、专用凭据、`source_text`/`translation_text` grant、当前原文和最多 8 条 reviewed TM 原译文；确认提示分别称生成端为本机已配置 Provider，并点名启用时的 Gemini Decision 1 API。确认仍发生在加载保存凭据之前。回归见[开发记录](development.md#2026-11-25-翻译运行确认中的-decision-接收端说明)。
+- `已修复` Gemini Embedding 2 每批将输入包装为独立 `Content` 项，既逐项保留向量，又避免每段单独发请求。查询与文档使用不同任务前缀，向量身份改为 `gemini-embedding-2-search-v1`；旧向量不会与新空间混用。现有 TM 未重建或切换。官方契约更正和测试见[开发记录](development.md#2026-11-25-gemini-embedding-2-batching-correction)。
+- `已验证` D1 Choice 试验增量后的整仓为 1261 项运行、9 项 Windows 能力跳过、0 失败；loopback mock E2E 7 项通过。当前记录见[Choice 受控对照检查点](development.md#2026-11-25-gemini-decision-choice-受控对照与-v4-数据)。Windows TTY 对 profile v8 首配、授权拒绝、Decision Key 轮换和停用的验证见[数据层级门禁检查点](development.md#2026-11-25-google-gemini-数据层级门禁与-profile-v8)；未发真实 endpoint 请求。
+- `未验证` 未访问真实 Google endpoint、未使用真实 Key、未重建 TM 向量；Decision 判断质量、Embedding 语义与维度、真实延迟/费用/配额均未知。实施与验证详情见[开发与验证](development.md#2026-11-25-google-gemini-数据层级门禁与-profile-v8)。
+- `已实现` D1 的 reviewed TM 两项判断使用 Decisions API `noul` yes/no，逐项校验 yes 概率与 confidence 后才考虑重排；无效或不确定结果回退 cosine 顺序。
+- `计划` D1 的生产 `choice`/ordered rubric `score` 启用、知识 triage 与译文预警仍待人工标注评测及目的专属授权；Choice/Score 目前只用于受控对照，不得成为唯一审核或发布结论。
+- `已实现` 本地 G2 evaluator `scripts/evaluate_tm_decision.py` 使用 schema v5，接受匿名 ID、排序、逐候选四项 Noul 概率/置信数值、Choice 闭集概率、Score 五档概率/期望分/置信度、人工标签与请求遥测；交叉校验冻结策略和实际结果，并并列报告 cosine、Noul、Choice 与 Score 排名及 Score usable-probability Brier 分数。可选 `--dev-policy MIN_SCORE:MARGIN` 只对 development 上捕获的 Noul 分数做离线回放，报告不含 held_out 指标。token 用量缺失记为未观测，不影响排序；token 数不代替实际账单。数据契约见[Decision 排序评测](decision-ranking-evaluation.md)。
+- `已实现` `scripts/run_tm_decision_trial.py` 可从仓库外的人工标注 JSON 受控采集 D1 Noul/Choice/Score 结果；默认 dry-run 不读取 profile/凭据，真实发送须使用 `--send` 并精确输入 `SEND`。三类问题共用每 query 一次请求，每个请求前后写入不含内容的 v3 intent/checkpoint；v5 工件使用独立命名空间并保留 v4 结果。未知完成状态阻止自动重发，development 需完整冻结后才能运行 held-out。
+- `已实现` `scripts/evaluate_tm_embeddings.py` 以 `translatorai.tm-embedding-gold.v1` 对 baseline/candidate 索引做离线比较，验证两套向量身份、匿名 query/candidate ID、相关/忠实标签和可选查询耗时；汇总 relevance、faithfulness、usable 的 top-1/Hit Rate/MRR、有害 top-1 变化及配对耗时。默认只报告 development；冻结前不能用该命令查看 held-out，需显式 `--split held_out`。输入无文本、报告不含 query/candidate ID；evaluator 本身不请求 Provider。排名采集器另见顶部最新续接点。
+- `未验证` 仓库尚无已审核 D1 gold set 或真实 endpoint 评测数据；evaluator 与 collector 的 synthetic tests 只验证数据、恢复和边界契约，不证明 D1 Noul/Choice/Score 的实际质量、成本、延迟或服务可用。held-out 规则与需由所有者确认的授权/指标门槛见[评测契约](decision-ranking-evaluation.md)。
+- `未验证` 尚无经人工审核的 baseline/candidate Embedding 排名数据。跨 identity 受控采集器已实现，但真实召回、质量或耗时改善仍无证据；候选构建、人工标注、development/held-out 验收与显式切换边界见[Embedding 检索评测](embedding-ranking-evaluation.md)。
+- `已验证` K5.1 输入重验：source manifest 356/356，edition manifest 532/532，HTML replay 与双版本清洗 88/88 verified，实际 checkpoint 绑定的 AI bundle 88 话 verified。当前项目仍没有 bundle-bound reviewed glossary/summary 或正式 translation run；K5.2–K5.5 前置与当前摘要见[开发记录](development.md#2026-11-25-k51-source-and-bundle-revalidation)。
+
+## 2026-11-25 Windows 知识来源契约与协议门禁复验
+
+- `已修复` AI edition 章节曾将 `RAWs_AI` 文件摘要与 normalized-source manifest 摘要直接比较，导致知识候选在 Provider 请求前失败。现在以 `raw_source_sha256` 绑定归档 manifest，以 `source_edition_sha256` 绑定实际 AI 文件字节；章节映射、对齐、知识 provenance、候选审核和摘要审核各自验证对应摘要。
+- `已修复` 全书知识审核的 bundle map 现在传递 raw/edition 双摘要，避免拒绝刚由已验证 bundle 生成的 provenance。Anthropic Messages 当前 adapter 也省略已不受支持的共享采样参数；诊断回归改用真正未知的协议 ID。
+- `已实现` 能力登记和知识计划使用同一四协议白名单，允许 `openai-compatible-chat`、`openai-responses`、`anthropic-messages`、`google-interactions`；未知协议拒绝。
+- `已验证` 8 个知识来源/抽取/审核模块共 312 项通过；bundle 抽取、审核与双摘要回归 15 项通过；四协议、API 诊断、能力登记及知识计划组合 66 项通过；Anthropic 适配复测 15 项通过。
+- `已验证` 该知识工作流集成增量当时的全量非 E2E 为 1241 项运行、9 项平台能力跳过、0 失败；loopback mock E2E 为 7 项通过、0 失败。Windows line-mode TTY 经统一 CLI、只读预检、独立确认和 1 次 loopback 请求生成待审核候选，核验 raw/edition 双摘要、完成状态、Key 不入产物和来源树哈希不变。当前最新整仓结果见[Decision Score 受控评测](development.md#2026-11-25-gemini-decision-score-受控评测实现)，该知识路径详情见[知识工作流 TTY 记录](development.md#2026-11-25-最终集成回归与协议兼容修复)。
+- `未验证` 真实 Provider/endpoint、模型与 tokenizer 能力、实际费用、Ubuntu TTY/Linux Secret Service 和部署。先前一次预检前退出的 synthetic smoke 工作区保留在 `%LOCALAPPDATA%\Temp\translatorai-knowledge-generation-tty-ali3sxbd`；未发送请求、没有 candidate run。
+
+## 2026-11-25 Windows API 四协议与 Interactions 版本复验
+
+- `已实现` API 池 schema v6、运行时路由、向导协议选择、模型目录探测与一次合成生成测试现支持 OpenAI-compatible Chat Completions、OpenAI Responses、Anthropic Messages 和 Google Gemini Interactions。旧 v1–v5 profile 显式迁移时仍映射到 Chat；Google 新配置默认用稳定版 `/v1/interactions`，模型列表走 `/v1beta/models`，明确填写的 v1beta 生成路径保留。
+- `已实现` Responses、Anthropic 与 Google 使用独立 REST adapter 并归一化成现有流水线使用的 Chat-style 文本结果；支持文本输入/输出和供应商结构化 JSON 请求。Anthropic `2026-10-21` adapter 不发送该版本不接受的 `temperature`/`top_p`。流式响应、工具调用、多模态内容和供应商事件流不在本阶段范围。非 Chat 请求默认不重试，避免跨供应商缺少幂等契约时重复计费。
+- `已验证` 四协议契约、API 池/探测和 pipeline 路由回归 `.venv\Scripts\python.exe -m unittest tests.test_api_protocols tests.test_api_pool_probe tests.test_api_pool tests.test_pipeline_contracts -q`：当前工作树 292 项通过。Windows 键盘 TTY 分别运行 `--new-profile`、`--new-profile-responses`、`--new-profile-anthropic` 与 `--new-profile-google`，对四种协议各自完成首次配置、schema v6 保存和回读，核验协议、路由、grant、凭据引用及 profile 无 Key 明文；记录见[四协议 TTY 复验](development.md#2026-11-25-windows-api-四协议-tty-配置保存与回读复验)。
+- `已验证` 上述协议定向结果在该阶段的整仓回归中覆盖（1241 项运行、9 项平台能力跳过、0 失败）；loopback mock E2E 7 项通过。TTY 使用临时 profile 和进程内内存凭据后端，没有访问真实 Credential Manager、endpoint、公网或 Provider。当前最新整仓结果见[Decision Score 受控评测](development.md#2026-11-25-gemini-decision-score-受控评测实现)，协议阶段记录见[开发记录](development.md#2026-11-25-gemini-decision-sdk-input-token-telemetry)。
+- `已验证` Windows API 管理 TTY 另对四种协议分别完成模型目录查询、方向键选模、确认保存和一次合成生成；loopback harness 核对目录/生成路径、协议认证与 payload。Google 实测路径为 `/v1beta/models` 与稳定版 `/v1/interactions`，Anthropic 核对 `x-api-key` 与 `anthropic-version: 2026-10-21`。命令与边界见[四协议 W4 loopback TTY](development.md#2026-11-25-windows-api-四协议-w4-loopback-tty-验收)。
+- `已验证` 后续 Windows TTY 边界 smoke：Google 空目录接受离线手动模型 ID 并只发送一条目录 GET；HTTP 429 显示 `rate_limited`、只发送一条 Interactions POST 且 profile 路由/授权不变。Google 成功路径已重跑；API/协议/探测/pipeline 定向回归 292 项通过。详见[空目录与 429 边界](development.md#2026-11-25-windows-api-tty-空目录回退与-429-边界)。
+- `未验证` 未访问真实服务或用户 profile/凭据；真实 endpoint 兼容、模型能力/来源及翻译质量仍未知。Windows 本地协议配置可复验，不代表 Provider 可用或 W5 外部验收完成。
+
+## 2026-11-24 Windows API 配置到 EPUB 候选 synthetic TTY
+
+- `已验证` API 向导增量：首次双 API 创建与已保存池新增 API 两条 Windows TTY 路径均无模型来源输入提示，profile 将来源字段保存为 `unknown`；职责选择、类别授权与隐藏 Key 输入仍按原流程执行。`tests.test_api_pool` 为 95 项通过，API/CLI 定向组合为 302 项运行、4 项跳过、0 失败；本增量未重跑整仓测试，旧的 1165/9 结果仅是较早快照。详见[开发与验证](development.md#2026-11-24-windows-api-来源默认值与-tty-复验)。
+- `已验证` 默认键盘 TUI 从统一 CLI 主菜单进入 `/api`，完成 API/职责选择与授权，显式向本地 mock 发送一条固定 Chat；拒绝保存后进入临时工作流菜单并正常退出。未留下 profile/capability registry。
+- `已验证` 默认键盘 TUI 另完成 unified `/api` 首次保存：隔离 schema v6 profile 和 synthetic Windows Credential Manager Key 回读成功，profile 不含 Key 明文；endpoint 探测未执行，退出时清理随机凭据和临时 profile。该项验证配置保存，不验证真实服务。
+- `已验证` 统一 `/api` 的未保存配置可贯穿 Windows TTY 翻译、审核与发布路径；随后 `/epub-candidate` 消费已发布译文构建单话候选。
+- 合成端点收到 4 个 Chat 阶段请求和 1 个 embedding 请求。发布器按 run manifest 发布到映射文件；harness 核验草稿/译文字节、批准回执/review snapshot 字节、摘要和 `published` 状态。
+- EPUB sidecar 的来源版本、Pandoc 版本、章节/产物 hash 与字节数、ZIP/container/spine 检查通过，输入保持不变；`epubcheck=not_run`，artifact 仍为 `candidate`、质量状态为 `not_evaluated`。
+- 审核/独立性输入均由 synthetic fixture 提供，不是人工语义审核或身份认证；未访问真实 Provider、用户 profile 或公网。完整命令与路径边界见[开发记录](development.md#2026-11-24-windows-临时-api-配置到审核发布与-epub-候选-tty-闭环)。
+- 下一步：Windows API W0–W4 的统一键盘/line-mode 配置入口、保存和临时会话、本地 synthetic 翻译审核/发布和 EPUB 候选入口均已有 TTY 证据。真实 Provider W5 仍需配置所有者批准 endpoint、数据类别、合成输入和预算；其他 CLI/TUI 工作按[统一交互 CLI/TUI 计划](unified-interactive-cli-plan.md)继续。
+
+## 2026-11-24 Windows 双版本准备与校验 TTY
+
+- `已实现` 统一 CLI 新增 `/editions-prepare`，复用既有双版本 exporter；明确提示输入、输出和字节范围，要求单独确认，并提供受底层安全校验约束的可选索引刷新。
+- `已验证` Windows line-mode TTY 在隔离 synthetic 来源上连续执行 `/editions-prepare` 与 `/editions-check`；1 话双版本生成 7 个文件，校验器报告 `status=verified`。输入、归档 raw 和 source manifest 字节均符合预期。
+- `已验证` CLI/source-edition 定向测试 133 项运行、1 项平台能力跳过、0 失败；详细命令及边界见[开发记录](development.md#2026-11-24-windows-双版本准备与校验统一-cli-tty)。
+- 后续审核与发布 synthetic TTY 已通过，见[当前记录](development.md#2026-11-24-windows-临时-api-配置到审核发布-tty-闭环)；真实内容、人类语义审核及 Provider 验收仍保持独立。
+
+## 2026-11-24 Windows 本地来源导入与校验 TTY
+
+- `已验证` 统一 CLI 在 Windows line-mode TTY 中连续执行 `/source-import` 与 `/source-check`：合成一话本地导入完成，manifest 校验报告 `schema_version=1 artifacts=2 files_verified=2`；checkpoint complete，所有 artifact hash 有效，原输入未变化，归档 raw artifact 与输入字节一致。
+- `已验证` 来源导入/统一 CLI 定向回归 116 项运行、1 项 Windows 能力跳过、0 失败；导入错误、边界和取消契约仍由单测覆盖。
+- harness 使用临时 catalog/source/archive/LOCALAPPDATA；没有访问真实作品内容、网络或 Provider。命令和具体断言见[开发记录](development.md)。
+- 双版本准备与校验的后续 Windows TTY 证据见页面顶部当前记录。
+
+## 2026-11-24 Windows unified CLI：metadata M0–M4 synthetic 成功路径
+
+- `已修复` `metadata-epub-candidate` 明确提示 catalog 为相对于译文输入根目录的正斜杠相对路径，并在子进程启动前验证根目录约束和普通文件类型；非法绝对路径等输入不会进入确认或构建。
+- `已验证` Windows 键盘 TTY harness 已依次实走 metadata 导入、pending 模板、synthetic review finalize、artifact publish 和 Pandoc EPUB candidate。8 个字段、批准 lineage、1 章 EPUB、sidecar digest、ZIP/container/spine 检查通过；输入 catalog 字节保持不变，临时 overlay 清理。
+- `已验证` CLI/metadata/EPUB builder/book bundle 组合回归 187 项运行、1 项跳过、0 失败；harness `py_compile` 与 `git diff --check` 通过。完整命令和 TTY 证据见[开发记录](development.md#2026-11-24-windows-metadata-m0m4-synthetic-tty-成功路径与-catalog-校验)。
+- synthetic reviewer fixture 不是人类语义审核或真实批准；真实项目 M2/M3/M4、EPUBCheck/阅读器/Notion consumer、真实 Provider 和用户数据仍未验收。W5 真实服务及 Linux TTY/Secret Service 继续等待授权/环境。
+- 下一步：继续总计划中尚未覆盖的 Windows 本地 CLI/TUI 业务路径；保持真实 Provider 和用户作品流程关闭，直到配置所有者提供明确 endpoint、数据授权、synthetic 输入及预算。
+
+## 2026-11-24 Windows API 配置 W0–W4 本地验收
+
+- `已实现` 统一入口 `/api` 复用 schema v6 API profile 与共享键盘/行模式 selector；当前 Windows 本地配置路径覆盖新建/保存、已保存池新增 API/职责绑定/来源证据录入、endpoint 编辑/授权和 Key 轮换、API 移除、全池清理、v5→v6 显式迁移、模型目录/合成 Chat 探测及独立非秘密能力登记。
+- `已验证` 本轮 API/CLI/embedding 定向回归 302 项运行、4 项跳过、0 失败；此前整仓非 E2E 回归为 1160 项运行、9 项跳过、0 失败，本轮未重跑整仓。Windows 隔离 TTY smoke 覆盖 `--new-profile`、`--migrate-v5`、`--endpoint-edit`、`--remove-api`、`--clear-all`、`--loopback-probe`、`--capabilities`、`--capabilities-line-mode`、`--unified-keyboard-temporary-probe`、`--unified-keyboard-save-profile` 和经统一 `/api` dispatch 的临时配置/W4 loopback Chat/继续菜单；本轮重新实走双 API 保存/Down-Enter 职责选择、模型目录/单次合成 Chat，以及统一入口默认键盘 TUI profile 保存。精确命令、场景行为和验证边界见[当前 API 复验](development.md#2026-11-24-windows-api-w0w4-当前工作树复验)与[统一 CLI 检查点](handoffs/2026-11-22-unified-cli.md)。
+- `已验证` Windows 临时配置也已通过业务翻译闭环：统一 `/api` 配置后不保存 profile，工作流子进程仍消费会话内 Chat/embedding 配置，完成四个合成翻译 Chat 阶段及一次 embedding，停在 `review_pending` 并写入隔离 TM；没有发布。见[开发记录](development.md#2026-11-24-windows-临时-api-配置到翻译-tty-闭环)。
+- `已验证` saved-profile TTY 缺口已补齐：统一 `/api` 将 schema v6 profile 和 synthetic Key 保存到隔离位置，profile/Chat/embedding Key 回读成功，再通过统一 CLI 完成四个 Chat 阶段及一次 embedding；运行停在 `review_pending`、更新隔离 TM、未发布，Credential Manager 合成条目与临时目录均清理。详见[完整复验记录](development.md#2026-11-24-windows-saved-profile-api-翻译-tty-完整复验)。
+- `已验证` API 池专项为 95 项通过，覆盖新增 API 来源字段收集和凭据样式拒绝；Windows 新增 API TTY 在来源元数据校验变更后重跑通过。临时 API 翻译 TTY 最新复验也已通过：会话内 API 配置不落盘，实际执行 4 个 loopback Chat 阶段和 1 个 embedding，停在 `review_pending`、更新隔离 TM 且未发布；审核/计划输入由 harness 生成的 synthetic fixture 提供，不代表人工语义审核。此前未完成的重跑记录已由本次成功复验取代，详见[开发记录](development.md#2026-11-24-windows-api-到翻译-synthetic-tty-复验)。
+- `已验证` Windows 原生 Credential Manager 两项 synthetic round-trip 通过：随机 target 清理、profile 内不含明文 Key，见[开发记录](development.md#2026-11-24-windows-api-到翻译-synthetic-tty-复验)。未枚举已有凭据。
+- `已验证` 最新 Windows TTY 新增 API 场景通过：为新 API 显式登记来源（本次合成数据选择 `unknown`）、绑定知识抽取并单独授权最小类别；重新读取 profile 验证来源、职责/grant 与 Key vault 绑定。无探测请求。详见[开发记录](development.md#2026-11-24-windows-已保存-api-新增及来源-tty-验收)。
+- `未验证` 未读取用户 profile/Key、未枚举 Credential Manager、未访问真实 endpoint/Provider；真实服务 W5、Ubuntu TTY、Linux Secret Service 和 hosted CI 尚未验收。合成/loopback 结果不证明真实 Provider 兼容、模型身份/能力、费用或翻译质量。
+- 当前优先级：Windows API 配置本地 W0–W4 已完成。后续复核发现已保存 API 菜单缺少 Embedding binding 管理；现已补齐 Gemini Embedding 2 配置/轮换/停用及 Windows TTY 验收，详见本页顶部当前增量。真实 Provider W5、Ubuntu TTY/Secret Service 仍未完成。metadata M0–M4 synthetic CLI/TUI 成功路径已由页面顶部当前记录覆盖。
+- 下一步：当前仍按 API 配置优先。Windows 本地 W0–W4 已验收；继续 API 范围需配置所有者明确提供获准 endpoint、允许发送的数据类别、合成请求内容和预算上限，以开展 W5 真实服务验收。Ubuntu TTY/Secret Service 另需 Ubuntu/Linux 环境。其他未覆盖的 Windows CLI/TUI 工作流留在总计划后续推进；未获 W5 输入前真实服务保持`未验证`。
+
+- `已验证` 随后的完整非 E2E 复验 `.venv\Scripts\python.exe scripts\run_unit_tests.py`：1165 项运行、9 项跳过、0 失败（127.743 秒，退出码 0）；该结果取代上项的 1160 项历史计数。
+
+## 2026-11-24 Windows CLI 翻译计划审批 TTY
+
+- `已验证` 统一 line-mode CLI 在 Windows 真实 TTY 中，以一话 synthetic 双版本来源实走计划保存、映射审核模板生成和完整 SHA-256 审批回执创建；计划不含正文，回执绑定计划及审核模板摘要。
+- `已验证` CLI/计划领域定向回归 143 项运行、1 项跳过、0 失败；完整执行记录见[开发与验证](development.md#2026-11-24-windows-cli-翻译计划审批-tty)。
+- 审核决定由隔离 harness 填入 synthetic pass，不能替代人读版映射审阅、实际审批者身份或真实试点验收。未读取私有配置/Key，没有 Provider、网络或真实作品调用。
+- 下一步：扩大 Windows TTY 对其他本地只读/审核路径的端到端覆盖；真实来源和 Provider 路径继续受配置所有者授权及预算门禁约束。
+
+## 2026-11-24 P0 本地只读契约复验
+
+- `已验证` 当前 checkout 的 P0/K5 定向组合 185 项运行、1 项跳过、0 失败；覆盖 profile 安全诊断、能力登记、只读知识预算计划、mock 全书候选/审核和 bundle-bound reviewed 发布。命令与测试边界见[开发记录](development.md#2026-11-24-p0-本地只读契约与-k5-合成闭环复验)。
+- `部分实现` P0 的本地机器可验证部分有当前测试证据；真实配置所有者检查仍未完成。该结果不证明 profile 凭据、真实 endpoint/allowlist、model provenance、tokenizer/context 或费用约束正确。
+- `未验证` 未读取用户 profile/Key、未枚举 Credential Manager、未访问真实 Provider；P1 真实候选、P2 真实审核与 reviewed 发布、P3 受控首话试译仍未开始。需要配置所有者在本机核验 P0 外部项后，才可显式进入 Provider 阶段。路线依据见[只读准备与契约复核](audits/2026-11-23-workflow-roadmap-review.md#p0-只读准备与契约复核)。
+
+## 2026-11-24 Windows API 角色候选约束
+
+- `已修复` API 首次配置、添加 API、职责重分配与移除重绑会过滤终审/主职责冲突及已占用备用 API；保存前的 profile 校验仍保留。
+- `已验证` API 池专项 89 项通过；API/CLI/TUI 组合 288 项运行、4 项跳过；整仓非 E2E 1152 项运行、9 项跳过，均 0 失败。详细命令和 W5 未验证边界见[开发记录](development.md#2026-11-24-windows-api-角色候选约束)。
+- `未验证` 未读取用户 profile/Key、未枚举 Credential Manager、未访问真实 endpoint/Provider；Ubuntu TTY、Linux D-Bus Secret Service、hosted CI 与真实服务验收仍待完成。下一断点见[统一 CLI handoff](handoffs/2026-11-22-unified-cli.md#2026-11-24-当前断点windows-api-角色候选约束)。
+
+## 2026-11-24 Windows API W4 loopback TTY 验收
+
+- `已验证` 扩展 Windows API TTY harness 的 `--loopback-probe` 场景，实走已保存 profile 管理菜单、目录查询确认、Down/Enter 选择模型、确认 profile 更新、Chat 请求确认和退出。仅调用本机 `127.0.0.1` mock server；API pool/probe 105 项定向回归及整仓非 E2E 1147 项回归均通过，9 项跳过、0 失败。
+- `已验证` Harness 断言只发生一条 `GET /models` 与一条 `POST /chat/completions`，Key 只作为 Authorization header，Chat 使用选定 model ID、固定 synthetic prompt 和 4-token 输出上限；profile 已更新 model 且无明文 Key，临时 vault 保持 Key。
+- `未验证` 未访问真实 endpoint/Provider、用户 profile、Windows Credential Manager 或公网。结果不证明真实模型身份/能力、费用、服务政策或持续可用。W5 Ubuntu/D-Bus 与真实服务验收保持未完成。
+- 运行方式、命令和边界见[开发与验证](development.md#2026-11-24-windows-api-w4-loopback-probe-tty)；API 全阶段路线见[模型与 API 配置方案](model-provider-configuration-plan.md#2026-11-24-windows-优先-api-配置实施路线与验收断点)。
+
+## 2026-11-24 Windows metadata M0 TTY 验收
+
+- `已验证` 合成两话来源经当前采集、双版本和 verified bundle 实现后，从 Windows 统一键盘 TUI 进入 `metadata-prepare`，创建 create-only source-bound 计划。8 个字段均为 pending；计划不含章节正文，Provider 调用数为 0。Harness 隔离临时 `LOCALAPPDATA`，仅在临时目录写入。
+- `已验证` 本轮 API/CLI/selector/凭据/探测/运行时回归 271 项运行、4 项平台跳过；metadata/bundle/CLI 回归 157 项运行、1 项平台跳过，均 0 失败。命令及入口帮助、编译和差异检查见[开发记录](development.md#2026-11-24-windows-metadata-m0-verified-bundle-tty-smoke)。
+- `未验证` 该结果不是真实项目数据验收；没有执行 metadata Provider、导入、审核、正式发布或 EPUB/Pandoc，也没有接触 API 凭据或真实端点。
+- 实施记录和重跑方式见[开发与验证](development.md#2026-11-24-windows-metadata-m0-verified-bundle-tty-smoke)；该 M0 交互补充不改变 Windows API 向导 W0–W4 已验证、W5 外部/跨平台验收仍未完成的状态。
+
+## 2026-11-24 Windows metadata M1 loopback TTY 验收
+
+- `已验证` `tests/run_windows_metadata_tui_smoke.py --m1-loopback` 在 Windows 键盘 TUI 选择 `metadata-generate`，经只读预算预检和独立外发确认后执行现有生成脚本。合成 M0 计划列出 8 个字段；loopback 收到 1 个 `/v1/chat/completions` 请求并返回完整 field ID 集。候选来源摘要校验通过，状态保持 `review_pending`。
+- `已验证` Profile/capability/tokenizer 均在临时 `LOCALAPPDATA` 和临时目录中；profile 保存走 schema v6 正式校验但 secret writer 为内存桩，Provider 子进程使用 synthetic session env。Harness 断言 Key 未落 profile/candidate、章节正文哨兵未进入请求/candidate、计划字节未改变、仅访问 `127.0.0.1`。
+- `已验证` 本轮整仓非 E2E `.venv\Scripts\python.exe scripts\run_unit_tests.py`：1160 项运行、9 项跳过、0 失败（119.808 秒）；M1 与 M0 的交互命令、详细验证及边界见[开发记录](development.md#2026-11-24-windows-metadata-m1-loopback-tty)。
+- `未验证` loopback 不证明真实 Provider、模型来源/能力/费用、语义质量或跨平台凭据行为。M2 最终审核回执、M3 publish 和 M4 EPUB TTY 路径仍未完成；没有人类审核或正式 artifact 验收。M1 导入与 M2 待审模板只在下一节的 synthetic TTY 验收过。
+
+## 2026-11-24 Windows metadata M1 导入与 M2 待审模板 TTY 验收
+
+- `已验证` `.venv\Scripts\python.exe tests\run_windows_metadata_tui_smoke.py --import-review-template` 经统一 Windows 键盘 TUI 执行 M1 `metadata-import` 与 M2 `metadata-review` prepare：完整 8 字段 synthetic manual input 被导入为 `review_pending` 候选，再由当前来源核验生成绑定计划/候选的待审模板。
+- `已验证` 候选与模板的生产 verifier 通过；8 个字段覆盖完整，模板检查全为 `pending`，没有 reviewer 或审核时间。source plan 与输入逐字节不变，章节正文未进入输入/候选/模板；临时 API profile 和 capability registry 均未创建，导入声明 0 Provider calls。
+- `已验证` metadata/bundle/CLI 定向回归 157 项运行、1 项跳过、0 失败；整仓非 E2E 回归 1160 项运行、9 项跳过、0 失败。重跑命令、隔离方式和限制见[开发记录](development.md#2026-11-24-windows-metadata-m1-import-与-m2-pending-review-template-tty)。
+- `未验证` 不代表译文语义、人类审核或批准。M2 finalize/receipt、M3 publish 和 M4 EPUB TTY、真实项目数据/Provider、Notion/Pandoc 尚未执行。
+
+## 2026-11-24 Windows metadata pending finalize/publish refusal TTY
+
+- `已验证` `.venv\Scripts\python.exe tests\run_windows_metadata_tui_smoke.py --pending-finalize-refusal` 实走导入、创建 all-pending 模板、finalize 尝试和 publish 尝试。两项拒绝均由 harness 检查子进程 stderr 确认；没有 review receipt 或 Metadata artifact，模板原字节保持不变。
+- `已验证` 本地键盘 TUI 命令退出码 0；合成输入、项目、profile 根均隔离于临时目录，无 Provider 请求或凭据读取。该证据覆盖拒绝边界，不覆盖成功 finalize/publish。
+- `未验证` 逐字段真实人工审核、有效 receipt 后的成功发布、M4 EPUB candidate/consumer、真实项目数据与 Provider 仍未验收。
+
+## 2026-11-24 Windows metadata M4 missing-artifact refusal TTY
+
+- `已验证` Windows 键盘 TTY 经统一入口导入 synthetic manual translation、创建 pending review template，再尝试构建 metadata EPUB candidate；缺少 approved artifact 时以 `FileNotFoundError` 拒绝。
+- `已验证` Harness 断言没有 approved artifact、EPUB 输出或 overlay 临时目录，且 EPUB 输入 catalog 字节不变。缺失 artifact 在 Pandoc 之前读取失败，因此本场景未调用 Pandoc。
+- `已验证` 定向 metadata/bundle/CLI 回归 157 项运行、1 项跳过、0 失败；harness 编译和 `--help` 通过。上一次成功 Windows TTY 命令及本轮被中断的重复复跑均记于[开发记录](development.md#2026-11-24-windows-metadata-m4-missing-artifact-refusal-tty)。
+- `未验证` 此项只覆盖 M4 失败拒绝分支；有效人工审核与 approved artifact 后的成功 EPUB build/consumer、真实项目数据、真实 Provider 和 Pandoc 集成仍未验收。
+
+## 2026-11-24 Windows API 配置生命周期与端到端复验
+
+- 基线：分支 `codex/translation-workflow-audit-20261117`、HEAD `634e83b76cc4e04db19f3a0590cbcaca5a9e7749`、ahead origin 2；工作树保留既有未提交代码、文档及测试，未暂存、提交、回滚或清理。受保护 freshness JSON 未读取或修改。
+- `已实现` 统一 CLI `/api-capabilities` 现在将显式 `--line-mode` 传入子进程；`configure_api_pool.py --manage-capabilities --line-mode` 接受该模式并强制编号选择，避免父级选择行模式后子进程重新打开键盘 TUI。向导 `--help` 已列出此组合。
+- `已验证` Windows TTY 隔离 smoke 七个场景全部通过：`--new-profile` 双 API 首次配置与 Down/Enter 职责选择；`--migrate-v5` 显式升至 v6、版本化备份逐字节不变；`--endpoint-edit` 新接收端授权、Key 轮换和来源重置；`--remove-api` 六项职责重绑与旧 Key 清理；`--clear-all` 输入完整 `CLEAR` 后清理 profile/凭据而保留独立能力登记；`--capabilities` 经统一 CLI dispatch 进入键盘 TUI；`--capabilities-line-mode` 进入显式编号模式。两能力场景均登记合成声明并断言 API profile 字节不变。所有场景使用临时 profile 和进程内凭据桩，未读取用户 profile 或访问网络。
+- `已验证` Windows Credential Manager 两项集成测试通过：随机 synthetic target 写入/读取/删除，以及临时 profile 凭据引用 round-trip。测试使用合成值并在 `finally` 清理，没有枚举现存条目。
+- `已验证` API/CLI/TUI 定向组合（包含 line-mode dispatch 和帮助文本回归）`.venv\Scripts\python.exe -m unittest tests.test_api_pool tests.test_api_pool_probe tests.test_api_pool_runtime tests.test_api_pool_diagnostics tests.test_credential_store tests.test_model_capability_store tests.test_model_capability_ui tests.test_translator_cli tests.test_interactive_selector tests.test_cli_pty tests.test_knowledge_ai_review -q`：283 项运行、4 项跳过、0 失败。整仓非 E2E `.venv\Scripts\python.exe scripts\run_unit_tests.py`：1147 项运行、9 项跳过、0 失败（123.150 秒）。
+- `已验证` `.venv\Scripts\python.exe tests\run_tests.py`：本地 mock E2E 7 项通过、退出码 0（508.836 秒），执行早于此次 `/api-capabilities` 行模式透传修复。runner 输出的 safety-filter 和段落错配失败属于负向 fixture；未连接真实 Provider。
+- `已验证` 最新修改相关 Python `py_compile`、`git diff --check` 通过；能力登记 TTY smoke 检查临时 profile 字节不变、能力登记字段有效且无 credential reference/key material。
+- `未验证` 未读取用户 profile/Key、未枚举 Credential Manager、未访问真实 endpoint/Provider；Linux D-Bus、Ubuntu TTY、dirty-worktree hosted CI、真实模型能力与翻译质量仍待验收。W0–W4 的 Windows 本地交互/合成路径已验证，不等同于 W5 真实环境验收。
+- 详见[开发验证记录](development.md#2026-11-24-windows-api-配置生命周期与端到端复验)及[Windows API 实施路线](model-provider-configuration-plan.md#2026-11-24-windows-优先-api-配置实施路线与验收断点)。
+
+## 2026-11-24 Windows API 能力登记接入知识审核
+
+- `已实现` `/knowledge-review-plan` 与 `/knowledge-review` 在存在已保存 API profile 时，严格从 `PROOFREAD_MODEL` 解析精确 provider/model/endpoint/protocol 能力登记，自动取得模型、tokenizer、context 和 output limits；调用数、安全余量与消息开销继续由操作者输入。没有 API profile 时保留旧手动声明流程并明确标为未验证；profile 存在但能力登记无效或缺失时失败关闭。
+- `已实现` 子进程只读预检复核能力摘要和 tokenizer SHA。操作者单独确认外发后，执行器在读取 Key 前再次校验 profile registry、tokenizer 与实际 Provider route；路由/登记变化不启动 Provider。能力登记是本地配置声明，不等于 endpoint 或模型实测。
+- `已验证` `.venv\Scripts\python.exe -m unittest tests.test_api_pool_diagnostics tests.test_translator_cli tests.test_knowledge_ai_review -q`：138 项运行、1 项 Windows 能力跳过、0 失败；`.venv\Scripts\python.exe scripts\run_unit_tests.py`：1145 项运行、9 项跳过、0 失败（270.146 秒）。覆盖知识角色与校对角色分流、无 profile 兼容、缺能力失败关闭、preflight/execution 指纹一致及 route mismatch 时不读取 Key。本增量未运行 mock E2E。
+- `未验证` 未读取或迁移真实 profile/Key、未枚举 Credential Manager、未访问真实 endpoint/Provider；未在 Windows TTY 手动操作知识审核，因为这里只改变已有命令的非秘密能力解析与固定 argv。真实 Provider、模型能力声明、Linux/D-Bus 与端到端翻译仍未验收。
+- 详情见[开发与验证](development.md#2026-11-24-windows-api-能力登记绑定知识审核)及[统一 CLI/TUI 计划](unified-interactive-cli-plan.md#已登记模型能力与-provider-运行时连接)。
+
+## 2026-11-24 Windows API 凭据与 endpoint 授权时序
+
+- `已验证` Windows API/CLI 组合最新复测 254 项运行、3 项跳过、0 失败（26.698 秒）；整仓非 E2E 单测 1139 项运行、9 项跳过、0 失败（212.396 秒）。mock E2E 7 项通过（421.346 秒，退出码 0），执行时间早于最后增加的 metadata `overseas` selector gate；pipeline 未因此变更。API 池清理 TTY smoke、编译、API 向导帮助和 `git diff --check` 通过。
+- 当前阶段判定：W0–W4 的 Windows 本地配置/交互路径有代码、合成测试和隔离 TTY 证据；W5 的 Ubuntu/D-Bus、hosted CI、真实 profile/Provider 仍未验收。具体交付、阶段标准与风险见[Windows 优先 API 路线](model-provider-configuration-plan.md#2026-11-24-windows-优先-api-配置实施路线与验收断点)。
+- `已实现` 首次 API 配置完成职责 grant 和可选 embedding 配置后才读取生成 API Key；拒绝 grant 时不读取 Key。
+- `已实现` 已保存 API 的 Base URL 变更按新接收端重新确认其当前路由所需类别，并要求新 Key 或明确授权复用旧 Key。拒绝任一步骤均不保存；endpoint/model 变更将来源标记重置为 `unknown`。
+- `已验证` API 池专项 81 项通过；API/CLI 组合 236 项运行、4 项平台能力跳过、0 失败；完整非 E2E 单测 1128 项运行、9 项跳过、0 失败；mock E2E 7 项通过（552.916 秒）。Windows TTY 首次保存从空 profile 配置两个 API，并以 Down/Enter 将 `INITIAL_MODEL` 绑定到 secondary；两项 grant 和两条 Key 均持久化后回读通过。既有 endpoint 更新 TTY 也通过授权、Key 轮换、保存和来源重置检查。此次 harness 增量 `py_compile` 通过。
+- `已验证` Windows TTY 另以 synthetic v5 profile 实走显式 v6 升级：版本化备份逐字节保留旧 profile，v6 活动 profile 与备份均可通过内存 vault 读取 synthetic Key；相关 102 项 API 配置回归通过。详见[开发记录](development.md#2026-11-24-windows-api-v5-to-v6-profile-migration-tty)。
+- `已验证` Windows API 管理 TTY 另实走移除 `main` 并把六项职责重绑到 `secondary`；新增 grant 确认、profile 回读及移除 Key 清理均通过。API/探测定向回归 102 项通过（17.795 秒）；使用临时 profile 和内存凭据桩，未访问 Credential Manager 或网络。详见[开发记录](development.md#2026-11-24-windows-api-移除与职责重绑-tty)。
+- `已实现` 已保存 API 池管理菜单可清除整个向导管理的 profile、迁移备份及引用凭据；需要输入完整 `CLEAR`，取消不变，清理失败保留可重试的 pending 记录，成功后退出配置会话。非秘密模型能力 sibling registry 保留。
+- `已验证` Windows TTY 清空 smoke 从临时双 API profile 清除 profile 和两条内存 synthetic Key，并断言能力 registry 字节不变；API 池专项 83 项通过，API/CLI 组合回归 238 项运行/4 项平台跳过，完整非 E2E 单测 1130 项运行/9 项平台跳过，均 0 失败。本轮未重跑 mock E2E，未访问 Credential Manager 或 Provider。详见[开发记录](development.md#2026-11-24-windows-api-池清空-tty)。
+- 未读取、迁移用户 profile/Key，也未枚举 Credential Manager；未访问真实 endpoint/Provider。Ubuntu/Linux 密钥服务、hosted CI 和真实 Provider 仍待验收。
+- 细节见[开发记录](development.md#2026-11-24-windows-api-凭据读取时序与-endpoint-更新授权)与[API 配置方案](model-provider-configuration-plan.md#2026-11-24-windows-api-接收端点变更与-key-授权)。
+
+## 2026-11-24 元数据 M0–M4 统一 CLI 接入
+
+- `已实现` 统一入口现提供 metadata prepare/generate/import/review/publish/EPUB candidate 六个命令，复用现有本地脚本与 `Workflow/Plans`、`Metadata/` 路径契约；没有新建 Notion 或 Web UI 接口。
+- `已实现` Provider 生成需选择活动、model origin 明确登记为 `overseas`、获得 `source_text` grant 且 endpoint/model/protocol/tokenizer/capability 精确匹配的 API；其他来源在预算预检前隐藏/阻断，不读取凭据。先作只读预算预检并核验报告与操作者输入的调用/费用上限，单独确认后复查 route/capability，再经保存 profile 运行时装载；路由错配或未知执行结果不会自动重发。
+- `已验证` `.venv\Scripts\python.exe -m unittest tests.test_translator_cli tests.test_api_pool_diagnostics tests.test_metadata_translation -q`：161 项运行、1 项平台跳过、0 失败。覆盖命令参数适配、审核/发布上下文、EPUB 限额、预算报告错配阻断、来源分类 gate 和 route 变更阻断。
+- `未验证` 本轮未对真实 metadata bundle/artifact 执行端到端导入/审核/EPUB，也未调用 Provider、Notion 或 Pandoc。全量单测和 mock E2E 通过不等于真实 metadata 路径验收。当前菜单共 39 个业务动作，含 6 个 metadata 命令，完整入口清单见[统一 CLI 计划](unified-interactive-cli-plan.md#当前菜单动作)。
+
+## 2026-11-24 Windows API 职责重分配
+
+- `已实现` 已保存 API 池管理可直接重分配六项职责、可选终审与备用 API，不必新增或删除 API；保存前重新汇总数据授权并确认新增 grant，冲突或取消不改 profile。
+- `已验证` API 池专项 79 项通过；API/CLI 组合 234 项运行、4 项平台能力跳过、0 失败；完整非 E2E 单测 1126 项运行、9 项跳过、0 失败；本机 mock E2E 7 项通过（216.292 秒）。另用 `tests/run_windows_api_pool_tui_smoke.py` 在真实 Windows 交互 TTY 中以方向键完成重分配、授权、保存和 profile 重载检查。
+- 未读取用户 profile/Key，也未枚举已有 Credential Manager 条目；API 池模块的两个既有 Windows 凭据测试仅操作随机合成 target 并清理。未访问真实 Provider。Ubuntu PTY、真实 Linux Secret Service 和真实 endpoint 仍待验收。
+- 细节见[开发记录](development.md#2026-11-24-windows-api-职责重分配入口)。
+
+## 2026-11-23 Windows API 配置完整本地回归
+
+- `已验证` 当前 Windows 工作树 API/CLI 定向回归 199 项运行、4 项平台能力跳过、0 失败（13.182 秒）；完整非 E2E 回归 1117 项运行、9 项平台能力跳过、0 失败（123.921 秒）；本地 mock E2E 7 项通过（212.593 秒，退出码 0）。
+- 默认键盘 TUI PTY 已实走 API 配置、双 API 角色列表 Down/Enter 选择、W4 默认不联网、拒绝保存和菜单续会话；隔离 LOCALAPPDATA 没有 profile/能力登记。详细命令与边界见[当前开发验证记录](development.md#2026-11-23-windows-api-配置完整本地回归复验)。
+- `未验证` 未读取或迁移本机 profile/凭据，未接入真实 endpoint 或 Provider。真实模型能力/费用、Ubuntu TUI、Linux Secret Service 和真实业务质量仍未验收。
+
+## 2026-11-23 Windows 默认键盘 TUI API 向导 smoke
+
+- `已验证` Windows 默认 `run_translator.py` 键盘 TUI 可从主菜单进入 API 向导，录入合成配置、完成六项职责映射、选择可选终审/备用 API、完成授权确认，并从 W4 默认不联网项继续到工作流菜单。第二个隔离 PTY 配置两个合成 API 后，在职责列表用 Down/Enter 选择第二项。两次均拒绝保存，隔离 LOCALAPPDATA 中没有 profile 或能力登记文件。
+- 本次人工按键覆盖 Down/Enter；筛选、Home/End 和 Esc 仍由 selector 自动测试覆盖。没有 instrument 网络流量；使用未监听 loopback URL 并选择默认不联网选项，未读取本机 profile、Key 或 Credential Manager，未访问真实 Provider。
+- 具体步骤与边界见[开发记录](development.md#2026-11-23-windows-默认键盘-tui-api-向导实跑)。API 专项回归仍为 91 项通过、完整单测为 1117 项运行且 9 项平台能力跳过；这些是此前工作树验证结果，本次 TUI smoke 未重跑自动测试。
+
+## 2026-11-23 Windows API 向导离线回退复验
+
+- 当前基线：分支 `codex/translation-workflow-audit-20261117`、HEAD `634e83b76cc4e04db19f3a0590cbcaca5a9e7749` 加 dirty worktree；相关实现和验证属于当前未提交工作树。保留既有修改，未暂存、提交、回滚或清理；受保护 freshness JSON 未读取或修改。
+- `已实现` W4 目录请求因 endpoint HTTP 授权拒绝、请求失败或无模型项返回时，可继续离线手动输入 model ID；取消保持配置不变。首次配置、已保存 API 新增/编辑及目录选择均将 model ID 限制为 1–256 字符且无首尾空格。校验仅约束交互输入，不改变既有 profile schema/迁移。
+- `已验证` API 向导定向回归 91 项通过；完整 `.venv\Scripts\python.exe scripts\run_unit_tests.py` 为 1117 项运行、9 项平台能力跳过、0 失败。loopback mock E2E 最近一次 7 项通过；此后仅增加测试/文档，未重跑 E2E，生产代码未改变。细节见[开发记录](development.md#2026-11-23-windows-api-向导离线模型-id-回退与长度校验)。
+- `已验证` Windows line-mode PTY 从统一 CLI 进入 `/api`，请求隔离的未监听 loopback endpoint 后走手动 model ID 回退，确认应用到当前会话并进入工作流菜单；拒绝保存后隔离 LOCALAPPDATA 中无 profile/registry 文件。未触碰 Credential Manager。
+- `未验证` 未访问真实 endpoint、模型目录或 Provider，未读取用户 profile/Key。真实模型 ID、身份、能力和费用仍未知；Ubuntu PTY、真实 D-Bus Secret Service 与 dirty worktree hosted CI 未验收。
+
+## 2026-11-23 Windows API profile 子进程集成与 W4 检查
+
+- 当前基线：分支 `codex/translation-workflow-audit-20261117`、HEAD `634e83b76cc4e04db19f3a0590cbcaca5a9e7749` 加 dirty worktree；本增量补充首次 API 配置的 W4 loopback 闭环测试及状态文档。未暂存、提交、回滚或清理；受保护 freshness JSON 未读取或修改。
+- `已实现` API 向导 W4 现在提供显式、分离的 `GET /models` 目录查询与单次 synthetic Chat 检查。新配置页默认继续、不联网；保存配置仍不联网。目录最多展示 200 个模型项，获取时间仅在本次终端显示。目录模型须再次确认才写入；沿用现有 profile digest/vault 替换，保留 Key、职责和 grants，model 来源变为 `unknown`。
+- `已实现` synthetic Chat 请求最多 1 MiB 响应、10 秒超时、固定合成文本与 4 token 输出上限；API Key 含 ASCII C0/DEL 控制字符时请求前拒绝；拒绝重定向，不做 retry/fallback，错误信息不含响应正文或 Key。每次联网前显示 scheme/host/port、模型、固定文本和潜在费用并显式确认；公网 HTTP 再进行逐 endpoint 确认。
+- `已验证` 首次 API 配置菜单与已保存 API 管理菜单的模型目录/连接检查均有 loopback 集成覆盖；首次配置路径验证 model ID 只更新内存 settings，并以该 ID 单次发送固定 synthetic Chat，不输出 Key 或响应正文。保存 API profile 到统一 CLI Provider 子进程的集成测试也通过：临时 profile/vault 验证旧 route 被替换、Key 只入活动子进程环境、父环境稳定且无明文 Key 输出。API/profile/凭据/CLI/selector/PTY/runtime/诊断定向回归 219 项运行、4 项平台能力跳过、0 失败；完整 `.venv\Scripts\python.exe scripts\run_unit_tests.py` 为 1111 项运行、9 项跳过、0 失败（120.292 秒）。Windows Credential Manager 临时 profile 往返 1 项通过，使用随机合成凭据并由测试清理，未读取其他用户凭据。最近一次 loopback mock E2E 为 7 项通过（212.884 秒，退出码 0），早于本次测试文件增量；负向 fixture 的 content-filter/段落错配 traceback 是预期输出。Windows line-mode PTY 到达 W4 菜单并选择继续，在隔离 LOCALAPPDATA 下未联网、未保存、进程退出码 0。
+- `未验证` 未访问任何真实 Provider、未查询真实模型目录/连接真实 API；目录/探测结果不持久化。Ubuntu PTY、真实 Linux Secret Service、当前 dirty worktree hosted CI 与真实业务质量仍待验收。详见[开发记录](development.md#2026-11-23-windows-api-w4-模型目录与合成连接测试)和[API 配置计划](model-provider-configuration-plan.md#2026-11-23-api-向导实施状态)。
+
+## 2026-11-23 Windows API 向导会话与凭据时序
+
+- 当前基线：分支 `codex/translation-workflow-audit-20261117`、HEAD `634e83b76cc4e04db19f3a0590cbcaca5a9e7749` 加 dirty worktree。改动属于当前工作树，不归属 HEAD；未暂存、提交或回滚。受保护 freshness JSON 只从 Git 状态确认存在，未读取或修改。
+- `已实现` `/api` 启动现有 API 向导子进程，并保留独立脚本入口。临时未保存设置在明确选择继续后只激活于隔离向导进程，后续业务脚本通过固定 argv 子进程接收配置环境；内部 session 标记会在启动业务脚本前剔除。
+- `已修复` 对已保存 profile，选择直接继续工作流时不在菜单前读取 profile/Key；只检查 profile 路径。Provider 动作仍在本地预检及用户最终确认后加载凭据。选择“管理已保存 API 池”才进入原有 profile 加载、迁移和维护路径。
+- `已修复` 实际 TTY 检查发现 `--line-mode` 在可用 TTY 上没有覆盖 `prompt_toolkit` selectors；共享 line-mode 上下文现用于统一 CLI 会话和 API 向导子进程，编号选择覆盖整个流程。
+- `已验证` API/session/凭据/CLI/selector/PTY 定向回归 164 项运行、2 项平台能力跳过、0 失败；完整 `.venv\Scripts\python.exe scripts\run_unit_tests.py`：1093 项运行、9 项 Windows 平台能力跳过、0 失败（109.552 秒）。loopback mock E2E 最近一次为 selector 修复前的 7 项通过，本轮未重跑。相关 `py_compile` 和 `git diff --check` 通过。
+- `已验证` Windows PTY 执行 `.venv\Scripts\python.exe run_translator.py --line-mode`，从编号菜单进入 `/api`，录入 synthetic API 并编号分配职责、确认合成类别授权、拒绝保存后继续到工作流菜单，最后 `/quit` 退出。使用临时 `LOCALAPPDATA`；profile 和 capability registry 均未创建，未运行 Provider 操作。
+- `未验证` 未读取本机 profile/Key/Credential Manager，也没有连接真实 Provider。先前预填 stdin EOF 探测不作为 TTY 证据，已由本次 PTY 验证临时会话路径；Ubuntu/D-Bus、dirty worktree hosted CI 和真实服务仍未验收。
+
+## 2026-11-23 Windows API D4 预算预检接入
+
+- 当前源码基线：分支 `codex/translation-workflow-audit-20261117`、HEAD `634e83b76cc4e04db19f3a0590cbcaca5a9e7749` 加 dirty worktree。本增量未暂存、提交、回滚或清理；受保护 freshness JSON 未读取或修改。
+- `已实现` `/knowledge-plan` 与 `/knowledge-generate` 在存在已保存向导 profile 时，按有效 `KNOWLEDGE_MODEL` 精确使用 D1 registry；profile 没有知识职责时按当前运行时行为回退到 `PROOFREAD_MODEL`。缺 registry、route/model/endpoint/protocol 错配、tokenizer 失效或 limits 不完整均停止；不允许改走手工声明。无保存 profile 时兼容现有环境变量/手工预检，但输出明确标记为未验证。
+- `已实现` 预检不读取 Credential Manager 或联网。能力记录只自动提供 model、tokenizer/hash、context/output；调用数、字符量、安全余量和消息开销仍由操作者每次指定。实际生成须在最终确认后复核 registry，再载入 profile 凭据；执行子进程取凭据前及每个 bounded 请求写 intent 前均复核 route/capability digest，失配不发送且不会留下错误的 `sent_unknown` intent。
+- `已验证` Windows 定向回归 `.venv\Scripts\python.exe -m unittest tests.test_api_pool_diagnostics tests.test_knowledge_extraction_execution tests.test_knowledge_extraction_plan tests.test_knowledge_extraction_unit tests.test_translator_cli -q`：170 项运行、1 项平台能力跳过、0 失败。完整单测 1085 项运行、9 项平台能力跳过、0 失败（108.891 秒）；loopback mock E2E 7 项通过（212.800 秒）；相关 Python `py_compile` 与 `git diff --check` 通过。详见[开发记录](development.md#2026-11-23-windows-api-d4-预算预检绑定)。
+- `未验证` 未读取或迁移用户私有 profile、Credential Manager 或 Key，未访问真实 endpoint；registry 来源、模型身份、真实 tokenizer/context 能力、费用及 Provider 兼容性仍未认证。D5 在线目录/合成验证须单独显式选择；真实 Linux Secret Service、Ubuntu TUI 与 dirty worktree hosted CI 未验收。
+
+## 2026-11-23 API 配置优先阶段复验（Windows）
+
+- 当前源码基线为分支 `codex/translation-workflow-audit-20261117`、HEAD `634e83b76cc4e04db19f3a0590cbcaca5a9e7749` 加未提交工作树；API 向导实现与测试均在工作树中，验证结果不归属 HEAD 提交。未暂存、提交或回滚；受保护 freshness JSON 未读取或修改。
+- `已实现` API 配置核心 W0–W3、D0/D1/D2：`/api` 使用现有 profile 向导；新建 API 输入名称、Base URL、模型 ID 和隐藏 Key；唯一可用生成协议自动采用 `openai-compatible-chat`；职责、终审、备用项用方向键选择；schema v6 升级显式兼容 v1–v5。Windows Key 保存在 Credential Manager，保存不触发网络请求。`/api-diagnose` 只读检查 profile 结构、路由和授权摘要。`/api-capabilities` 独立解析已验证的非秘密 route 元数据，将 tokenizer/hash、context/output limits 和配置者证据声明写入 profile 旁注册表，不读取凭据、不联网、不修改 profile/grants。
+- `已验证` Windows 定向 API/凭据/CLI/selector/PTY/runtime/诊断/能力登记回归 202 项运行、4 项平台能力跳过、0 失败。完整非 E2E 单测 1070 项运行、9 项平台能力跳过、0 失败（119.399 秒）；变更文件 `compileall`、`pip check` 和 `git diff --check` 通过，334 个本地 Markdown 链接目标存在。loopback mock E2E 最近一次结果为 7 项通过，但本轮未重跑。隔离 LOCALAPPDATA 合成 profile 的真实能力登记子进程通过，profile 字节不变；统一 CLI 固定 argv 接线及 Credential Manager 未访问断言通过。详细命令与范围见[开发记录](development.md)。
+- `部分实现` D3 对应的 v1–v5 显式迁移已有合成覆盖，但未核验或迁移用户私有 profile。D4 registry 与知识预算预检的本地接线现已实现，具体验收见本页顶部。Ubuntu TUI、真实 Linux Secret Service 和当前 hosted CI 未验收。`未验证` 未读或迁移用户私有 profile/凭据，也未访问真实 Provider；真实模型身份、endpoint、授权、context 和费用仍需配置所有者/渠道证据。
+
+## 2026-11-23 Windows Provider profile 运行时接线
+
+- `已实现` 新增 `api_pool_runtime.py`，将已保存 API profile 转为单次 Provider 子进程环境；Key 只从系统凭据库取回并通过子进程 `env` 传递，不写入父进程环境或输出。
+- `已实现` `/translation-run`、`/translation-ai-review`、`/knowledge-generate`、`/knowledge-review`、`/tm-embedding-candidate` 仅在用户确认 Provider 外发后加载 profile。知识/翻译只读预检以及本地和只读菜单动作不读取 profile 凭据；无保存 profile 时继续使用现有环境配置。
+- `已实现` 公网 HTTP profile 每次 Provider 操作按 endpoint 重新请求 `yes`；拒绝、EOF、中断、profile 校验或系统凭据读取失败均停止执行，不启动 Provider 子进程。父 CLI 环境保持不变。
+- `已验证` `.venv\Scripts\python.exe -m unittest tests.test_api_pool_runtime tests.test_api_pool tests.test_translator_cli -q`：148 项运行、1 项平台能力跳过、0 失败。完整 `.venv\Scripts\python.exe scripts\run_unit_tests.py`：1032 项运行、9 项平台能力跳过、0 失败（114.515 秒）；loopback mock E2E `.venv\Scripts\python.exe tests\run_tests.py`：7 项通过（224.857 秒，退出码 0）。覆盖合成 profile/vault、活跃/fallback 路由和 Key 环境、闲置槽位排除、无 profile、HTTP 拒绝、确认时点、凭据错误失败关闭和输出脱敏。
+- `未验证` 未读取本机 API profile/Credential Manager，未请求真实 endpoint；本记录不证明真实凭据库、Provider 连通性、allowlist、模型兼容或翻译质量。全量回归和 mock E2E 均为合成/loopback 验证，不代表真实 Provider。
+
+## 2026-11-23 Windows CLI/TUI 与 API 向导最新增量
+
+- `已修复` API 向导 Ctrl+C 显示为取消并返回统一菜单；EOF 明确显示输入结束、配置未完成。统一入口不把显式取消显示为普通子进程失败。
+- `已验证` 新增 4 项取消/EOF/session 恢复测试通过；相关 API/凭据/CLI/selector/PTY 回归为 157 项运行、4 项平台能力跳过、0 失败。完整非 E2E 为 1025 项运行、9 项平台能力跳过、0 失败（145.997 秒）；loopback mock E2E 7 项通过（229.018 秒，退出码 0）。`compileall`、`pip check` 与 `git diff --check` 通过。
+- `已验证` Windows TTY 实际启动统一菜单、从 `/api` 子进程在隔离 `LOCALAPPDATA` 下取消并返回菜单；未创建配置或访问本机 profile/凭据。应用 session 的取消后退出码由自动化测试确认是 0；PTY 宿主注入 Ctrl+C 后报告外层会话码 1，不将其单独归因为应用退出码。
+- `未验证` Ubuntu Python 3.14 TUI/PTY、真实 Linux D-Bus Secret Service、dirty worktree hosted CI、真实 Provider/端点及试点作品质量。详细证据见[开发记录](development.md#2026-11-23-windows-api-向导取消状态与完整回归)和[续接检查点](handoffs/2026-11-22-unified-cli.md#2026-11-23-windows-api-向导取消状态与完整回归)。
+
+## 2026-11-23 统一 CLI/TUI 与 API 向导落地
+
+- 基线：分支 `codex/translation-workflow-audit-20261117`，HEAD `634e83b76cc4e04db19f3a0590cbcaca5a9e7749`，本地领先 origin 2 个提交。开工时工作区已有 API 池、pipeline、CLI 和文档修改；本任务保留并在其上增量实施。受保护未跟踪 `downstream_freshness_ai_index_refreshed_2026-11-17.json` 未读取或修改；本轮未暂存、提交或回滚。
+- `已实现` `run_translator.py` 统一入口现提供方向键 TUI、slash 命令和行模式回退。已接入来源采集/本地导入、来源核验、翻译计划预览/保存/审批、经审批的 Provider 翻译、译文 AI 审核/有限返工/发布、人工审核与单话/批量发布、知识预算/候选生成/证据审核/人工批准发布、TM 核验/嵌入候选/人工审核发布及 EPUB candidate。写动作由固定 argv、`shell=False`、操作摘要和显式确认驱动；Provider 外发在只读预检后另行确认。
+- `已实现` API 配置向导 profile schema v6 将生成协议限制为已落地的 `openai-compatible-chat`；v1–v5 需显式迁移。职责绑定使用共享键盘选择器，向导提供 API 项新增/编辑/移除、职责重绑、Key 轮换、来源证据登记/清除和最小必要授权摘要。新建模型默认 `unknown`，独立来源维护按配置者提供的证据更新，不按别名或 endpoint 推断。Windows 使用 Credential Manager，Linux 使用 Secret Service；profile 分别位于 LOCALAPPDATA 与 XDG_CONFIG_HOME（默认 `~/.config`），均不明文保存 Key。保存配置不自动查询目录或连接端点。公网 HTTP 继续要求逐 endpoint、仅当前进程授权。
+- `已修复` profile 替换/保存回滚无法删除旧引用时，会原子记录不含 Key 的凭据引用；下次进入 API 向导时重试过期项并保护活动 profile 的引用，仍失败则告警但继续使用有效配置。`--clear-all` 也处理这些记录。全量清除中断时通过原子停用 pending profile 保存恢复点，并连同版本化备份幂等续清。配置父目录不存在时维持无配置返回，恢复只匹配专用文件名并跳过符号链接。
+- `已实现` TM 人工审核/发布现在可接收已验证 AI edition root、edition manifest 和 catalog 索引；通过现有完整索引验证器构造来源映射，再把同一映射用于模板创建与 snapshot 发布核验。未提供 AI edition 时保留原 archive-source 路径。
+- `已验证` `.venv\Scripts\python.exe -m unittest tests.test_api_pool tests.test_credential_store tests.test_translator_cli tests.test_interactive_selector tests.test_cli_pty -q`：153 项运行、4 项平台能力跳过、0 失败。完整 `.venv\Scripts\python.exe scripts\run_unit_tests.py`：1021 项运行、9 项平台能力跳过、0 失败（117.294 秒）；loopback mock E2E `.venv\Scripts\python.exe tests\run_tests.py`：7 项通过、退出码 0（220.903 秒）。变更 Python 文件 `compileall`、`pip check`（`No broken requirements found`）和 `git diff --check` 通过。Windows PTY 中统一菜单到 42×16 窄视口导航、`/api` 子进程隔离保存/激活并返回菜单、selector 选择、取消与终端恢复均有本地实测；Linux PTY 测试在 Windows 按平台跳过。
+- `部分实现` CLI/TUI 与 API 向导已提供 Windows 和 Linux 的 profile/系统凭据适配；Linux profile 私有目录、Secret Service 后端失败关闭、XDG 路径和隔离 profile 保存有回归覆盖。新增 42×16 Linux PTY smoke 由现有 Ubuntu CI 矩阵自动发现，但当前 Windows 上只验证了平台跳过，尚无 Ubuntu 执行结果；真实 D-Bus/密钥环解锁和 dirty worktree hosted CI 仍未验收。当前 WSL 只有停止的 Docker Desktop 发行版，Docker Linux Engine named pipe 不存在；未向该内部发行版安装软件或启动/改动其他发行版。未读取用户 profile/凭据、未访问真实 Provider、未操作真实书籍产物。真实用户 profile 迁移、端点协议/授权和受控书籍试译仍待配置所有者处理。模型目录/连通探测是可选后续工作，不属于当前基础向导交付。
+- 阶段表、文件边界、验收标准和回退条件见[统一交互 CLI/TUI 计划](unified-interactive-cli-plan.md#2026-11-23-clitui-与-api-向导实施状态)；API 向导 W0–W5 状态见[模型/API 配置方案](model-provider-configuration-plan.md#2026-11-23-api-向导实施状态)。验证细节见[最新开发记录](development.md#2026-11-23-api-来源证据管理与完整回归)，续接命令与剩余验收见[当前检查点](handoffs/2026-11-22-unified-cli.md#2026-11-23-api-来源证据与完整回归续接)。
+
+## 2026-11-23 综合路线图复核
+
+本节是本任务继续实施前的路线图审计快照；后续 CLI/API 向导实现及验证见本页上方“统一 CLI/TUI 与 API 向导落地”。
+
+- 复核基线：分支 `codex/translation-workflow-audit-20261117`，HEAD `634e83b`（`feat: add recoverable knowledge workflows and model origin gates`）；相对跟踪分支领先两个提交。跟踪文件无未提交修改；存在未跟踪文件 `downstream_freshness_ai_index_refreshed_2026-11-17.json`，本次未读取、修改或清理。
+- `部分实现` 路线图阶段 0–3 均有代码和合成验证支持的局部交付，但整体验收未完成；阶段 4 仍为`计划`；阶段 5 的本地统一 CLI/TUI 为`部分实现`，不代表所有业务入口、跨平台交互或部署已验收。
+- `部分实现` K5 已有统一 CLI 的预算/来源预检、候选生成和逐证据审核执行入口，以及请求 intent/checkpoint 恢复约束；尚无与当前 bundle 绑定并已发布的 reviewed 全书知识。生成与审核记录中的测试均为本地合成验证，没有对试点作品调用真实 Provider。
+- `计划` 下一步顺序为：配置所有者核验当前模型来源/route/allowlist、匹配 tokenizer/context 与预算；执行只读预检；生成候选、完成证据审核及待决项处理；发布当前 bundle 绑定的 reviewed 全书知识；此前置满足后再进行受控首话真实试译。
+- `未验证` 在该路线图审计快照形成时，HEAD `634e83b` 未重新运行测试；其后本任务已在同一 HEAD 上运行全量回归和 loopback mock E2E，结果见本页上方及[最新开发记录](development.md#2026-11-23-api-来源证据管理与完整回归)。真实 Provider 可用性、实际翻译质量及产品部署状态仍未验证。
+- 完整差距、方案取舍和阶段验收见[2026-11-23 综合路线图审计](audits/2026-11-23-workflow-roadmap-review.md)。历史验证细节继续由[开发与验证](development.md)维护；本节不把历史结果扩大为当前验收。
+
 ## 2026-11-23 R6 模型来源绑定与策略解析复验
 
 - `已修复` 高暴露来源声明按实际 provider/model 组合绑定，不能由共享 provider ID 跨模型继承；direct registry、embedding 和 API pool 配置均对重复 JSON 键或无效组合失败关闭。Provider policy 键支持点号；字符串策略 JSON 的重复 provider 键及任何未知数据类别都被拒绝，包括 loopback 请求。Policy 键可表示 direct provider 名称，不与 API 池槽位标识共用完整格式约束。
@@ -23,7 +728,13 @@
 - `已实现` 审核沿用当前 `PROOFREAD_MODEL` route 与 `source_text`/`book_knowledge` 授权门禁，保留 route 的 HTTP opt-in，SDK 自动重试关闭。每 run 使用跨进程锁；每批调用前 create-only 写 intent，只有经过结构、证据引用和 token budget 校验的响应才成为 request-bound checkpoint。未知结果不自动重发；报告不自动发布 reviewed 知识，并保留 `independent_reviewer_established=false`。
 - `已验证` 定向 unittest `.venv\Scripts\python.exe -m unittest tests.test_knowledge_ai_review tests.test_knowledge_extraction_execution tests.test_translator_cli -q`：69 项运行、1 项 Windows 能力跳过、0 失败。覆盖 executor route/model/path 绑定、SDK `max_retries=0`、锁、checkpoint/intent 恢复及 CLI 双确认/取消。
 - `已验证` 标准完整非 E2E `.venv\Scripts\python.exe scripts\run_unit_tests.py`：965 项运行、6 项 Windows 能力跳过、0 失败（355.247 秒）。本次相关源码/测试 `py_compile`、`review_knowledge_candidates.py --help`、`run_translator.py --help` 通过；没有真实 Provider 调用、真实候选审核或私有配置读取。
-- `部分实现` 没有人工裁决未知 intent 的 CLI；Provider 侧状态须先由配置/运行负责人核对。真实 route/allowlist、匹配 tokenizer/context、调用与费用预算仍未核验；报告不证明 reviewer 独立、候选完整或知识语义正确，reviewed glossary/summary 发布及受控首话试译未完成。
+- `部分实现` 没有人工裁决未知 intent 的 CLI；Provider 侧状态须先由配置/运行负责人核对。真实 route/allowlist、匹配 tokenizer/context、调用与费用预算仍未核验；报告不证明 reviewer 独立、候选完整或知识语义正确。真实试点审核/发布及受控首话试译未完成。
+
+## 2026-11-23 K5 本地候选到 reviewed 发布合成验证
+
+- `已验证` `tests.test_book_bundles.BookBundleTests.test_verified_bundle_knowledge_generation_review_and_publication` 将双版本 bundle、mock 候选抽取、mock 证据审核、独立人类回执及 glossary/summary 发布串成临时目录端到端路径；发布门禁重验当前 full-book bundle 和 AI 来源映射。
+- `已验证` K5 定向回归 178 项运行、1 项平台能力跳过、0 失败；随后全量回归 1003 项运行、6 项平台能力跳过、0 失败。合成回执不代表真实人工语义审核，AI 报告不认证 reviewer 或候选完整性。
+- `部分实现` 该路径没有使用当前试点候选、用户配置或真实服务。真实 route/allowlist、tokenizer/context/费用核验、未知 intent 人工处置、真实 reviewed 知识及受控首话仍待完成。详情见[开发记录](development.md#2026-11-23-k5-全书知识合成闭环)。
 
 ## 2026-11-23 R6 类别收紧续验
 
@@ -83,7 +794,7 @@
 - `部分实现` 该快照时阶段 0–3 均有局部实现但未整体验收，阶段 4–5 当时为`计划`。当前阶段状态见[路线图进度快照](roadmap.md#进度快照)；来源采集、版本化双版本、知识候选、翻译草稿及审核发布等局部能力，不代表完整端到端流程已通过。
 - `部分实现` 该只读快照中的统一入口 `run_translator.py` 已接入 API 向导、本地 profile 存在性检查、来源 manifest/AI/人读版只读校验、K5 全书知识预算预检、帮助和退出；知识候选与审核、翻译、审阅发布、TM/EPUB 表单和动作在该快照时仍未接入，跨平台与完整 TUI 验收未通过。后续新增的菜单动作与会话路径上下文见本页顶部续接节。来源校验不会联网或写文件；知识预算预检仅在用户明确输入所有路径/预算并确认后读取本地 AI bundle，不读取凭据、不调用 Provider、不写候选。详见[统一 CLI 计划](unified-interactive-cli-plan.md#2026-11-22-首批入口实施记录)。
 - `部分实现` K5 当前已完成 88 话映射、来源 lineage、AI/人读字节与 profile 的结构审阅并有匹配回执；但没有当前 bundle 绑定的 reviewed 全书知识、正式翻译 run 或真实译文。下一步及其前置条件见本页[K5 输入复核](#2026-11-22-k5-输入复核与当前阻塞)。
-- `部分实现` 元数据 M0 已实现；M1–M4 已有候选执行、人工语义检查、create-only 批准 artifact 和 EPUB 标题消费等局部实现及合成验证。没有真实试点元数据译文/批准 artifact；Notion/UI 消费未接入。细节见[元数据翻译基线](#2026-11-22-元数据翻译-m0m4-基线与-m1-执行器)。
+- `部分实现` 元数据 M0 已实现；M1–M4 已有候选执行、人工语义检查、create-only 批准 artifact 和 EPUB 标题消费等局部实现及合成验证；统一 CLI/TUI 的六个命令已接线，但没有真实试点元数据译文/批准 artifact。Notion 与 Web UI 消费未接入。细节见[元数据翻译基线](#2026-11-22-元数据翻译-m0m4-基线与-m1-执行器)和[CLI 接入记录](#2026-11-24-元数据-m0m4-统一-cli-接入)。
 - `未验证` 本次为文档复核，没有运行代码测试、真实 Provider、Notion 或 EPUB 阅读器验收；历史测试结果仍仅适用于各自记录的提交和环境。
 
 ## 2026-11-22 统一 CLI 知识与 TM 审计增量
@@ -330,7 +1041,7 @@
 - `部分实现` 路线图阶段 0–3 均有局部实现，阶段 4 有局部实现但未验收，阶段 5 仍为 `计划`；局部验证不等于阶段完成。当前代码具备版本化采集、双版本及三版合集、全书/单话知识候选及局部人工审核、翻译草稿、逐话审核和可恢复的批量发布；未审核 pipeline 必须显式声明 `compatibility_draft`，项目发布根仍有独立保护。当前工作树另有 OpenAI-compatible API 池向导、Windows Credential Manager 凭据保存、三个既有生成绑定和一次性授权备用路由的部分实现；仅合成验证，未测试真实端点。RAG/对齐共享 Gemini embedding 适配器但仍独立配置，旧 TM 向量尚未重建。入口契约与剩余工作见[兼容入口保护](development.md#2026-11-18-兼容入口正式目录保护)、[模型与 API 配置方案](model-provider-configuration-plan.md#2026-11-20-api-池配置)，整体门禁见[全书到单话工作流](end-to-end-workflow-target.md#当前输入输出与门禁)。
 - `未验证` 本次未重新运行代码测试、采集、真实 Provider 或 Notion；未重新检查试点数据、人工验收正文与映射、模型质量、凭据状态和真实部署。历史的 88/88 公开目录及本地测试仅对其记录的时间、输入与环境有效；公开目录不包含私有或未公开内容。
 - `部分实现` 审核回执绑定版本和内容，但 reviewer/独立性字段未认证；现有人工审核发布不等于 AI 独立终审或有限返工。TM 默认仅检索已配置且来源核验通过的审核快照，未配置时不检索候选；显式兼容开关是例外而非默认。来源更新的快照审计不自动完成全链路失效传播或重建。
-- `部分实现` 正式项目翻译现在在 `Workflow/Runs/<run_id>/StageReports/` 追加不含原文、译文和提示词的阶段哈希轨迹，记录阶段状态、输入/输出摘要、模型标识、失败类型及重复尝试；该文件用于运行审计，不等同于“信、达、雅”独立审核报告、语义评分或终审结论。
+- `部分实现` 截至 2026-11-19 的检查点，正式项目翻译在 `Workflow/Runs/<run_id>/StageReports/` 追加不含原文、译文和提示词的阶段哈希轨迹，记录阶段状态、输入/输出摘要、模型标识、失败类型及重复尝试。2026-11-26 增量另加入有限 D1 状态/请求数/时延/token 观测；这些报告仍不等同于“信、达、雅”独立审核、语义评分、账单或终审结论。
 - 引用会话：本次通过 `read_thread` 读取三条用户引用会话的近期内容；部分较早分页和过长响应未完整审阅，不推断不可见历史。会话用于识别用户目标及决策，代码和带范围的验证记录用于核对实现。
 
 > 当前汇总（2026-11-17 原始 HTML 全量刷新后）：来源 manifest 356/356、合并 edition manifest 532/532；HTML 回放验证器对 88/88 个最新页面响应按 parser v4 重放出与当前 `raw_source` 一致的正文哈希，双版本 validator 也对同一批 raw source 返回 `verified`。默认翻译输入是从 `RAWs_AI` 直接读取的 `ai-efficient-v1`；`SourceArchive` 只保留版本归档和来源校验数据。当前映射计划为 `ready_for_review`、88/88 来源有效、0 问题；映射/清洗人工验收和真实翻译尚未完成。下方较早的日期记录保留其检查时的数字，不代表刷新后的当前计数。
@@ -408,7 +1119,7 @@
 
 - `pipeline.py`：Python CLI；按章节读取 Markdown，构建上下文，依次执行上下文标注、初译、校对、润色，并写入译文和翻译记忆。
 - `部分实现` 响应契约与质量门禁：标注对象与源段落保真校验、初译字段/段落检查，以及提示词和调用端 schema 对齐。显式 JSON/兼容路径保留历史回退行为；`REQUIRE_REVIEWED_PUBLICATION` 正式项目路径对无效校对/反思/润色响应及未解决的严重校对意见失败关闭，异常发生在逐章提交前，不写入本章译文或 TM。未完成 Kakuyomu run 仍可由操作者使用相同 run ID 和计划显式恢复；计划变化拒绝复用。`STRICT_REFLECTION_MODE` 仍默认关闭；当前严重度由模型返回，门禁不证明模型判断准确，也没有实现自动重试、“信、达、雅”独立审核报告、评分或语义质量验收。
-- `部分实现` Provider 路由与数据类别预检：`get_primary_provider_route` 集中管理 Sakura/Qwen、DeepSeek，以及显式 JOJO (`gpt-6-luna*`) / JYQF (`deepseek-v4.1-flash`) 别名；通用 `deepseek-flash` 仍走 DeepSeek。未知模型名会在流水线读取章节及创建客户端前拒绝。标注/初译仅声明 `source_text`、`book_knowledge`，校对/润色声明三类全集；启用严格反思时初译模型也须获准三类。启动预检会按运行时可达的回退路径验证 Gemini 或 JOJO→JYQF 的数据类别与凭据；JYQF 接管的 JOJO 阶段不要求 Gemini 获准该阶段数据，JYQF 本身仍须获准同阶段类别。JYQF 回退还在每次请求前再次检查其授权，并在备用 OpenAI-compatible 客户端关闭 SDK 自动重试（`max_retries=0`）。回退默认为关闭，只适用于 JOJO 主路由的连接错误、HTTP 408/429/5xx；鉴权、请求/schema 错误和内容拦截不回退，JYQF 失败后不级联。用户已授权 JOJO/JYQF 各自职责所需最小类别；allowlist 默认拒绝，需本地显式配置。端点、模型 ID、当前凭据和协议兼容性仍未验证；通用 Provider 抽象、阶段独立模型分配、`CODING_PLAN_*` 支持和真实端点验收仍未实现。
+- `部分实现` Provider 路由与数据类别预检：`get_primary_provider_route` 集中管理 Sakura/Qwen、DeepSeek 及显式 JOJO/JYQF 别名；未知模型名在读章节或创建客户端前拒绝。当前主 pipeline、知识抽取、知识候选审核及元数据翻译执行器在读取 Key 前校验 endpoint、实际数据类别 grants 与 high-exposure 模型来源；标注/初译需要 `source_text`、`translation_text`、`book_knowledge`。旧 profile 不自动增加授权，allowlist 默认拒绝；high/unknown 内容要求显式 overseas 来源。R8b 尚未覆盖所有职责的统一复杂度矩阵。真实 endpoint、模型兼容性和当前凭据未在此工作树验证。
 - `rag_engine.py`：翻译记忆向量检索、术语匹配、分章指导检索及记忆写入。
 - `scripts/align_chapters.py`：双语章节段落对齐、对齐结果向量化并写入翻译记忆。
 - `scripts/validate_tm_provenance.py`：只读核对 TM 来源索引的文件哈希、段落引用和词对内容；配置 manifest 时还可检测同一来源 artifact 的更新版本。不修改 TM，也不判断译文质量或审核状态。

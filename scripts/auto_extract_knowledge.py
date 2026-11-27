@@ -9,6 +9,8 @@ from pathlib import Path
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from knowledge_extraction_execution import KnowledgeExtractionLedger
+from api_pool_diagnostics import load_api_profile_knowledge_capability
+from model_capability_store import ModelCapabilityError, endpoint_fingerprint
 from pipeline import (
     Config,
     get_api_key,
@@ -17,6 +19,7 @@ from pipeline import (
     get_openai_client,
     get_primary_provider_route,
     resolve_openai_client_settings,
+    validate_provider_request_route,
 )
 from book_bundles import load_verified_ai_book_bundle
 from source_manifest import load_manifest
@@ -89,6 +92,7 @@ async def _run_knowledge_request(
     request_payload,
     provider_call,
     validate_response,
+    pre_request_check=None,
 ):
     if ledger is not None:
         return await ledger.execute(
@@ -98,8 +102,11 @@ async def _run_knowledge_request(
             request_payload=request_payload,
             provider_call=provider_call,
             validate_response=validate_response,
+            pre_request_check=pre_request_check,
         )
 
+    if pre_request_check is not None:
+        pre_request_check()
     response = await provider_call()
     response_text, finish_reason, reported_prompt_tokens = (
         _provider_response_parts(response)
@@ -155,6 +162,64 @@ def _is_reparse_point(path: Path) -> bool:
     return path.is_symlink() or (callable(is_junction) and is_junction())
 
 
+def _validate_registered_api_capability(
+    route,
+    *,
+    model_name,
+    expected_model_id,
+    expected_tokenizer_sha256,
+    expected_provider_id,
+    expected_endpoint_sha256,
+    expected_protocol,
+    expected_capability_sha256,
+    context_window_tokens,
+    max_output_tokens,
+    verify_tokenizer=True,
+):
+    expected_identity = (
+        expected_provider_id,
+        expected_endpoint_sha256,
+        expected_protocol,
+        expected_capability_sha256,
+    )
+    if not any(value is not None for value in expected_identity):
+        return False
+    if not all(
+        isinstance(value, str) and value.strip()
+        for value in expected_identity
+    ):
+        raise ValueError("Preflight API capability identity is incomplete.")
+
+    try:
+        registered = load_api_profile_knowledge_capability(
+            verify_tokenizer=verify_tokenizer
+        )
+        actual_endpoint_sha256 = endpoint_fingerprint(route.base_url)
+    except (OSError, TypeError, ValueError, ModelCapabilityError) as exc:
+        raise ValueError(
+            "Registered API capability is no longer available."
+        ) from exc
+
+    if (
+        route.provider_id != expected_provider_id
+        or actual_endpoint_sha256 != expected_endpoint_sha256
+        or route.protocol != expected_protocol
+        or registered["provider_id"] != expected_provider_id
+        or registered["endpoint_sha256"] != expected_endpoint_sha256
+        or registered["protocol"] != expected_protocol
+        or registered["capability_sha256"] != expected_capability_sha256
+        or registered["model_id"] != expected_model_id
+        or registered["tokenizer_sha256"] != expected_tokenizer_sha256
+        or registered["context_window_tokens"] != context_window_tokens
+        or registered["max_output_tokens"] != max_output_tokens
+        or (route.request_model or model_name) != expected_model_id
+    ):
+        raise ValueError(
+            "Configured provider route or capability differs from preflight."
+        )
+    return True
+
+
 def _validate_bounded_cli_bindings(args) -> str:
     if bool(args.project) == bool(args.config):
         raise ValueError(
@@ -197,6 +262,21 @@ def _validate_bounded_cli_bindings(args) -> str:
     route = get_primary_provider_route(model_name)
     if (route.request_model or model_name) != args.expected_model_id:
         raise ValueError("Configured request model differs from the preflight model.")
+    _validate_registered_api_capability(
+        route,
+        model_name=model_name,
+        expected_model_id=args.expected_model_id,
+        expected_tokenizer_sha256=args.expected_tokenizer_sha256,
+        expected_provider_id=getattr(args, "expected_provider_id", None),
+        expected_endpoint_sha256=getattr(args, "expected_endpoint_sha256", None),
+        expected_protocol=getattr(args, "expected_protocol", None),
+        expected_capability_sha256=getattr(
+            args, "expected_capability_sha256", None
+        ),
+        context_window_tokens=getattr(args, "context_window_tokens", None),
+        max_output_tokens=getattr(args, "max_output_tokens", None),
+        verify_tokenizer=False,
+    )
 
     workspace = Path(Config.WORKSPACE_DIR)
     knowledge_root = workspace / "Knowledge"
@@ -346,6 +426,12 @@ def _build_provenance_manifest(
             source_file["source_index"] = chapter["source_index"]
         if chapter.get("source_version_id") is not None:
             source_file["source_version_id"] = chapter["source_version_id"]
+        if chapter.get("raw_source_sha256") is not None:
+            source_file["raw_source_sha256"] = chapter["raw_source_sha256"]
+        if chapter.get("source_edition_sha256") is not None:
+            source_file["source_edition_sha256"] = chapter[
+                "source_edition_sha256"
+            ]
         if chapter.get("source_input_file") is not None:
             source_file["source_input_file"] = chapter["source_input_file"]
         if chapter.get("chapter_position") is not None:
@@ -438,6 +524,16 @@ def _verified_bundle_chapter_texts(chapters, verified_bundle):
             or episode.get("source_file") != chapter.raw_file
             or episode.get("source_version_id") != chapter.source_version_id
             or episode.get("source_sha256") != chapter.source_sha256
+            or (
+                episode.get("raw_source_sha256") is not None
+                and episode.get("raw_source_sha256")
+                != getattr(chapter, "raw_source_sha256", None)
+            )
+            or (
+                episode.get("source_edition_sha256") is not None
+                and episode.get("source_edition_sha256")
+                != getattr(chapter, "source_edition_sha256", None)
+            )
             or episode.get("position") != chapter.chapter_position
             or not isinstance(episode.get("source_text"), str)
         ):
@@ -987,6 +1083,7 @@ async def _synthesize_full_book_candidates(
     max_provider_calls,
     provider_calls_used,
     ledger=None,
+    pre_request_check=None,
 ):
     paragraph_by_id = {
         paragraph.source_id: paragraph for paragraph in source_paragraphs
@@ -1099,6 +1196,7 @@ async def _synthesize_full_book_candidates(
                     max_tokens=max_output_tokens,
                 ),
                 validate_response=validate_response,
+                pre_request_check=pre_request_check,
             )
             outputs.extend(validated_units)
             reported_prompt_tokens = request_meta["reported_prompt_tokens"]
@@ -1233,6 +1331,10 @@ async def extract_knowledge(
     edition_manifest_relative_path="source_editions_manifest.json",
     expected_model_id=None,
     expected_tokenizer_sha256=None,
+    expected_provider_id=None,
+    expected_endpoint_sha256=None,
+    expected_protocol=None,
+    expected_capability_sha256=None,
 ):
     if not isinstance(full_book, bool):
         raise ValueError("full_book must be a boolean.")
@@ -1309,18 +1411,63 @@ async def extract_knowledge(
         raise ValueError(
             "Configured provider request model differs from the preflight model."
         )
+    pre_request_check = None
+    if any(
+        value is not None
+        for value in (
+            expected_provider_id,
+            expected_endpoint_sha256,
+            expected_protocol,
+            expected_capability_sha256,
+        )
+    ):
+        def pre_request_check():
+            nonlocal capability_check_count
+            _validate_registered_api_capability(
+                provider_route,
+                model_name=knowledge_model,
+                expected_model_id=expected_model_id,
+                expected_tokenizer_sha256=expected_tokenizer_sha256,
+                expected_provider_id=expected_provider_id,
+                expected_endpoint_sha256=expected_endpoint_sha256,
+                expected_protocol=expected_protocol,
+                expected_capability_sha256=expected_capability_sha256,
+                context_window_tokens=context_window_tokens,
+                max_output_tokens=max_output_tokens,
+                verify_tokenizer=capability_check_count == 0,
+            )
+            capability_check_count += 1
+
+        capability_check_count = 0
+        pre_request_check()
     provider_base_url = provider_route.base_url
-    provider_api_key = get_api_key(provider_route.api_key_env)
     provider_id = provider_route.provider_id
     data_categories = {"source_text"}
     if budgeted_extraction:
         data_categories.add("book_knowledge")
+    validate_provider_request_route(
+        provider_base_url,
+        provider_id=provider_id,
+        data_categories=data_categories,
+        model_id=provider_route.request_model or knowledge_model,
+        allow_insecure_http=getattr(
+            provider_route,
+            "allow_insecure_http",
+            False,
+        ),
+    )
+    provider_api_key = get_api_key(provider_route.api_key_env)
     resolve_openai_client_settings(
         provider_base_url,
         provider_api_key,
         provider_id=provider_id,
         data_categories=data_categories,
         model_id=provider_route.request_model or knowledge_model,
+        allow_insecure_http=getattr(
+            provider_route,
+            "allow_insecure_http",
+            False,
+        ),
     )
     verified_book_bundle = None
     bundle_chapter_texts = None
@@ -1438,6 +1585,10 @@ async def extract_knowledge(
             "source_input_file": selected_chapter.source_input_file,
             "source_sha256": selected_chapter.source_sha256,
         }
+        for field in ("raw_source_sha256", "source_edition_sha256"):
+            digest = getattr(selected_chapter, field, None)
+            if digest is not None:
+                chapter_local_identity[field] = digest
         bundle_set_sha256 = verified_book_bundle.get("bundle_set_sha256")
         if not isinstance(bundle_set_sha256, str) or not re.fullmatch(
             r"[0-9a-f]{64}", bundle_set_sha256
@@ -1578,9 +1729,19 @@ async def extract_knowledge(
             chapter_input["source_index"] = source_index
         if not isinstance(chapter, str) and chapter.source_version_id is not None:
             chapter_input["source_version_id"] = chapter.source_version_id
+            raw_source_sha256 = getattr(chapter, "raw_source_sha256", None)
+            if raw_source_sha256 is not None:
+                chapter_input["raw_source_sha256"] = raw_source_sha256
         if not isinstance(chapter, str):
             if chapter.source_input_file is not None:
                 chapter_input["source_input_file"] = chapter.source_input_file
+                source_edition_sha256 = getattr(
+                    chapter, "source_edition_sha256", None
+                )
+                if source_edition_sha256 is not None:
+                    chapter_input["source_edition_sha256"] = (
+                        source_edition_sha256
+                    )
             if chapter.chapter_position is not None:
                 chapter_input["chapter_position"] = chapter.chapter_position
         chapter_inputs.append(chapter_input)
@@ -1649,6 +1810,12 @@ async def extract_knowledge(
         provider_id=provider_id,
         data_categories=data_categories,
         model_id=request_model,
+        protocol=provider_route.protocol,
+        allow_insecure_http=getattr(
+            provider_route,
+            "allow_insecure_http",
+            False,
+        ),
         **client_options,
     )
 
@@ -1713,6 +1880,7 @@ async def extract_knowledge(
                     max_tokens=max_output_tokens,
                 ),
                 validate_response=validate_response,
+                pre_request_check=pre_request_check,
             )
             for item in validated["glossary"]:
                 _record_batch_glossary_translation(merged_glossary, item)
@@ -1761,6 +1929,7 @@ async def extract_knowledge(
                         max_provider_calls=max_provider_calls,
                         provider_calls_used=len(batch_records),
                         ledger=ledger,
+                        pre_request_check=pre_request_check,
                     )
                 )
             except BatchBudgetError as exc:
@@ -2009,6 +2178,10 @@ def main():
         parser.add_argument("--expected-manifest")
         parser.add_argument("--expected-model-id")
         parser.add_argument("--expected-tokenizer-sha256")
+        parser.add_argument("--expected-provider-id")
+        parser.add_argument("--expected-endpoint-sha256")
+        parser.add_argument("--expected-protocol")
+        parser.add_argument("--expected-capability-sha256")
         args, _ = parser.parse_known_args()
         Config.load_config(project=args.project, config_file=args.config)
         bounded_extraction = args.full_book or args.chapter_position is not None
@@ -2021,6 +2194,10 @@ def main():
             extraction_options = {
                 "expected_model_id": args.expected_model_id,
                 "expected_tokenizer_sha256": args.expected_tokenizer_sha256,
+                "expected_provider_id": args.expected_provider_id,
+                "expected_endpoint_sha256": args.expected_endpoint_sha256,
+                "expected_protocol": args.expected_protocol,
+                "expected_capability_sha256": args.expected_capability_sha256,
             }
         asyncio.run(
             extract_knowledge(
@@ -2072,9 +2249,10 @@ def main():
             file=sys.stderr,
         )
         raise SystemExit(1) from None
-    except Exception as exc:
+    except Exception:
         print(
-            f"Error during extraction ({type(exc).__name__}).",
+            "Extraction stopped before completion. Inspect the candidate run "
+            "record, request intent, checkpoint, and Provider log before retrying.",
             file=sys.stderr,
         )
         raise SystemExit(1) from None

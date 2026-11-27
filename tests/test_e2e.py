@@ -13,6 +13,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
+from embedding_provider import embedding_identity_for_vector
 from scripts.ingest_local_sources import main as ingest_local_sources_main
 from scripts.run_kakuyomu_workflow import run_workflow
 from source_ingestion import collect_source, materialize_episode_markdown
@@ -39,6 +40,21 @@ from tests.test_kakuyomu_page_source import (
     make_adapter as make_kakuyomu_adapter,
     make_work_page_html as make_kakuyomu_work_page_html,
 )
+
+
+def _synthetic_document_embeddings(texts):
+    vectors = [[0.1] * 768 for _ in texts]
+    identity = embedding_identity_for_vector(
+        vectors[0],
+        config={
+            "provider": "gemini",
+            "protocol": "google-genai",
+            "model": "gemini-embedding-2",
+            "google_data_tier": "paid",
+        },
+    )
+    return vectors, identity
+
 
 class E2ETestSuite(unittest.TestCase):
     @classmethod
@@ -367,8 +383,8 @@ class E2ETestSuite(unittest.TestCase):
                 MAX_JITTER=0,
             ),
             patch(
-                "rag_engine.RAGEngine._generate_embedding_sync",
-                return_value=[0.1] * 768,
+                "rag_engine.RAGEngine._generate_document_embeddings_sync",
+                side_effect=_synthetic_document_embeddings,
             ),
             patch(
                 "scripts.run_kakuyomu_workflow.TranslationPipeline",
@@ -888,8 +904,8 @@ class E2ETestSuite(unittest.TestCase):
                 MAX_JITTER=0,
             ),
             patch(
-                "rag_engine.RAGEngine._generate_embedding_sync",
-                return_value=[0.1] * 768,
+                "rag_engine.RAGEngine._generate_document_embeddings_sync",
+                side_effect=_synthetic_document_embeddings,
             ),
             redirect_stdout(pipeline_output),
         ):

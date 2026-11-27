@@ -5,6 +5,10 @@ import os
 import re
 from datetime import date
 
+from api_protocols import (
+    DEFAULT_GENERATION_PROTOCOL,
+    SUPPORTED_GENERATION_PROTOCOLS,
+)
 
 POOL_ENV = "TRANSLATORAI_API_POOL"
 FALLBACK_ENV = "TRANSLATORAI_POOL_FALLBACK"
@@ -89,10 +93,22 @@ def resolve_pool_route(alias: str) -> dict:
         raise ValueError("API pool identifiers must be unique ignoring case.")
     entry = pool[slot]
     url, model = entry.get("base_url"), entry.get("model")
+    protocol = entry.get("protocol", DEFAULT_GENERATION_PROTOCOL)
     if not isinstance(url, str) or not url.strip():
         raise ValueError(f"API pool slot '{slot}' requires a URL.")
-    if not isinstance(model, str) or not model or model != model.strip():
+    if (
+        not isinstance(model, str)
+        or not model
+        or model != model.strip()
+        or len(model) > 256
+        or any(
+            ord(character) < 0x20 or ord(character) == 0x7F
+            for character in model
+        )
+    ):
         raise ValueError(f"API pool slot '{slot}' requires a model ID.")
+    if protocol not in SUPPORTED_GENERATION_PROTOCOLS:
+        raise ValueError("API pool generation protocol is not supported.")
     allow_insecure_http = entry.get("allow_insecure_http", False)
     if not isinstance(allow_insecure_http, bool):
         raise ValueError("API pool HTTP transport authorization must be boolean.")
@@ -100,6 +116,7 @@ def resolve_pool_route(alias: str) -> dict:
         "provider_id": f"pool-{slot}",
         "base_url": url,
         "model": model,
+        "protocol": protocol,
         "key_env": f"TRANSLATORAI_POOL_KEY_{slot.upper()}",
         "model_origin_class": _model_origin(entry),
     }
@@ -142,13 +159,33 @@ def model_origin_class_for_provider(
                 raise ValueError("Incomplete embedding model origin metadata.")
             return _model_origin(embedding)
 
+    decision = _load_json_object(
+        os.environ.get("TRANSLATORAI_DECISION_CONFIG", "{}"),
+        "Invalid decision configuration.",
+    )
+    if (
+        isinstance(decision, dict)
+        and isinstance(provider_id, str)
+        and provider_id.lower() == str(decision.get("provider", "")).lower()
+        and isinstance(model_id, str)
+        and model_id.casefold() == str(decision.get("model", "")).casefold()
+    ):
+        origin_fields = set(decision) & _ORIGIN_FIELDS
+        if origin_fields:
+            if origin_fields != _ORIGIN_FIELDS:
+                raise ValueError("Incomplete decision model origin metadata.")
+            return _model_origin(decision)
+
     if (
         not isinstance(provider_id, str)
         or not isinstance(model_id, str)
         or not model_id
         or model_id != model_id.strip()
         or len(model_id) > 256
-        or any(ord(character) < 32 for character in model_id)
+        or any(
+            ord(character) < 0x20 or ord(character) == 0x7F
+            for character in model_id
+        )
     ):
         return "unknown"
 
@@ -175,7 +212,10 @@ def model_origin_class_for_provider(
                 or not model_name
                 or model_name != model_name.strip()
                 or len(model_name) > 256
-                or any(ord(character) < 32 for character in model_name)
+                or any(
+                    ord(character) < 0x20 or ord(character) == 0x7F
+                    for character in model_name
+                )
             ):
                 raise ValueError("Invalid model origin registry model ID.")
             folded_model = model_name.casefold()

@@ -244,6 +244,8 @@ class KnowledgeReviewTests(unittest.TestCase):
                     "source_version_id": self.artifact["version_id"],
                     "source_input_file": "chapters/episode.md",
                     "source_sha256": "e" * 64,
+                    "source_edition_sha256": "e" * 64,
+                    "raw_source_sha256": None,
                 }
             },
         )
@@ -455,6 +457,8 @@ class KnowledgeReviewTests(unittest.TestCase):
             {
                 "source_input_file": "episode-ai.md",
                 "source_sha256": ai_text_digest,
+                "raw_source_sha256": self.artifact["content_sha256"],
+                "source_edition_sha256": ai_bytes_digest,
                 "included_characters": len(ai_text),
                 "included_sha256": ai_text_digest,
                 "included_paragraph_count": 2,
@@ -488,6 +492,8 @@ class KnowledgeReviewTests(unittest.TestCase):
                 "source_version_id": self.artifact["version_id"],
                 "source_input_file": "episode-ai.md",
                 "source_sha256": ai_bytes_digest,
+                "source_edition_sha256": ai_bytes_digest,
+                "raw_source_sha256": self.artifact["content_sha256"],
             }
         }
         self._write_receipt(
@@ -514,6 +520,14 @@ class KnowledgeReviewTests(unittest.TestCase):
         self.assertEqual(
             reviewed["review"]["input_coverage"],
             provenance["input_coverage"],
+        )
+        self.assertEqual(
+            reviewed["review"]["source_files"][0]["raw_source_sha256"],
+            self.artifact["content_sha256"],
+        )
+        self.assertEqual(
+            reviewed["review"]["source_files"][0]["source_edition_sha256"],
+            ai_bytes_digest,
         )
 
         with self.assertRaisesRegex(

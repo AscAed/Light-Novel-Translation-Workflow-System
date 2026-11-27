@@ -562,7 +562,7 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
                 with patch(
                     "scripts.auto_extract_knowledge.get_api_key",
                     return_value="test-key",
-                ):
+                ) as key_loader:
                     with patch(
                         "scripts.auto_extract_knowledge._read_source_chapter"
                     ) as source_reader:
@@ -579,6 +579,7 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
                                 )
 
         source_reader.assert_not_called()
+        key_loader.assert_not_called()
         client_factory.assert_not_called()
         self.assertFalse(self.output_dir.exists())
 
@@ -625,7 +626,7 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
         ), patch(
             "scripts.auto_extract_knowledge.get_api_key",
             return_value="synthetic-key",
-        ), patch(
+        ) as key_loader, patch(
             "scripts.auto_extract_knowledge._read_source_chapter"
         ) as source_reader, patch(
             "scripts.auto_extract_knowledge.get_openai_client"
@@ -647,6 +648,64 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
                     )
                 )
 
+        key_loader.assert_not_called()
+        source_reader.assert_not_called()
+        client_factory.assert_not_called()
+        self.assertFalse(self.output_dir.exists())
+
+    def test_full_book_rejects_unknown_origin_before_key_or_source_read(self):
+        self._enable_synthetic_verified_book_bundle()
+        with (
+            patch.object(
+                Config,
+                "DEEPSEEK_BASE_URL",
+                "https://provider.example/v1",
+            ),
+            patch.object(
+                Config,
+                "PROVIDER_DATA_POLICY",
+                {
+                    "deepseek": frozenset(
+                        {"source_text", "book_knowledge"}
+                    )
+                },
+            ),
+            patch(
+                "api_pool.model_origin_class_for_provider",
+                return_value="unknown",
+            ),
+            patch(
+                "scripts.auto_extract_knowledge.get_api_key"
+            ) as key_loader,
+            patch(
+                "scripts.auto_extract_knowledge.load_verified_ai_book_bundle"
+            ) as bundle_loader,
+            patch(
+                "scripts.auto_extract_knowledge._read_source_chapter"
+            ) as source_reader,
+            patch(
+                "scripts.auto_extract_knowledge.get_openai_client"
+            ) as client_factory,
+        ):
+            with self.assertRaisesRegex(PermissionError, "origin is unknown"):
+                asyncio.run(
+                    auto_extract_knowledge.extract_knowledge(
+                        str(self.raw_dir),
+                        str(self.output_dir),
+                        full_book=True,
+                        require_book_bundle=True,
+                        max_input_characters=10000,
+                        catalog_relative_path="catalog.json",
+                        checkpoint_relative_path="checkpoint.json",
+                        bundle_set_relative_path="bundle-set.json",
+                        ai_book_bundle_path="collections/ai/book.json",
+                        human_root=str(self.root / "human"),
+                        **self.full_book_budget,
+                    )
+                )
+
+        key_loader.assert_not_called()
+        bundle_loader.assert_not_called()
         source_reader.assert_not_called()
         client_factory.assert_not_called()
         self.assertFalse(self.output_dir.exists())
@@ -845,7 +904,7 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
             patch(
                 "scripts.auto_extract_knowledge.get_api_key",
                 return_value="synthetic-key",
-            ),
+            ) as key_loader,
             patch(
                 "scripts.auto_extract_knowledge.load_verified_ai_book_bundle"
             ) as bundle_loader,
@@ -873,6 +932,7 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
                     )
                 )
 
+        key_loader.assert_not_called()
         bundle_loader.assert_not_called()
         source_reader.assert_not_called()
         client_factory.assert_not_called()
@@ -975,6 +1035,8 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
             provider_id="deepseek",
             data_categories={"source_text"},
             model_id="deepseek-v4-flash",
+            protocol="openai-compatible-chat",
+            allow_insecure_http=False,
         )
         client.chat.completions.create.assert_awaited_once()
 
@@ -2115,6 +2177,8 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
                     provider_id=provider_id,
                     data_categories={"source_text"},
                     model_id=model,
+                    protocol="openai-compatible-chat",
+                    allow_insecure_http=False,
                 )
                 self.assertEqual(
                     client.chat.completions.create.call_args.kwargs["model"],
@@ -2414,7 +2478,9 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
                                 auto_extract_knowledge.main()
 
         self.assertEqual(raised.exception.code, 1)
-        self.assertIn("RuntimeError", stderr.getvalue())
+        self.assertIn("Inspect the candidate run record", stderr.getvalue())
+        self.assertIn("before retrying", stderr.getvalue())
+        self.assertNotIn("RuntimeError", stderr.getvalue())
         self.assertNotIn("SYNTHETIC_PRIVATE_ERROR", stderr.getvalue())
 
     def test_cli_reports_source_limit_without_sensitive_error_text(self):
@@ -2479,6 +2545,218 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "AI root differs"):
                 auto_extract_knowledge._validate_bounded_cli_bindings(args)
 
+    def test_bounded_cli_revalidates_registered_api_route_before_execution(self):
+        from model_capability_store import endpoint_fingerprint
+
+        workspace = self.root / "project"
+        source_root = workspace / "SourceArchive"
+        ai_root = workspace / "RAWs_AI"
+        knowledge_root = workspace / "Knowledge"
+        candidate_dir = knowledge_root / "Candidates" / "k5-run"
+        endpoint = "https://api.example/v1"
+        endpoint_sha256 = endpoint_fingerprint(endpoint)
+        capability = {
+            "provider_id": "pool-main",
+            "model_id": "request-model",
+            "endpoint_sha256": endpoint_sha256,
+            "protocol": "openai-compatible-chat",
+            "tokenizer_sha256": "a" * 64,
+            "context_window_tokens": 128000,
+            "max_output_tokens": 8192,
+            "capability_sha256": "b" * 64,
+        }
+        args = Namespace(
+            project="synthetic-project",
+            config=None,
+            candidate_dir=str(candidate_dir),
+            expected_source_root=str(source_root),
+            expected_ai_root=str(ai_root),
+            expected_manifest="source_manifest.json",
+            expected_model_id="request-model",
+            expected_tokenizer_sha256="a" * 64,
+            expected_provider_id="pool-main",
+            expected_endpoint_sha256=endpoint_sha256,
+            expected_protocol="openai-compatible-chat",
+            expected_capability_sha256="b" * 64,
+            context_window_tokens=128000,
+            max_output_tokens=8192,
+            source_manifest="source_manifest.json",
+        )
+        patches = (
+            patch.object(Config, "WORKSPACE_DIR", str(workspace)),
+            patch.object(Config, "RAW_DIR", str(source_root)),
+            patch.object(Config, "AI_EDITION_ROOT", str(ai_root)),
+            patch.object(Config, "SOURCE_MANIFEST_PATH", "source_manifest.json"),
+            patch.object(Config, "KNOWLEDGE_MODEL", "configured-model"),
+            patch(
+                "scripts.auto_extract_knowledge.get_primary_provider_route",
+                return_value=SimpleNamespace(
+                    provider_id="pool-main",
+                    base_url=endpoint,
+                    protocol="openai-compatible-chat",
+                    request_model="request-model",
+                ),
+            ),
+            patch(
+                "scripts.auto_extract_knowledge.load_api_profile_knowledge_capability",
+                return_value=capability,
+            ),
+        )
+        with ExitStack() as stack:
+            for item in patches:
+                stack.enter_context(item)
+            result = auto_extract_knowledge._validate_bounded_cli_bindings(args)
+            self.assertEqual(result, str(candidate_dir.resolve(strict=False)))
+
+            args.expected_endpoint_sha256 = "c" * 64
+            with self.assertRaisesRegex(ValueError, "differs from preflight"):
+                auto_extract_knowledge._validate_bounded_cli_bindings(args)
+
+    def test_extraction_revalidates_capability_before_reading_credentials(self):
+        from model_capability_store import endpoint_fingerprint
+
+        endpoint = "https://api.example/v1"
+        endpoint_sha256 = endpoint_fingerprint(endpoint)
+        capability = {
+            "provider_id": "pool-main",
+            "model_id": "request-model",
+            "endpoint_sha256": endpoint_sha256,
+            "protocol": "openai-compatible-chat",
+            "tokenizer_sha256": "a" * 64,
+            "context_window_tokens": 128000,
+            "max_output_tokens": 8192,
+            "capability_sha256": "c" * 64,
+        }
+        route = SimpleNamespace(
+            provider_id="pool-main",
+            base_url=endpoint,
+            protocol="openai-compatible-chat",
+            request_model="request-model",
+            api_key_env="SYNTHETIC_API_KEY",
+        )
+
+        with (
+            patch.object(Config, "KNOWLEDGE_MODEL", "configured-model"),
+            patch(
+                "scripts.auto_extract_knowledge.get_primary_provider_route",
+                return_value=route,
+            ),
+            patch(
+                "scripts.auto_extract_knowledge.load_api_profile_knowledge_capability",
+                return_value=capability,
+            ),
+            patch("scripts.auto_extract_knowledge.get_api_key") as get_api_key,
+            patch(
+                "scripts.auto_extract_knowledge.get_openai_client"
+            ) as get_openai_client,
+        ):
+            with self.assertRaisesRegex(ValueError, "differs from preflight"):
+                asyncio.run(
+                    auto_extract_knowledge.extract_knowledge(
+                        str(self.raw_dir),
+                        str(self.output_dir),
+                        expected_model_id="request-model",
+                        expected_tokenizer_sha256="a" * 64,
+                        expected_provider_id="pool-main",
+                        expected_endpoint_sha256=endpoint_sha256,
+                        expected_protocol="openai-compatible-chat",
+                        expected_capability_sha256="b" * 64,
+                        context_window_tokens=128000,
+                        max_output_tokens=8192,
+                    )
+                )
+
+        get_api_key.assert_not_called()
+        get_openai_client.assert_not_called()
+
+    def test_extraction_rechecks_capability_before_persisting_request_intent(self):
+        from model_capability_store import endpoint_fingerprint
+
+        self._enable_synthetic_verified_book_bundle()
+        endpoint = "https://api.example/v1"
+        endpoint_sha256 = endpoint_fingerprint(endpoint)
+        capability = {
+            "provider_id": "pool-main",
+            "model_id": "request-model",
+            "endpoint_sha256": endpoint_sha256,
+            "protocol": "openai-compatible-chat",
+            "tokenizer_sha256": "a" * 64,
+            "context_window_tokens": self.full_book_budget[
+                "context_window_tokens"
+            ],
+            "max_output_tokens": self.full_book_budget["max_output_tokens"],
+            "capability_sha256": "b" * 64,
+        }
+        changed_capability = dict(capability)
+        changed_capability["capability_sha256"] = "c" * 64
+        route = SimpleNamespace(
+            provider_id="pool-main",
+            base_url=endpoint,
+            protocol="openai-compatible-chat",
+            request_model="request-model",
+            api_key_env="SYNTHETIC_API_KEY",
+        )
+        client = make_client("{}")
+
+        with (
+            patch.object(Config, "KNOWLEDGE_MODEL", "configured-model"),
+            patch(
+                "scripts.auto_extract_knowledge.get_primary_provider_route",
+                return_value=route,
+            ),
+            patch(
+                "scripts.auto_extract_knowledge.load_api_profile_knowledge_capability",
+                side_effect=[capability, changed_capability],
+            ) as load_capability,
+            patch.object(
+                Config,
+                "PROVIDER_DATA_POLICY",
+                {
+                    "pool-main": frozenset(
+                        {"source_text", "book_knowledge"}
+                    )
+                },
+            ),
+            patch(
+                "scripts.auto_extract_knowledge.get_api_key",
+                return_value="synthetic-key",
+            ),
+            patch(
+                "scripts.auto_extract_knowledge.resolve_openai_client_settings",
+                return_value=(endpoint, "synthetic-key"),
+            ),
+            patch(
+                "scripts.auto_extract_knowledge.get_openai_client",
+                return_value=client,
+            ),
+        ):
+            with self.assertRaisesRegex(ValueError, "differs from preflight"):
+                asyncio.run(
+                    auto_extract_knowledge.extract_knowledge(
+                        str(self.raw_dir),
+                        str(self.output_dir),
+                        full_book=True,
+                        require_book_bundle=True,
+                        max_input_characters=10000,
+                        catalog_relative_path="catalog.json",
+                        checkpoint_relative_path="checkpoint.json",
+                        bundle_set_relative_path="bundle-set.json",
+                        ai_book_bundle_path="collections/ai/book.json",
+                        human_root=str(self.root / "human"),
+                        expected_model_id="request-model",
+                        expected_tokenizer_sha256="a" * 64,
+                        expected_provider_id="pool-main",
+                        expected_endpoint_sha256=endpoint_sha256,
+                        expected_protocol="openai-compatible-chat",
+                        expected_capability_sha256="b" * 64,
+                        **self.full_book_budget,
+                    )
+                )
+
+        self.assertEqual(load_capability.call_count, 2)
+        client.chat.completions.create.assert_not_awaited()
+        self.assertEqual(list(self.output_dir.glob("*.intent.json")), [])
+
     def test_bounded_cli_requires_project_and_preflight_identity_before_extraction(self):
         stderr = io.StringIO()
         with (
@@ -2494,6 +2772,7 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
                 auto_extract_knowledge.main()
 
         self.assertEqual(raised.exception.code, 1)
-        self.assertIn("ValueError", stderr.getvalue())
+        self.assertIn("before retrying", stderr.getvalue())
+        self.assertNotIn("ValueError", stderr.getvalue())
         load_config.assert_called_once_with(project=None, config_file=None)
         extract.assert_not_awaited()

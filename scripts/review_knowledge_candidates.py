@@ -273,6 +273,11 @@ def _load_current_review_inputs(
             "source_version_id": episode.get("source_version_id"),
             "source_input_file": source_input_file,
             "source_sha256": episode.get("source_sha256"),
+            "source_edition_sha256": episode.get(
+                "source_edition_sha256",
+                episode.get("source_sha256"),
+            ),
+            "raw_source_sha256": episode.get("raw_source_sha256"),
         }
     if set(episodes_by_position) != set(
         range(1, bundle_identity["episode_count"] + 1)
@@ -1265,6 +1270,10 @@ def _make_parser() -> argparse.ArgumentParser:
     parser.add_argument("--tokenizer-json", required=True)
     parser.add_argument("--model-id")
     parser.add_argument("--expected-model-id")
+    parser.add_argument("--expected-provider-id")
+    parser.add_argument("--expected-endpoint-sha256")
+    parser.add_argument("--expected-protocol")
+    parser.add_argument("--expected-capability-sha256")
     config_group = parser.add_mutually_exclusive_group()
     config_group.add_argument("--project")
     config_group.add_argument("--config")
@@ -1281,10 +1290,67 @@ def _make_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _expected_registered_capability(args) -> dict | None:
+    names = (
+        "expected_provider_id",
+        "expected_endpoint_sha256",
+        "expected_protocol",
+        "expected_capability_sha256",
+    )
+    values = [getattr(args, name) for name in names]
+    if not any(value is not None for value in values):
+        return None
+    if any(not isinstance(value, str) or not value for value in values):
+        raise ValueError("Incomplete expected API capability binding.")
+
+    from api_pool_diagnostics import load_api_profile_role_capability
+
+    capability = load_api_profile_role_capability(
+        role="KNOWLEDGE_REVIEW_MODEL",
+    )
+    expected = {
+        "provider_id": args.expected_provider_id,
+        "endpoint_sha256": args.expected_endpoint_sha256,
+        "protocol": args.expected_protocol,
+        "capability_sha256": args.expected_capability_sha256,
+    }
+    if (
+        any(capability[field] != value for field, value in expected.items())
+        or capability["model_id"] != args.model_id
+        or capability["tokenizer_path"] != str(Path(args.tokenizer_json))
+        or capability["context_window_tokens"] != args.context_window_tokens
+        or capability["max_output_tokens"] != args.max_output_tokens
+    ):
+        raise ValueError("API capability differs from the review preflight.")
+    return capability
+
+
+def _validate_registered_runtime_route(capability: dict, route, model_id: str) -> None:
+    from model_capability_store import endpoint_fingerprint
+
+    try:
+        endpoint_sha256 = endpoint_fingerprint(route.base_url)
+    except ValueError as exc:
+        raise ValueError("Configured review endpoint is invalid.") from exc
+    if (
+        route.provider_id != capability["provider_id"]
+        or endpoint_sha256 != capability["endpoint_sha256"]
+        or route.protocol != capability["protocol"]
+        or route.request_model != model_id
+    ):
+        raise ValueError("Configured review route differs from its API capability.")
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _make_parser().parse_args(argv)
     try:
+        registered_capability = _expected_registered_capability(args)
         tokenizer, tokenizer_sha256 = load_tokenizer_json(args.tokenizer_json)
+        if (
+            registered_capability is not None
+            and tokenizer_sha256 != registered_capability["tokenizer_sha256"]
+        ):
+            raise ValueError("Registered review tokenizer changed after validation.")
         model_id = args.model_id
         provider_id = "caller-declared"
         provider_fingerprint = "not-resolved"
@@ -1296,6 +1362,7 @@ def main(argv: list[str] | None = None) -> int:
                 get_openai_client,
                 get_primary_provider_route,
                 resolve_openai_client_settings,
+                validate_provider_request_route,
             )
 
             if not (args.project or args.config):
@@ -1305,13 +1372,15 @@ def main(argv: list[str] | None = None) -> int:
                     "--execute requires the model ID confirmed by preflight."
                 )
             Config.load_config(project=args.project, config_file=args.config)
-            configured_model = Config.PROOFREAD_MODEL
+            configured_model = (
+                Config.KNOWLEDGE_REVIEW_MODEL or Config.PROOFREAD_MODEL
+            )
             if (
                 not isinstance(configured_model, str)
                 or not configured_model.strip()
             ):
                 raise ValueError(
-                    "Configured PROOFREAD_MODEL is unavailable."
+                    "Configured knowledge review model is unavailable."
                 )
             route = get_primary_provider_route(configured_model)
             actual_model_id = route.request_model or configured_model
@@ -1322,9 +1391,29 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError(
                     "Configured request model differs from the review preflight."
                 )
+            if registered_capability is not None:
+                _validate_registered_runtime_route(
+                    registered_capability,
+                    route,
+                    actual_model_id,
+                )
+                if (
+                    _expected_registered_capability(args)
+                    != registered_capability
+                ):
+                    raise ValueError(
+                        "API capability changed before credential access."
+                    )
             _validate_execution_bindings(args, actual_model_id, Config)
-            api_key = get_api_key(route.api_key_env)
             categories = {"source_text", "book_knowledge"}
+            validate_provider_request_route(
+                route.base_url,
+                provider_id=route.provider_id,
+                data_categories=categories,
+                model_id=actual_model_id,
+                allow_insecure_http=route.allow_insecure_http,
+            )
+            api_key = get_api_key(route.api_key_env)
             resolve_openai_client_settings(
                 route.base_url,
                 api_key,
@@ -1341,6 +1430,7 @@ def main(argv: list[str] | None = None) -> int:
                 model_id=actual_model_id,
                 max_retries=0,
                 allow_insecure_http=route.allow_insecure_http,
+                protocol=route.protocol,
             )
             from ai_translation_review import _provider_fingerprint
 
@@ -1384,7 +1474,24 @@ def main(argv: list[str] | None = None) -> int:
             output = {
                 "status": "plan_ready",
                 "model_id": model_id,
-                "model_id_source": "caller_declared_not_verified",
+                "model_id_source": (
+                    "saved_api_profile_capability_registry"
+                    if registered_capability is not None
+                    else "caller_declared_not_verified"
+                ),
+                "api_capability": (
+                    {
+                        field: registered_capability[field]
+                        for field in (
+                            "provider_id",
+                            "endpoint_sha256",
+                            "protocol",
+                            "capability_sha256",
+                        )
+                    }
+                    if registered_capability is not None
+                    else None
+                ),
                 "book_bundle": bundle_identity,
                 "review_candidate_count": plan["review_candidate_count"],
                 "review_batch_count": plan["review_batch_count"],

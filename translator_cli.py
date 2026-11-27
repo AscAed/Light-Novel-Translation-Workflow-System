@@ -3,24 +3,50 @@
 import argparse
 import hashlib
 import json
+import math
+import os
 import re
+import stat
 import subprocess
 import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Callable, TextIO
 
+from api_pool_runtime import (
+    ProfileActivationCancelled,
+    load_saved_embedding_environment,
+    load_saved_provider_environment,
+)
+from api_pool_diagnostics import (
+    ApiDiagnostic,
+    diagnose_api_pool,
+    load_api_profile_metadata_routes,
+    load_api_profile_knowledge_capability,
+    load_api_profile_role_capability,
+)
 from api_pool_store import default_profile_path
+from api_pool import POOL_ENV
+from credential_store import CredentialStoreError
+from model_capability_store import endpoint_fingerprint
+from translation_plan_approval import verify_approval_receipt
+from utils import open_regular_file, resolve_child_path, resolve_relative_path
 
 try:
-    from prompt_toolkit.shortcuts import PromptSession, choice
+    from prompt_toolkit.shortcuts import PromptSession
 except ImportError:
     PromptSession = None
-    choice = None
+
+from interactive_selector import (
+    force_line_mode,
+    select_option,
+    supports_keyboard_selector,
+)
 
 
 REPO_ROOT = Path(__file__).resolve().parent
+_TEMP_API_SESSION_ENV = "TRANSLATORAI_TEMP_API_SESSION"
 
 
 @dataclass(frozen=True)
@@ -33,14 +59,44 @@ class Command:
 
 COMMANDS = (
     Command("api", "配置 API 池", "运行现有 API 配置向导。", "api"),
+    Command(
+        "api-diagnose",
+        "诊断本地 API 配置",
+        "只读检查本机 profile；不读取 Key、不联网、不写文件。",
+        "api-diagnose",
+    ),
+    Command(
+        "api-capabilities",
+        "管理模型能力登记",
+        "维护精确绑定到 API endpoint/model 的非秘密能力声明。",
+        "api-capabilities",
+    ),
     Command("project", "设置本次会话项目", "输入本次会话使用的共享路径。", "project"),
     Command("project-clear", "清除会话项目", "清除当前进程内的项目路径。", "project-clear"),
     Command("status", "查看本地配置状态", "只检查保存配置是否存在，不读取配置内容。", "status"),
+    Command(
+        "source-ingest",
+        "采集公开来源",
+        "从现有 catalog 或作品主页采集公开正文并创建版本化归档。",
+        "source-ingest",
+    ),
+    Command(
+        "source-import",
+        "导入本地来源",
+        "只归档显式 catalog 列出的本地文件，不访问网络。",
+        "source-import",
+    ),
     Command(
         "source-check",
         "校验来源清单",
         "只读核对来源清单列出的文件哈希。",
         "source-check",
+    ),
+    Command(
+        "editions-prepare",
+        "生成 AI/人读来源版",
+        "从当前已校验来源生成独立的 AI 版与人读版。",
+        "editions-prepare",
     ),
     Command(
         "editions-check",
@@ -97,6 +153,72 @@ COMMANDS = (
         "translation-publish",
     ),
     Command(
+        "translation-publish-run",
+        "批量发布已审核译文",
+        "发布运行目录中所有可用的已通过审核话目。",
+        "translation-publish-run",
+    ),
+    Command(
+        "translation-run",
+        "执行已批准的翻译计划",
+        "预检来源与审批回执后，单独确认 Provider 翻译调用。",
+        "translation-run",
+    ),
+    Command(
+        "translation-ai-review",
+        "AI 审核、返工并发布",
+        "运行一话的有限 AI 审核/返工链；通过后沿用现有发布门禁。",
+        "translation-ai-review",
+    ),
+    Command(
+        "translation-decision-shadow",
+        "Gemini D1 译文风险旁路",
+        "显式发送单话原文/译文，记录不参与通过或发布的固定风险信号。",
+        "translation-decision-shadow",
+    ),
+    Command(
+        "epub-candidate",
+        "构建 EPUB 候选",
+        "按显式目录和资源上限创建不可发布的 EPUB 候选。",
+        "epub-candidate",
+    ),
+    Command(
+        "metadata-prepare",
+        "创建元数据翻译计划",
+        "从已验证 AI bundle 生成不含章节正文的来源绑定字段清单。",
+        "metadata-prepare",
+    ),
+    Command(
+        "metadata-generate",
+        "生成元数据翻译候选",
+        "选择获准且能力已登记的 API；先预算预检，再单独确认生成。",
+        "metadata-generate",
+    ),
+    Command(
+        "metadata-import",
+        "导入元数据译文",
+        "将外部完整译文导入为绑定来源的待审核候选。",
+        "metadata-import",
+    ),
+    Command(
+        "metadata-review",
+        "审核元数据候选",
+        "创建待审模板，或校验已填写模板并生成审核回执。",
+        "metadata-review",
+    ),
+    Command(
+        "metadata-publish",
+        "发布已审核元数据",
+        "复核当前来源与审核回执后创建双语 Metadata artifact。",
+        "metadata-publish",
+    ),
+    Command(
+        "metadata-epub-candidate",
+        "构建元数据 EPUB 候选",
+        "仅消费仍与当前来源匹配的已批准元数据。",
+        "metadata-epub-candidate",
+    ),
+    Command(
         "knowledge-plan",
         "预检全书知识预算",
         "本地核验 AI bundle、tokenizer 和全书调用预算。",
@@ -121,6 +243,18 @@ COMMANDS = (
         "knowledge-review",
     ),
     Command(
+        "knowledge-review-prepare",
+        "准备知识人工审核模板",
+        "为术语表或概要候选创建绑定摘要的待审回执。",
+        "knowledge-review-prepare",
+    ),
+    Command(
+        "knowledge-publish",
+        "发布已批准知识",
+        "重新核验来源后创建已批准术语表或概要 artifact。",
+        "knowledge-publish",
+    ),
+    Command(
         "knowledge-check",
         "校验知识来源版本",
         "只读核对知识草稿与当前 verified bundle 的来源版本。",
@@ -132,6 +266,54 @@ COMMANDS = (
         "只读核对翻译记忆中的原译对与当前 AI 来源版本。",
         "tm-check",
     ),
+    Command(
+        "tm-decision-evaluate",
+        "评估 Gemini Decision 排序",
+        "本地聚合匿名 Decision 指标；可选章节分组区间，不读取凭据或联网。",
+        "tm-decision-evaluate",
+    ),
+    Command(
+        "tm-decision-label",
+        "标注 Gemini Decision 样本",
+        "本地随机顺序审核 TM 原译对；不读取 API 配置、不联网。",
+        "tm-decision-label",
+    ),
+    Command(
+        "tm-decision-agreement",
+        "比较 Gemini Decision 人工标注",
+        "本地汇总两份独立盲标的一致性；不输出样本 ID、不联网。",
+        "tm-decision-agreement",
+    ),
+    Command(
+        "tm-decision-trial",
+        "采集 Gemini Decision 试验",
+        "预检、受控采集、冻结或消歧；发送前显示数据范围并再次确认。",
+        "tm-decision-trial",
+    ),
+    Command(
+        "tm-embedding-evaluate",
+        "评估 Gemini Embedding 检索",
+        "本地比较匿名 baseline/candidate 指标；默认只报告 development。",
+        "tm-embedding-evaluate",
+    ),
+    Command(
+        "tm-embedding-candidate",
+        "生成 TM 嵌入候选",
+        "按当前来源与翻译记忆创建不可覆盖的嵌入候选。",
+        "tm-embedding-candidate",
+    ),
+    Command(
+        "tm-review-prepare",
+        "准备 TM 人工审核模板",
+        "核验原译对来源后创建待审模板。",
+        "tm-review-prepare",
+    ),
+    Command(
+        "tm-publish-reviewed",
+        "发布已批准 TM 快照",
+        "校验来源与人工回执后创建独立检索快照。",
+        "tm-publish-reviewed",
+    ),
     Command("help", "查看帮助", "显示已接入的命令。", "help"),
     Command("menu", "返回主菜单", "重新显示主菜单。", "menu"),
     Command("quit", "退出", "结束统一入口。", "quit"),
@@ -140,8 +322,8 @@ COMMAND_BY_NAME = {command.name: command for command in COMMANDS}
 MENU_OPTIONS = tuple(
     (command.menu_value, command.label)
     for command in COMMANDS
-    if command.menu_value != "menu"
-) + (("command", "输入 / 命令"),)
+    if command.menu_value not in {"menu", "quit"}
+) + (("command", "输入 / 命令"), ("quit", "退出"))
 
 
 def parse_command(text: str) -> str | None:
@@ -175,17 +357,82 @@ def _print_status(output: TextIO) -> None:
         print("未发现已保存 API 配置；服务连通性未检查。", file=output)
 
 
+def _print_api_diagnosis(output: TextIO) -> None:
+    for finding in diagnose_api_pool():
+        print(f"[{finding.code}] {finding.message}", file=output)
+
+
+def _process_runner_with_saved_profile(
+    process_runner: Callable[..., subprocess.CompletedProcess],
+    input_fn: Callable[[str], str],
+    output: TextIO,
+    *,
+    include_embedding_credentials: bool = True,
+    include_decision_credentials: bool = True,
+    embedding_only: bool = False,
+) -> Callable[..., subprocess.CompletedProcess] | None:
+    if os.environ.get(_TEMP_API_SESSION_ENV) == "1":
+        environment = os.environ.copy()
+        environment.pop(_TEMP_API_SESSION_ENV, None)
+        environment.pop("TRANSLATORAI_API_PROFILE_PATH", None)
+        environment.pop("TRANSLATORAI_API_PROFILE_SHA256", None)
+
+        def run_with_temporary_profile(*args, **kwargs):
+            kwargs["env"] = environment
+            return process_runner(*args, **kwargs)
+
+        return run_with_temporary_profile
+
+    try:
+        if embedding_only:
+            environment = load_saved_embedding_environment(input_fn=input_fn)
+        elif (
+            include_embedding_credentials
+            and include_decision_credentials
+        ):
+            environment = load_saved_provider_environment(input_fn=input_fn)
+        else:
+            environment = load_saved_provider_environment(
+                input_fn=input_fn,
+                include_embedding_credentials=include_embedding_credentials,
+                include_decision_credentials=include_decision_credentials,
+            )
+    except (ProfileActivationCancelled, EOFError, KeyboardInterrupt):
+        print("已取消 Provider 操作；未启动工具。", file=output)
+        return None
+    except (CredentialStoreError, OSError, RuntimeError, ValueError) as exc:
+        print(
+            "已保存 API 配置无法用于当前 Provider 操作 "
+            f"({type(exc).__name__})；未启动工具。请通过 API 向导检查配置。",
+            file=output,
+        )
+        return None
+    if environment is None:
+        return process_runner
+
+    def run_with_profile(*args, **kwargs):
+        kwargs["env"] = environment
+        return process_runner(*args, **kwargs)
+
+    return run_with_profile
+
+
 def _run_api_setup(
     process_runner: Callable[..., subprocess.CompletedProcess],
     output: TextIO,
+    *,
+    line_mode: bool = False,
 ) -> None:
     script = REPO_ROOT / "scripts" / "configure_api_pool.py"
     if not script.is_file():
         print("API 配置向导不存在。", file=output)
         return
+    command = [sys.executable, str(script), "--interactive"]
+    if line_mode:
+        command.append("--line-mode")
     try:
         result = process_runner(
-            [sys.executable, str(script)],
+            command,
             cwd=str(REPO_ROOT),
             check=False,
             shell=False,
@@ -194,10 +441,48 @@ def _run_api_setup(
             stderr=None,
         )
     except KeyboardInterrupt:
-        print("API 向导已中断；已完成的配置写入可能仍然保留。", file=output)
+        print("已取消 API 配置；已完成的配置写入可能仍然保留。", file=output)
         return
-    if result.returncode:
+    if result.returncode == 130:
+        print("已取消 API 配置，返回主菜单。", file=output)
+    elif result.returncode:
         print(f"API 配置向导退出码：{result.returncode}", file=output)
+
+
+def _run_api_capabilities(
+    process_runner: Callable[..., subprocess.CompletedProcess],
+    output: TextIO,
+    *,
+    line_mode: bool = False,
+) -> None:
+    script = REPO_ROOT / "scripts" / "configure_api_pool.py"
+    if not script.is_file():
+        print("API 配置向导不存在。", file=output)
+        return
+    arguments = [
+        sys.executable,
+        str(script),
+        "--manage-capabilities",
+    ]
+    if line_mode:
+        arguments.append("--line-mode")
+    try:
+        result = process_runner(
+            arguments,
+            cwd=str(REPO_ROOT),
+            check=False,
+            shell=False,
+            stdin=None,
+            stdout=None,
+            stderr=None,
+        )
+    except KeyboardInterrupt:
+        print("已取消模型能力登记；API profile 和凭据未修改。", file=output)
+        return
+    if result.returncode == 130:
+        print("已取消模型能力登记，返回主菜单。", file=output)
+    elif result.returncode:
+        print(f"模型能力登记退出码：{result.returncode}", file=output)
 
 
 def _run_confirmed_read_only_script(
@@ -250,6 +535,8 @@ def _run_confirmed_create_only_script(
     process_runner: Callable[..., subprocess.CompletedProcess],
     input_fn: Callable[[str], str],
     output: TextIO,
+    *,
+    additional_output_paths: tuple[str, ...] = (),
 ) -> bool:
     script = REPO_ROOT / "scripts" / script_name
     if not script.is_file():
@@ -276,7 +563,36 @@ def _run_confirmed_create_only_script(
         print(f"目标已存在，拒绝启动以避免覆盖：{target}", file=output)
         return False
 
-    print(f"{summary}\n输出：{target}", file=output)
+    additional_targets = []
+    for path_text in additional_output_paths:
+        additional = Path(path_text)
+        if not additional.is_absolute() or additional.name in {"", ".", ".."}:
+            print("附加输出路径无效，已取消。", file=output)
+            return False
+        try:
+            additional_target = additional.resolve(strict=False)
+        except (OSError, RuntimeError, ValueError):
+            print("无法安全解析附加输出路径，已取消。", file=output)
+            return False
+        if (
+            additional.is_symlink()
+            or additional_target.is_symlink()
+            or additional.exists()
+            or additional_target.exists()
+            or additional_target == target
+        ):
+            print(
+                f"附加输出目标已存在、重复或为链接，拒绝启动：{additional_target}",
+                file=output,
+            )
+            return False
+        additional_targets.append(additional_target)
+
+    print(
+        f"{summary}\n输出：{target}"
+        + "".join(f"\n附加输出：{path}" for path in additional_targets),
+        file=output,
+    )
     try:
         confirmation = input_fn("确认执行并新建此文件？输入 yes 确认 > ").strip().casefold()
     except KeyboardInterrupt:
@@ -312,6 +628,237 @@ def _run_confirmed_create_only_script(
     return True
 
 
+def _run_source_ingestion(
+    process_runner: Callable[..., subprocess.CompletedProcess],
+    input_fn: Callable[[str], str],
+    output: TextIO,
+    project_context: dict[str, str] | None = None,
+) -> None:
+    try:
+        source_root = _prompt_path(
+            input_fn,
+            "来源目录（保存 catalog、manifest、checkpoint 和采集正文）",
+            _project_default(project_context, "source_root"),
+        )
+        if not source_root:
+            print("已取消来源采集。", file=output)
+            return
+        source_mode = select_option(
+            "来源目录输入",
+            (
+                ("catalog", "使用已有 catalog 中的公开话目 URL"),
+                ("work-url", "从作品主页发现公开话目目录"),
+            ),
+            default="catalog",
+            input_fn=input_fn,
+            output=output,
+        )
+        if source_mode is None:
+            print("已取消来源采集。", file=output)
+            return
+        catalog = None
+        work_url = None
+        discovered_catalog = None
+        if source_mode == "catalog":
+            catalog = _prompt_path(
+                input_fn,
+                "现有 catalog 相对来源目录路径",
+                _project_default(project_context, "catalog"),
+            )
+        elif source_mode == "work-url":
+            work_url = input_fn("Kakuyomu 作品主页 URL> ").strip()
+            discovered_catalog = _text_with_default(
+                input_fn,
+                "新发现 catalog 相对路径",
+                "source_catalog.discovered.json",
+            )
+        else:
+            print("来源模式无效，已取消采集。", file=output)
+            return
+        output_root = _prompt_path(
+            input_fn,
+            "来源 artifact 输出目录",
+            source_root,
+        )
+        manifest = _text_with_default(
+            input_fn,
+            "来源 manifest 相对路径",
+            _project_default(project_context, "manifest", "source_manifest.json"),
+        )
+        checkpoint = _text_with_default(
+            input_fn,
+            "采集 checkpoint 相对路径",
+            _project_default(
+                project_context,
+                "checkpoint",
+                "source_checkpoint.json",
+            ),
+        )
+        max_archive_text = input_fn(
+            "本轮可追加的 manifest 内容字节上限（留空不设）> "
+        ).strip()
+    except KeyboardInterrupt:
+        print("已取消来源采集。", file=output)
+        return
+
+    if not all((source_root, output_root, manifest, checkpoint)):
+        print("必填项为空，已取消来源采集。", file=output)
+        return
+    if source_mode == "catalog" and not catalog:
+        print("catalog 路径为空，已取消来源采集。", file=output)
+        return
+    if source_mode == "work-url" and not all((work_url, discovered_catalog)):
+        print("作品主页 URL 或新 catalog 路径为空，已取消来源采集。", file=output)
+        return
+    if max_archive_text:
+        try:
+            max_archive_bytes = _positive_integer(max_archive_text)
+        except ValueError:
+            print("归档字节上限必须是正整数；未启动采集。", file=output)
+            return
+    else:
+        max_archive_bytes = None
+
+    arguments = [
+        "--source-root",
+        source_root,
+        "--output-root",
+        output_root,
+        "--manifest",
+        manifest,
+        "--checkpoint",
+        checkpoint,
+    ]
+    if catalog:
+        arguments.extend(("--catalog", catalog))
+    if work_url:
+        arguments.extend(
+            (
+                "--work-url",
+                work_url,
+                "--discovered-catalog",
+                discovered_catalog,
+            )
+        )
+    if max_archive_bytes is not None:
+        arguments.extend(("--max-archive-bytes", str(max_archive_bytes)))
+    mode_description = (
+        f"catalog {catalog}"
+        if catalog
+        else f"作品主页 {work_url}；新 catalog {discovered_catalog}"
+    )
+    summary = (
+        "将访问 Kakuyomu 公开主页/话目页面，先核对 robots 规则并遵守请求间隔；"
+        "把抓取到的原始页面/正文按版本追加到 manifest，并创建或续接 checkpoint。"
+        "不登录、不访问私有/草稿话目、不调用翻译 Provider；请求失败后请根据 checkpoint 判断续采状态。"
+        f"\n来源目录：{source_root}\n采集模式：{mode_description}"
+        f"\n输出目录：{output_root}\nmanifest：{manifest}\ncheckpoint：{checkpoint}"
+        f"\n本轮新增内容上限：{max_archive_bytes or '未单独设置（不是磁盘配额）'} bytes"
+    )
+    _run_confirmed_action(
+        "ingest_kakuyomu_pages.py",
+        arguments,
+        summary,
+        "确认访问公开站点并创建/续接来源归档？输入 yes 确认 > ",
+        "来源采集命令已完成；请核对目录、manifest、checkpoint 与报告状态。",
+        "来源采集未完成",
+        process_runner,
+        input_fn,
+        output,
+    )
+
+
+def _run_local_source_import(
+    process_runner: Callable[..., subprocess.CompletedProcess],
+    input_fn: Callable[[str], str],
+    output: TextIO,
+    project_context: dict[str, str] | None = None,
+) -> None:
+    try:
+        source_root = _prompt_path(
+            input_fn,
+            "本地来源文件根目录",
+            _project_default(project_context, "source_root"),
+        )
+        if not source_root:
+            print("已取消本地来源导入。", file=output)
+            return
+        catalog = _prompt_path(
+            input_fn,
+            "显式 catalog 相对来源根目录路径",
+            _project_default(project_context, "catalog"),
+        )
+        output_root = _prompt_path(
+            input_fn,
+            "归档输出根目录",
+            source_root,
+        )
+        manifest = _text_with_default(
+            input_fn,
+            "来源 manifest 相对路径",
+            _project_default(project_context, "manifest", "source_manifest.json"),
+        )
+        checkpoint = _text_with_default(
+            input_fn,
+            "来源 checkpoint 相对路径",
+            _project_default(
+                project_context,
+                "checkpoint",
+                "source_checkpoint.json",
+            ),
+        )
+        max_archive_text = input_fn(
+            "本轮可追加的 manifest 内容字节上限（留空不设）> "
+        ).strip()
+    except KeyboardInterrupt:
+        print("已取消本地来源导入。", file=output)
+        return
+    if not all((source_root, catalog, output_root, manifest, checkpoint)):
+        print("必填项为空，已取消本地来源导入。", file=output)
+        return
+    if max_archive_text:
+        try:
+            max_archive_bytes = _positive_integer(max_archive_text)
+        except ValueError:
+            print("归档字节上限必须是正整数；未启动导入。", file=output)
+            return
+    else:
+        max_archive_bytes = None
+    arguments = [
+        "--source-root",
+        source_root,
+        "--catalog",
+        catalog,
+        "--output-root",
+        output_root,
+        "--manifest",
+        manifest,
+        "--checkpoint",
+        checkpoint,
+    ]
+    if max_archive_bytes is not None:
+        arguments.extend(("--max-archive-bytes", str(max_archive_bytes)))
+    summary = (
+        "将只读取 catalog 明确列出的本地源文件，校验 UTF-8/大小限制并追加不可变来源 artifact、"
+        "manifest 与 checkpoint；不扫描目录、不联网、不调用 Provider。"
+        "manifest 上限只约束新增内容，不是物理磁盘配额。"
+        f"\n来源根目录：{source_root}\ncatalog：{catalog}"
+        f"\n输出根目录：{output_root}\nmanifest：{manifest}\ncheckpoint：{checkpoint}"
+        f"\n新增内容上限：{max_archive_bytes or '未单独设置'} bytes"
+    )
+    _run_confirmed_action(
+        "ingest_local_sources.py",
+        arguments,
+        summary,
+        "确认读取 catalog 指定的本地来源并创建/续接归档？输入 yes 确认 > ",
+        "本地来源导入已完成；请核对 manifest 与 checkpoint 状态。",
+        "本地来源导入未完成",
+        process_runner,
+        input_fn,
+        output,
+    )
+
+
 def _run_source_manifest_check(
     process_runner: Callable[..., subprocess.CompletedProcess],
     input_fn: Callable[[str], str],
@@ -345,6 +892,115 @@ def _run_source_manifest_check(
         ["--root", root, "--manifest", manifest],
         f"将只读核对 {root} 下由 {manifest} 列出的文件哈希；不扫描目录、不联网、不写文件。",
         "来源清单校验",
+        process_runner,
+        input_fn,
+        output,
+    )
+
+
+def _run_source_editions_prepare(
+    process_runner: Callable[..., subprocess.CompletedProcess],
+    input_fn: Callable[[str], str],
+    output: TextIO,
+    project_context: dict[str, str] | None = None,
+) -> None:
+    try:
+        source_root = _prompt_path(
+            input_fn,
+            "来源归档根目录",
+            _project_default(project_context, "source_root"),
+        )
+        if not source_root:
+            print("已取消双版本生成。", file=output)
+            return
+        catalog = _prompt_path(
+            input_fn,
+            "含章节分组的当前 catalog 相对来源根目录路径",
+            _project_default(project_context, "catalog"),
+        )
+        manifest = _text_with_default(
+            input_fn,
+            "来源 manifest 相对路径",
+            _project_default(project_context, "manifest", "source_manifest.json"),
+        )
+        edition_manifest = _text_with_default(
+            input_fn,
+            "双版本 manifest 相对路径",
+            _project_default(
+                project_context,
+                "edition_manifest",
+                "source_editions_manifest.json",
+            ),
+        )
+        human_root = _prompt_path(
+            input_fn,
+            "人读版输出目录",
+            _project_default(project_context, "human_root"),
+        )
+        ai_root = _prompt_path(
+            input_fn,
+            "AI 版输出目录",
+            _project_default(project_context, "ai_root"),
+        )
+        refresh_indexes_text = _text_with_default(
+            input_fn,
+            "仅在底层安全校验允许时刷新已有索引？输入 yes/no",
+            "no",
+        ).casefold()
+        if refresh_indexes_text not in {"yes", "no"}:
+            print("索引刷新选项必须是 yes 或 no；未启动生成。", file=output)
+            return
+        max_total_text = input_fn(
+            "读取来源总字节上限（留空使用工具默认值）> "
+        ).strip()
+    except KeyboardInterrupt:
+        print("已取消双版本生成。", file=output)
+        return
+
+    if not all((catalog, manifest, edition_manifest, human_root, ai_root)):
+        print("必填路径为空，已取消双版本生成。", file=output)
+        return
+    arguments = [
+        "--source-root",
+        source_root,
+        "--catalog",
+        catalog,
+        "--manifest",
+        manifest,
+        "--edition-manifest",
+        edition_manifest,
+        "--human-root",
+        human_root,
+        "--ai-root",
+        ai_root,
+    ]
+    if refresh_indexes_text == "yes":
+        arguments.append("--refresh-indexes")
+    if max_total_text:
+        try:
+            max_total_bytes = _positive_integer(max_total_text)
+        except ValueError:
+            print("来源总字节上限必须是正整数；未启动生成。", file=output)
+            return
+        arguments.extend(("--max-total-bytes", str(max_total_bytes)))
+
+    _run_confirmed_action(
+        "export_source_editions.py",
+        arguments,
+        (
+            "将按 catalog 和 source manifest 读取当前来源，生成不可变的双版本归档、"
+            "人读版/AI 版文件、索引及 edition manifest。现有文件只有字节完全一致时才复用；"
+            "冲突由底层工具拒绝。索引刷新只在底层安全校验通过时生效。"
+            "此操作不联网、不调用 Provider。"
+            f"\n归档：{source_root}\ncatalog：{catalog}"
+            f"\n来源 manifest：{manifest}\n双版本 manifest：{edition_manifest}"
+            f"\n人读版：{human_root}\nAI 版：{ai_root}"
+            f"\n索引刷新：{'启用（仍受底层安全校验约束）' if refresh_indexes_text == 'yes' else '关闭'}"
+            f"\n来源总字节上限：{max_total_text or '工具默认值'}"
+        ),
+        "确认读取来源并生成双版本文件？输入 yes 确认 > ",
+        "双版本生成工具已完成；建议运行 /editions-check 核对结果。",
+        "双版本生成未完成",
         process_runner,
         input_fn,
         output,
@@ -1235,6 +1891,1558 @@ def _run_translation_publish(
     print("译文发布工具已完成；请核对其回执状态。", file=output)
 
 
+def _run_confirmed_action(
+    script_name: str,
+    arguments: list[str],
+    summary: str,
+    confirmation_prompt: str,
+    success_message: str,
+    failure_message: str,
+    process_runner: Callable[..., subprocess.CompletedProcess],
+    input_fn: Callable[[str], str],
+    output: TextIO,
+    *,
+    provider_action: bool = False,
+    provider_environment: str = "profile",
+    include_embedding_credentials: bool = True,
+    include_decision_credentials: bool = True,
+) -> bool:
+    if provider_environment not in {"profile", "embedding"}:
+        raise ValueError("Provider environment scope is invalid.")
+    script = REPO_ROOT / "scripts" / script_name
+    if not script.is_file():
+        print(f"工具不存在：{script_name}", file=output)
+        return False
+    print(summary, file=output)
+    try:
+        confirmation = input_fn(confirmation_prompt).strip().casefold()
+    except KeyboardInterrupt:
+        print("已取消；尚未启动工具。", file=output)
+        return False
+    if confirmation != "yes":
+        print("已取消；尚未启动工具。", file=output)
+        return False
+    if provider_action:
+        process_runner = _process_runner_with_saved_profile(
+            process_runner,
+            input_fn,
+            output,
+            include_embedding_credentials=include_embedding_credentials,
+            include_decision_credentials=include_decision_credentials,
+            embedding_only=provider_environment == "embedding",
+        )
+        if process_runner is None:
+            return False
+    try:
+        result = process_runner(
+            [sys.executable, str(script), *arguments],
+            cwd=str(REPO_ROOT),
+            check=False,
+            shell=False,
+            stdin=None,
+            stdout=None,
+            stderr=None,
+        )
+    except (KeyboardInterrupt, OSError, ValueError, subprocess.SubprocessError):
+        print(
+            f"{failure_message}；执行状态可能包含已完成的部分写入，请先检查领域状态后再决定是否恢复。",
+            file=output,
+        )
+        return False
+    if result.returncode:
+        print(
+            f"{failure_message}（退出码：{result.returncode}）；执行状态可能包含已完成的部分写入，请先检查领域状态后再决定是否恢复。",
+            file=output,
+        )
+        return False
+    print(success_message, file=output)
+    return True
+
+
+def _run_translation_execution(
+    process_runner: Callable[..., subprocess.CompletedProcess],
+    input_fn: Callable[[str], str],
+    output: TextIO,
+    project_context: dict[str, str] | None = None,
+) -> None:
+    try:
+        source_root = _prompt_path(
+            input_fn,
+            "来源归档根目录",
+            _project_default(project_context, "source_root"),
+        )
+        if not source_root:
+            print("已取消翻译执行。", file=output)
+            return
+        catalog = _prompt_path(
+            input_fn,
+            "已审批计划对应的现有 catalog 相对路径",
+            _project_default(project_context, "catalog"),
+        )
+        translation_root = _prompt_path(
+            input_fn,
+            "译文发布根目录",
+            _project_default(project_context, "translation_root"),
+        )
+        ai_root = _prompt_path(
+            input_fn,
+            "已核验的 RAWs_AI 目录",
+            _project_default(project_context, "ai_root"),
+        )
+        config_file = _prompt_path(input_fn, "项目 JSON 配置文件路径")
+        approval_receipt = _prompt_path(
+            input_fn,
+            "匹配当前计划的审批回执 JSON 路径",
+            _project_default(project_context, "approval_receipt"),
+        )
+        manifest = _text_with_default(
+            input_fn,
+            "来源 manifest 相对路径",
+            _project_default(project_context, "manifest", "source_manifest.json"),
+        )
+        edition_manifest = _text_with_default(
+            input_fn,
+            "双版本 manifest 相对路径",
+            _project_default(
+                project_context,
+                "edition_manifest",
+                "source_editions_manifest.json",
+            ),
+        )
+        checkpoint = _prompt_path(
+            input_fn,
+            "完整来源 checkpoint 相对路径（可选）",
+            _project_default(project_context, "checkpoint"),
+        )
+        run_id = input_fn(
+            "恢复已有 32 位 run ID（留空创建新 run）> "
+        ).strip()
+    except KeyboardInterrupt:
+        print("已取消翻译执行。", file=output)
+        return
+
+    if not all(
+        (catalog, translation_root, ai_root, config_file, approval_receipt)
+    ):
+        print("必填项为空，已取消翻译执行。", file=output)
+        return
+    if run_id and not re.fullmatch(r"[0-9a-f]{32}", run_id):
+        print("run ID 必须是 32 位小写十六进制；未启动翻译。", file=output)
+        return
+
+    plan_arguments = [
+        "--source-root",
+        source_root,
+        "--catalog",
+        catalog,
+        "--translation-root",
+        translation_root,
+        "--source-edition",
+        "ai",
+        "--ai-edition-root",
+        ai_root,
+        "--manifest",
+        manifest,
+        "--edition-manifest",
+        edition_manifest,
+        "--plan-only",
+    ]
+    plan_script = REPO_ROOT / "scripts" / "run_kakuyomu_workflow.py"
+    if not plan_script.is_file():
+        print("翻译工作流入口不存在。", file=output)
+        return
+    try:
+        plan_result = process_runner(
+            [sys.executable, str(plan_script), *plan_arguments],
+            cwd=str(REPO_ROOT),
+            check=False,
+            shell=False,
+            stdin=None,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    except (KeyboardInterrupt, OSError, ValueError, subprocess.SubprocessError):
+        print("来源计划预检未完成；未启动 Provider 翻译。", file=output)
+        return
+
+    try:
+        plan = json.loads(plan_result.stdout)
+        if (
+            not isinstance(plan, dict)
+            or plan.get("source_text_included") is not False
+            or plan.get("network_requests") != 0
+            or plan.get("provider_calls") != 0
+            or plan.get("filesystem_writes") != 0
+            or not isinstance(plan.get("episodes"), list)
+        ):
+            raise ValueError
+        approval = verify_approval_receipt(approval_receipt, plan)
+    except (OSError, UnicodeError, TypeError, json.JSONDecodeError, ValueError):
+        print(
+            f"来源计划或审批回执预检未通过（退出码：{plan_result.returncode}）；未启动 Provider 翻译。",
+            file=output,
+        )
+        return
+
+    resumable = (
+        plan.get("status") == "blocked"
+        and isinstance(plan.get("issues"), list)
+        and bool(plan["issues"])
+        and all(
+            isinstance(issue, dict)
+            and issue.get("code") == "translation_target_exists"
+            for issue in plan["issues"]
+        )
+        and any(
+            isinstance(episode, dict)
+            and episode.get("translation_target_exists") is False
+            for episode in plan["episodes"]
+        )
+        and plan_result.returncode == 2
+    )
+    ready = plan.get("status") == "ready_for_review" and plan_result.returncode == 0
+    if not (ready or resumable):
+        print("当前计划不可执行或没有待处理话目；未启动 Provider 翻译。", file=output)
+        return
+
+    episode_count = plan.get("episode_count")
+    if (
+        isinstance(episode_count, bool)
+        or not isinstance(episode_count, int)
+        or episode_count != len(plan["episodes"])
+    ):
+        print("来源计划摘要无效；未启动 Provider 翻译。", file=output)
+        return
+    arguments = [
+        "--source-root",
+        source_root,
+        "--catalog",
+        catalog,
+        "--translation-root",
+        translation_root,
+        "--source-edition",
+        "ai",
+        "--ai-edition-root",
+        ai_root,
+        "--manifest",
+        manifest,
+        "--edition-manifest",
+        edition_manifest,
+        "--config",
+        config_file,
+        "--approval-receipt",
+        approval_receipt,
+    ]
+    if checkpoint:
+        arguments.extend(("--checkpoint", checkpoint))
+    if run_id:
+        arguments.extend(("--run-id", run_id))
+
+    print(
+        f"本地预检通过：{episode_count} 话，计划 SHA-256 {plan['plan_sha256']}；"
+        f"审批回执由 {approval['approved_by']} 提交。"
+        f"\n来源：{source_root}\\{catalog}\nAI 正文目录：{ai_root}"
+        f"\n配置：{config_file}\n译文发布根目录：{translation_root}"
+        f"\n执行将重新验证项目配置、API 授权、来源/知识门禁和审批回执；"
+        "读取选中 AI 正文并发送给配置的 Provider，写入 run 草稿、恢复记录及翻译记忆。"
+        "若 API 池启用独立的 Google Gemini Decision 1（Gemini API）且审核过的 TM 有至少两条候选，"
+        "还会使用其独立凭据及 source_text/translation_text 授权，发送当前原文和最多 8 条 TM 原文/译文；"
+        "该 API 只调整检索顺序，不生成、写入或批准内容，服务不可用时保留 cosine 顺序。"
+        "保存的 API 池凭据不会显示在此摘要中。仅对当前本地 catalog 执行，不访问 Kakuyomu。",
+        file=output,
+    )
+    try:
+        confirmation = input_fn(
+            "确认将上文说明的数据发送给本机已配置的生成 Provider，"
+            "并在启用时发送到独立的 Google Gemini Decision 1 API，"
+            "然后创建或恢复该 run？输入 yes 确认 > "
+        ).strip().casefold()
+    except KeyboardInterrupt:
+        print("已取消；Provider 未被调用。", file=output)
+        return
+    if confirmation != "yes":
+        print("已取消；Provider 未被调用。", file=output)
+        return
+    provider_runner = _process_runner_with_saved_profile(
+        process_runner,
+        input_fn,
+        output,
+    )
+    if provider_runner is None:
+        return
+    try:
+        result = provider_runner(
+            [sys.executable, str(plan_script), *arguments],
+            cwd=str(REPO_ROOT),
+            check=False,
+            shell=False,
+            stdin=None,
+            stdout=None,
+            stderr=None,
+        )
+    except (KeyboardInterrupt, OSError, ValueError, subprocess.SubprocessError):
+        print(
+            "翻译运行状态不确定；检查 Workflow/Runs、译文草稿和翻译记忆后再恢复，不要自动创建新 run。",
+            file=output,
+        )
+        return
+    if result.returncode:
+        print(
+            f"翻译运行未完成（退出码：{result.returncode}）；检查 run 状态和已生成的草稿后再恢复。",
+            file=output,
+        )
+        return
+    if project_context is not None:
+        project_context["source_root"] = source_root
+        project_context["catalog"] = catalog
+        project_context["translation_root"] = translation_root
+        project_context["ai_root"] = ai_root
+        project_context["manifest"] = manifest
+        project_context["edition_manifest"] = edition_manifest
+        project_context["approval_receipt"] = approval_receipt
+    print("翻译命令已完成；请按输出中的 run 状态继续审核与发布。", file=output)
+
+
+def _run_ai_translation_review(
+    process_runner: Callable[..., subprocess.CompletedProcess],
+    input_fn: Callable[[str], str],
+    output: TextIO,
+    project_context: dict[str, str] | None = None,
+) -> None:
+    try:
+        project = input_fn("项目目录名> ").strip()
+        config_file = _prompt_path(
+            input_fn,
+            "项目 JSON 配置路径（可选；留空使用项目默认配置）",
+        )
+        run_directory = _prompt_path(
+            input_fn,
+            "包含 run.json 的翻译运行目录",
+            _project_default(project_context, "translation_run"),
+        )
+        episode_id = input_fn("单话 episode ID> ").strip()
+        policy_file = _prompt_path(
+            input_fn,
+            "译文 AI 审核策略 JSON 路径",
+            _project_default(project_context, "review_policy"),
+        )
+        max_attempts_text = input_fn(
+            "最大定向返工次数（留空使用工作流默认/已有预算）> "
+        ).strip()
+    except KeyboardInterrupt:
+        print("已取消 AI 译文审核。", file=output)
+        return
+    if not all((project, run_directory, episode_id, policy_file)):
+        print("必填项为空，已取消 AI 译文审核。", file=output)
+        return
+    arguments = [
+        "--project",
+        project,
+        "--run-directory",
+        run_directory,
+        "--episode-id",
+        episode_id,
+        "--review-policy-file",
+        policy_file,
+    ]
+    if config_file:
+        arguments.extend(("--config", config_file))
+    if max_attempts_text:
+        try:
+            max_attempts = _nonnegative_integer(max_attempts_text)
+        except ValueError:
+            print("最大返工次数必须是非负整数；未启动 AI 审核。", file=output)
+            return
+        arguments.extend(("--max-rework-attempts", str(max_attempts)))
+    summary = (
+        "将读取该 run 的当前来源、候选译文、审核策略及项目配置；"
+        "向已配置 reviewer/返工 Provider 发送必要的原文、译文和审核 findings，"
+        "最多按给定预算定向修改并复审。通过后才复用现有发布门禁发布。"
+        "操作可能创建 AIReviews、ReviewCandidates、AIReworks 和发布回执；"
+        "失败/中断后不自动重试，需依据 run 内账本判断是否可恢复。"
+        f"\n项目：{project}\n运行目录：{run_directory}\n话目 ID：{episode_id}"
+        f"\n审核策略：{policy_file}\n项目配置：{config_file or '项目默认配置'}"
+    )
+    if _run_confirmed_action(
+        "run_ai_translation_workflow.py",
+        arguments,
+        summary,
+        "确认调用 AI reviewer/返工 Provider 并运行审核链？输入 yes 确认 > ",
+        "AI 审核链已完成；请核对其 JSON 决定和 run 状态。",
+        "AI 审核链未完成",
+        process_runner,
+        input_fn,
+        output,
+        provider_action=True,
+        include_embedding_credentials=False,
+        include_decision_credentials=False,
+    ) and project_context is not None:
+        project_context["translation_run"] = run_directory
+        project_context["review_policy"] = policy_file
+
+
+def _run_translation_decision_shadow(
+    process_runner: Callable[..., subprocess.CompletedProcess],
+    input_fn: Callable[[str], str],
+    output: TextIO,
+    project_context: dict[str, str] | None = None,
+) -> None:
+    try:
+        run_directory = _prompt_path(
+            input_fn,
+            "包含 run.json 的翻译运行目录",
+            _project_default(project_context, "translation_run"),
+        )
+        episode_id = input_fn("单话 episode ID> ").strip()
+        policy_file = _prompt_path(
+            input_fn,
+            "译文审核策略 JSON 路径",
+            _project_default(project_context, "review_policy"),
+        )
+        candidate_file = _prompt_path(
+            input_fn,
+            "返工候选文件路径（初始草稿留空）",
+        )
+    except KeyboardInterrupt:
+        print("已取消 Gemini Decision 风险旁路。", file=output)
+        return
+    if not all((run_directory, episode_id, policy_file)):
+        print("必填项为空，已取消 Gemini Decision 风险旁路。", file=output)
+        return
+
+    arguments = [
+        "--run-directory",
+        run_directory,
+        "--episode-id",
+        episode_id,
+        "--review-policy-file",
+        policy_file,
+        "--send",
+    ]
+    if candidate_file:
+        arguments.extend(("--candidate-file", candidate_file))
+    summary = (
+        "将先在本机核对 run、来源、当前候选与审核策略，再显示哈希和文本长度。"
+        "只有再输入 SEND 后，才会把完整原文/译文发送到 Google Gemini Decisions API "
+        "的 Gemini Decision 1；最多 24,000 个序列化字符，超限拒绝且不截断。"
+        "单次请求只返回语义偏移、实质漏译、无据增译三项数值信号，不生成评语或改写。"
+        "结果保存在单独的 AIReviews/DecisionShadow 账本中，不进入 AI 终审报告、"
+        "不改变审核 verdict、返工预算或发布门禁，也不自动发布。"
+        f"\n运行目录：{run_directory}\n话目 ID：{episode_id}"
+        f"\n审核策略：{policy_file}\n候选：{candidate_file or '当前初始草稿'}"
+        "\n使用独立 Decision binding 授权；不读取项目 JSON 或仓库 .env。"
+    )
+    if _run_confirmed_action(
+        "run_translation_decision_shadow.py",
+        arguments,
+        summary,
+        "继续本地预检并进入 Gemini Decision shadow 确认？输入 yes 确认 > ",
+        "Gemini Decision shadow 操作已完成；结果仅供提示，请继续现有审核流程。",
+        "Gemini Decision shadow 未完成",
+        process_runner,
+        input_fn,
+        output,
+    ) and project_context is not None:
+        project_context["translation_run"] = run_directory
+        project_context["review_policy"] = policy_file
+
+
+def _run_translation_publish_batch(
+    process_runner: Callable[..., subprocess.CompletedProcess],
+    input_fn: Callable[[str], str],
+    output: TextIO,
+    project_context: dict[str, str] | None = None,
+) -> None:
+    try:
+        run_directory = _prompt_path(
+            input_fn,
+            "包含 run.json 的翻译运行目录",
+            _project_default(project_context, "translation_run"),
+        )
+        review_directory = _prompt_path(
+            input_fn,
+            "审核回执目录（可选；留空使用 run 内 Reviews）",
+        )
+    except KeyboardInterrupt:
+        print("已取消批量发布。", file=output)
+        return
+    if not run_directory:
+        print("运行目录为空，已取消批量发布。", file=output)
+        return
+    arguments = ["--run-directory", run_directory]
+    if review_directory:
+        arguments.extend(("--review-directory", review_directory))
+    summary = (
+        "将扫描指定 run 的审核回执，只发布底层发布门禁确认通过且仍与当前来源/候选匹配的话目。"
+        "未通过、缺失或冲突的话目会保留为未发布；操作不调用 Provider，可能追加发布快照/回执并更新 run 状态。"
+        f"\n运行目录：{run_directory}"
+        f"\n审核目录：{review_directory or 'run 内 Reviews'}"
+    )
+    if _run_confirmed_action(
+        "publish_reviewed_run.py",
+        arguments,
+        summary,
+        "确认批量发布所有当前可发布话目？输入 yes 确认 > ",
+        "批量发布工具已完成；请核对已发布和保留话目计数。",
+        "批量发布未完成",
+        process_runner,
+        input_fn,
+        output,
+    ) and project_context is not None:
+        project_context["translation_run"] = run_directory
+
+
+def _metadata_source_values(
+    input_fn: Callable[[str], str],
+    project_context: dict[str, str] | None,
+) -> dict[str, str]:
+    return {
+        "source_root": _prompt_path(
+            input_fn,
+            "来源归档根目录",
+            _project_default(project_context, "source_root"),
+        ),
+        "catalog": _prompt_path(
+            input_fn,
+            "当前 catalog 相对来源根目录路径",
+            _project_default(project_context, "catalog"),
+        ),
+        "manifest": _text_with_default(
+            input_fn,
+            "来源 manifest 相对路径",
+            _project_default(project_context, "manifest", "source_manifest.json"),
+        ),
+    }
+
+
+def _run_metadata_prepare(
+    process_runner: Callable[..., subprocess.CompletedProcess],
+    input_fn: Callable[[str], str],
+    output: TextIO,
+    project_context: dict[str, str] | None = None,
+) -> None:
+    try:
+        source = _metadata_source_values(input_fn, project_context)
+        checkpoint = _prompt_path(
+            input_fn,
+            "当前完整 checkpoint 相对来源根目录路径",
+            _project_default(project_context, "checkpoint"),
+        )
+        bundle_set = _prompt_path(
+            input_fn,
+            "verified bundle-set 相对来源根目录路径",
+            _project_default(project_context, "bundle_set"),
+        )
+        human_root = _prompt_path(
+            input_fn,
+            "人读版目录",
+            _project_default(project_context, "human_root"),
+        )
+        ai_root = _prompt_path(
+            input_fn,
+            "AI 版目录",
+            _project_default(project_context, "ai_root"),
+        )
+        edition_manifest = _text_with_default(
+            input_fn,
+            "双版本 manifest 相对路径",
+            _project_default(
+                project_context,
+                "edition_manifest",
+                "source_editions_manifest.json",
+            ),
+        )
+        plan_name = input_fn("Workflow/Plans 下的新 plan JSON 文件名 > ").strip()
+    except KeyboardInterrupt:
+        print("已取消元数据翻译计划创建。", file=output)
+        return
+
+    if not all(
+        (
+            source["source_root"],
+            source["catalog"],
+            checkpoint,
+            bundle_set,
+            human_root,
+            ai_root,
+            plan_name,
+        )
+    ):
+        print("必填路径或计划文件名为空；未启动工具。", file=output)
+        return
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json", plan_name):
+        print("计划名必须是简单的 JSON 文件名；未启动工具。", file=output)
+        return
+
+    arguments = [
+        "--source-root",
+        source["source_root"],
+        "--catalog",
+        source["catalog"],
+        "--checkpoint",
+        checkpoint,
+        "--bundle-set",
+        bundle_set,
+        "--human-root",
+        human_root,
+        "--ai-root",
+        ai_root,
+        "--manifest",
+        source["manifest"],
+        "--edition-manifest",
+        edition_manifest,
+        "--plan-name",
+        plan_name,
+    ]
+    success = _run_confirmed_action(
+        "prepare_metadata_translation.py",
+        arguments,
+        (
+            "将本地核验 verified AI bundle，并在现有 Workflow/Plans 中排他创建"
+            "来源版本绑定的元数据字段清单；不包含章节正文、不调用 Provider。"
+            f"\n来源：{source['source_root']}\ncatalog：{source['catalog']}"
+            f"\ncheckpoint：{checkpoint}\nbundle-set：{bundle_set}"
+            f"\n人读版：{human_root}\nAI 版：{ai_root}"
+            f"\n新计划：{plan_name}"
+        ),
+        "确认创建元数据翻译计划？输入 yes 确认 > ",
+        "元数据翻译计划已创建；请核对字段计数、摘要和输出路径。",
+        "元数据翻译计划创建未完成",
+        process_runner,
+        input_fn,
+        output,
+    )
+    if success and project_context is not None:
+        project_context["metadata_plan"] = str(
+            Path(source["source_root"]).parent
+            / "Workflow"
+            / "Plans"
+            / plan_name
+        )
+
+
+def _metadata_capability_routes(output: TextIO) -> list[dict] | None:
+    try:
+        routes = [
+            route
+            for route in load_api_profile_metadata_routes(default_profile_path())
+            if (
+                route["model_origin_class"] == "overseas"
+                and "METADATA_TRANSLATION_MODEL" in route["roles"]
+            )
+        ]
+    except (OSError, TypeError, ValueError) as exc:
+        code = str(exc)
+        if not re.fullmatch(r"API_DIAG_[A-Z_]+", code):
+            code = "API_DIAG_CAPABILITY_UNAVAILABLE"
+        print(
+            f"无法读取可用的元数据 Provider 路由（{code}）；"
+            "未读取凭据或启动 Provider。请先通过 /api 和 /api-capabilities 检查。",
+            file=output,
+        )
+        return None
+    if not routes:
+        print(
+            "没有同时满足 metadata 专用职责、overseas 来源分类、source_text 授权和"
+            "精确能力登记的 API。"
+            "请先在 /api 配置职责和授权，并在 /api-capabilities 登记匹配的"
+            "endpoint、model、tokenizer 与上下文限额。"
+            "未读取凭据或启动 Provider。",
+            file=output,
+        )
+        return None
+    return routes
+
+
+def _safe_display_text(value: str, *, limit: int = 120) -> str:
+    rendered = "".join(
+        character if character.isprintable() else f"\\u{ord(character):04x}"
+        for character in value
+    )
+    return rendered if len(rendered) <= limit else rendered[: limit - 3] + "..."
+
+
+class _MetadataRouteMismatch(RuntimeError):
+    pass
+
+
+def _metadata_route_guard(
+    route: dict,
+    process_runner: Callable[..., subprocess.CompletedProcess],
+) -> Callable[..., subprocess.CompletedProcess]:
+    def guarded_runner(*args, **kwargs):
+        environment = kwargs.get("env")
+        if not isinstance(environment, dict):
+            raise _MetadataRouteMismatch
+        try:
+            pool = json.loads(environment.get(POOL_ENV, "{}"))
+            policy = json.loads(environment.get("PROVIDER_DATA_POLICY", "{}"))
+            entry = pool.get(route["slot"])
+            actual_endpoint = endpoint_fingerprint(entry["base_url"])
+            categories = policy.get(route["provider_id"], [])
+        except (AttributeError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+            raise _MetadataRouteMismatch from None
+        if (
+            not isinstance(entry, dict)
+            or entry.get("model") != route["model_id"]
+            or entry.get("protocol") != route["protocol"]
+            or actual_endpoint != route["endpoint_sha256"]
+            or environment.get("METADATA_TRANSLATION_MODEL")
+            != f"pool:{route['slot']}"
+            or not isinstance(categories, list)
+            or "source_text" not in categories
+            or not environment.get("TRANSLATORAI_API_PROFILE_PATH")
+            or not isinstance(
+                environment.get("TRANSLATORAI_API_PROFILE_SHA256"),
+                str,
+            )
+            or not re.fullmatch(
+                r"[0-9a-f]{64}",
+                environment.get("TRANSLATORAI_API_PROFILE_SHA256", ""),
+            )
+        ):
+            raise _MetadataRouteMismatch
+        return process_runner(*args, **kwargs)
+
+    return guarded_runner
+
+
+def _run_metadata_generation(
+    process_runner: Callable[..., subprocess.CompletedProcess],
+    input_fn: Callable[[str], str],
+    output: TextIO,
+    project_context: dict[str, str] | None = None,
+) -> None:
+    routes = _metadata_capability_routes(output)
+    if routes is None:
+        return
+    options = tuple(
+        (
+            route["slot"],
+            (
+                f"pool:{route['slot']} | {_safe_display_text(route['model_id'])} | "
+                f"{route['endpoint_label']} | "
+                f"职责={','.join(route['roles']) or '备用'} | "
+                f"能力来源={route['capability_source_kind']}（未经在线验证）"
+            ),
+        )
+        for route in routes
+    )
+    try:
+        slot = select_option(
+            "选择元数据翻译 API",
+            options,
+            input_fn=input_fn,
+            output=output,
+        )
+        if slot is None:
+            print("已取消元数据 Provider 选择。", file=output)
+            return
+        route = next(item for item in routes if item["slot"] == slot)
+        source = _metadata_source_values(input_fn, project_context)
+        plan_path = _prompt_path(
+            input_fn,
+            "Workflow/Plans 中的元数据计划 JSON",
+            _project_default(project_context, "metadata_plan"),
+        )
+        safety_margin = _positive_integer(
+            input_fn("每批保留的安全余量 tokens > ").strip()
+        )
+        message_overhead = _positive_integer(
+            input_fn("每请求的消息开销 tokens > ").strip()
+        )
+        input_price = _nonnegative_float(
+            input_fn(
+                "输入单价/百万 tokens（与输出单价和费用上限使用相同单位）> "
+            ).strip()
+        )
+        output_price = _nonnegative_float(
+            input_fn(
+                "输出单价/百万 tokens（与输入单价和费用上限使用相同单位）> "
+            ).strip()
+        )
+        max_cost = _positive_float(
+            input_fn("本次估算费用上限 > ").strip()
+        )
+        max_calls = _positive_integer(
+            _text_with_default(
+                input_fn,
+                "最大 Provider 调用数（1-100）",
+                "100",
+            ),
+            maximum=100,
+        )
+    except KeyboardInterrupt:
+        print("已取消元数据翻译预算设置；未读取来源或凭据。", file=output)
+        return
+    except (StopIteration, ValueError):
+        print("预算参数必须是允许范围内的有效数值；未启动预检。", file=output)
+        return
+
+    if not all((source["source_root"], source["catalog"], plan_path)):
+        print("必填路径为空；已取消元数据翻译。", file=output)
+        return
+    model_id = f"pool:{slot}"
+    base_arguments = [
+        "--plan",
+        plan_path,
+        "--source-root",
+        source["source_root"],
+        "--catalog",
+        source["catalog"],
+        "--manifest",
+        source["manifest"],
+        "--tokenizer-json",
+        route["tokenizer_path"],
+        "--model-id",
+        model_id,
+        "--context-window-tokens",
+        str(route["context_window_tokens"]),
+        "--max-output-tokens",
+        str(route["max_output_tokens"]),
+        "--safety-margin-tokens",
+        str(safety_margin),
+        "--message-overhead-tokens",
+        str(message_overhead),
+        "--input-price-per-million-tokens",
+        str(input_price),
+        "--output-price-per-million-tokens",
+        str(output_price),
+        "--max-estimated-cost",
+        str(max_cost),
+        "--max-provider-calls",
+        str(max_calls),
+    ]
+    script = REPO_ROOT / "scripts" / "generate_metadata_translation_candidate.py"
+    if not script.is_file():
+        print("元数据翻译工具不存在；未读取来源或凭据。", file=output)
+        return
+    print(
+        "将本地核验当前计划、来源和登记 tokenizer 并估算批次/费用；"
+        "不读取凭据、不联网、不写文件。登记的模型能力与单价均不是上游认证事实。"
+        f"\nAPI：pool:{slot} / {_safe_display_text(route['model_id'])}"
+        f"\nendpoint：{route['endpoint_label']}"
+        f"\n来源类型登记：{route['capability_source_kind']}；模型来源声明："
+        f"{route['model_origin_class']}"
+        f"\n模型/tokenizer：{route['tokenizer_sha256']}"
+        f"\ncontext/output：{route['context_window_tokens']}/"
+        f"{route['max_output_tokens']}"
+        f"\n来源：{source['source_root']} / {source['catalog']}"
+        f"\n计划：{plan_path}\n调用上限：{max_calls}\n费用上限：{max_cost}",
+        file=output,
+    )
+    try:
+        confirmation = input_fn(
+            "开始只读元数据预算预检？输入 yes 确认 > "
+        ).strip().casefold()
+    except (KeyboardInterrupt, EOFError):
+        print("已取消；未读取项目来源。", file=output)
+        return
+    if confirmation != "yes":
+        print("已取消；未读取项目来源。", file=output)
+        return
+
+    try:
+        plan_result = process_runner(
+            [sys.executable, str(script), *base_arguments],
+            cwd=str(REPO_ROOT),
+            check=False,
+            shell=False,
+            stdin=None,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    except (KeyboardInterrupt, OSError, ValueError, subprocess.SubprocessError):
+        print("元数据预算预检未完成；未启动 Provider 调用。", file=output)
+        return
+    if plan_result.returncode:
+        print(
+            f"元数据预算预检未通过（退出码：{plan_result.returncode}）；"
+            "未启动 Provider 调用。",
+            file=output,
+        )
+        return
+    try:
+        report = json.loads(plan_result.stdout)
+        estimated_cost = (
+            report.get("estimated_cost_upper_bound")
+            if isinstance(report, dict)
+            else None
+        )
+        reported_cost_limit = (
+            report.get("max_estimated_cost")
+            if isinstance(report, dict)
+            else None
+        )
+        reported_call_limit = (
+            report.get("max_provider_calls")
+            if isinstance(report, dict)
+            else None
+        )
+        if (
+            not isinstance(report, dict)
+            or report.get("status") != "ready_for_operator_review"
+            or report.get("model_id") != model_id
+            or report.get("model_id_source") != "operator_declared_not_verified"
+            or report.get("tokenizer_sha256") != route["tokenizer_sha256"]
+            or type(report.get("provider_calls_made")) is not int
+            or report["provider_calls_made"] != 0
+            or type(report.get("files_written")) is not int
+            or report["files_written"] != 0
+            or report.get("source_values_in_report") is not False
+            or report.get("provider_cost_cap_enforced") is not False
+            or isinstance(report.get("planned_batch_count"), bool)
+            or not isinstance(report.get("planned_batch_count"), int)
+            or not 1 <= report["planned_batch_count"] <= max_calls
+            or isinstance(report.get("field_count"), bool)
+            or not isinstance(report.get("field_count"), int)
+            or report["field_count"] < 1
+            or isinstance(estimated_cost, bool)
+            or not isinstance(estimated_cost, (int, float))
+            or not math.isfinite(estimated_cost)
+            or estimated_cost < 0
+            or estimated_cost > max_cost
+            or isinstance(reported_cost_limit, bool)
+            or not isinstance(reported_cost_limit, (int, float))
+            or not math.isfinite(reported_cost_limit)
+            or reported_cost_limit != max_cost
+            or isinstance(reported_call_limit, bool)
+            or not isinstance(reported_call_limit, int)
+            or reported_call_limit != max_calls
+        ):
+            raise ValueError
+    except (TypeError, json.JSONDecodeError, ValueError):
+        print("元数据预算预检未返回有效报告；未启动 Provider 调用。", file=output)
+        return
+
+    print(
+        "预算预检通过："
+        f"{report['field_count']} 个字段，{report['planned_batch_count']} 批，"
+        f"估算费用上限 {estimated_cost} "
+        f"（声明费用限额 {reported_cost_limit}）。"
+        "\n费用限额只在本地预检中生效，服务商不会强制执行；"
+        "收到未知响应后底层执行器会阻止自动重发。",
+        file=output,
+    )
+    try:
+        candidate_name = input_fn(
+            "Workflow/Plans 下的新候选 JSON 文件名 > "
+        ).strip()
+        if not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json",
+            candidate_name,
+        ):
+            print("候选名必须是简单 JSON 文件名；未读取凭据。", file=output)
+            return
+        confirmation = input_fn(
+            "确认发送来源元数据并创建/恢复候选？输入 yes 确认 > "
+        ).strip().casefold()
+    except (KeyboardInterrupt, EOFError):
+        print("已取消；Provider 未被调用。", file=output)
+        return
+    if confirmation != "yes":
+        print("已取消；Provider 未被调用。", file=output)
+        return
+
+    try:
+        current_routes = _metadata_capability_routes(output)
+        if current_routes is None:
+            return
+        current_route = next(
+            (item for item in current_routes if item["slot"] == slot),
+            None,
+        )
+        if current_route != route:
+            print(
+                "API profile 或能力登记已在预检后变化；请重新预检。"
+                "未读取凭据或调用 Provider。",
+                file=output,
+            )
+            return
+    except (OSError, StopIteration, TypeError, ValueError):
+        print(
+            "API profile 或能力登记无法复核；请重新预检。"
+            "未读取凭据或调用 Provider。",
+            file=output,
+        )
+        return
+
+    guarded_runner = _metadata_route_guard(route, process_runner)
+    provider_runner = _process_runner_with_saved_profile(
+        guarded_runner,
+        input_fn,
+        output,
+        include_embedding_credentials=False,
+        include_decision_credentials=False,
+    )
+    if provider_runner is None:
+        return
+    execute_arguments = [
+        *base_arguments,
+        "--candidate-name",
+        candidate_name,
+        "--execute",
+        "--expected-provider-id",
+        route["provider_id"],
+        "--expected-endpoint-sha256",
+        route["endpoint_sha256"],
+        "--expected-protocol",
+        route["protocol"],
+        "--expected-capability-sha256",
+        route["capability_sha256"],
+    ]
+    try:
+        result = provider_runner(
+            [sys.executable, str(script), *execute_arguments],
+            cwd=str(REPO_ROOT),
+            check=False,
+            shell=False,
+            stdin=None,
+            stdout=None,
+            stderr=None,
+        )
+    except _MetadataRouteMismatch:
+        print(
+            "Provider 路由、source_text 授权或凭据与预检选择不一致；"
+            "未启动生成工具。",
+            file=output,
+        )
+        return
+    except (KeyboardInterrupt, OSError, ValueError, subprocess.SubprocessError):
+        print(
+            "元数据生成状态可能包含已写入的 intent/checkpoint；"
+            "检查候选运行目录和服务端请求状态后再决定是否恢复，不能自动重发。",
+            file=output,
+        )
+        return
+    if result.returncode:
+        print(
+            f"元数据生成未完成（退出码：{result.returncode}）；"
+            "检查候选运行目录和 intent 状态后再决定是否恢复。",
+            file=output,
+        )
+        return
+    if project_context is not None:
+        project_context["metadata_plan"] = plan_path
+        project_context["metadata_candidate"] = str(
+            Path(plan_path).parent / candidate_name
+        )
+    print("元数据翻译候选生成完成；请核对候选摘要和恢复状态。", file=output)
+
+
+def _run_metadata_import(
+    process_runner: Callable[..., subprocess.CompletedProcess],
+    input_fn: Callable[[str], str],
+    output: TextIO,
+    project_context: dict[str, str] | None = None,
+) -> None:
+    try:
+        plan_path = _prompt_path(
+            input_fn,
+            "Workflow/Plans 中的元数据计划 JSON",
+            _project_default(project_context, "metadata_plan"),
+        )
+        translations_path = _prompt_path(input_fn, "完整外部译文 JSON 路径")
+        candidate_name = input_fn(
+            "Workflow/Plans 下的新候选 JSON 文件名 > "
+        ).strip()
+    except KeyboardInterrupt:
+        print("已取消元数据译文导入。", file=output)
+        return
+    if not plan_path or not translations_path:
+        print("计划或译文路径为空；未启动导入。", file=output)
+        return
+    if not re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json",
+        candidate_name,
+    ):
+        print("候选名必须是简单 JSON 文件名；未启动导入。", file=output)
+        return
+    success = _run_confirmed_action(
+        "import_metadata_translation_candidate.py",
+        [
+            "--plan",
+            plan_path,
+            "--translations",
+            translations_path,
+            "--candidate-name",
+            candidate_name,
+        ],
+        (
+            "将读取完整外部译文 JSON，逐字段校验来源/译文摘要和 plan 摘要，"
+            "在计划所属 Workflow/Plans 下 create-only 创建 review-pending 候选；"
+            "不调用 Provider。"
+            f"\n计划：{plan_path}\n外部译文：{translations_path}"
+            f"\n候选：{candidate_name}"
+        ),
+        "确认导入完整元数据译文？输入 yes 确认 > ",
+        "元数据译文候选已导入；状态仍为待审核。",
+        "元数据译文导入未完成",
+        process_runner,
+        input_fn,
+        output,
+    )
+    if success and project_context is not None:
+        project_context["metadata_candidate"] = str(
+            Path(plan_path).parent / candidate_name
+        )
+
+
+def _run_metadata_review(
+    process_runner: Callable[..., subprocess.CompletedProcess],
+    input_fn: Callable[[str], str],
+    output: TextIO,
+    project_context: dict[str, str] | None = None,
+) -> None:
+    stage = select_option(
+        "元数据人工审核",
+        (
+            ("prepare", "创建待编辑的审核模板"),
+            ("finalize", "校验已编辑模板并生成审核回执"),
+        ),
+        input_fn=input_fn,
+        output=output,
+    )
+    if stage is None:
+        print("已取消元数据审核。", file=output)
+        return
+    try:
+        plan_path = _prompt_path(
+            input_fn,
+            "Workflow/Plans 中的元数据计划 JSON",
+            _project_default(project_context, "metadata_plan"),
+        )
+        candidate_name = _prompt_path(
+            input_fn,
+            "Workflow/Plans 中的候选 JSON 文件名",
+            Path(_project_default(project_context, "metadata_candidate") or "").name
+            or None,
+        )
+        source = _metadata_source_values(input_fn, project_context)
+        if stage == "prepare":
+            output_name = input_fn("新审核模板 JSON 文件名 > ").strip()
+            report_name = ""
+        else:
+            output_name = input_fn("已编辑审核模板 JSON 文件名 > ").strip()
+            report_name = input_fn("新审核回执 JSON 文件名 > ").strip()
+    except KeyboardInterrupt:
+        print("已取消元数据审核。", file=output)
+        return
+    if not all(
+        (
+            plan_path,
+            candidate_name,
+            source["source_root"],
+            source["catalog"],
+            output_name,
+            *([report_name] if stage == "finalize" else []),
+        )
+    ):
+        print("必填路径或文件名为空；未启动审核工具。", file=output)
+        return
+    if any(
+        not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json", name)
+        for name in (candidate_name, output_name, report_name)
+        if name
+    ):
+        print("审核文件名必须是简单 JSON 文件名；未启动工具。", file=output)
+        return
+    arguments = [
+        "--plan",
+        plan_path,
+        "--candidate",
+        candidate_name,
+        "--source-root",
+        source["source_root"],
+        "--catalog",
+        source["catalog"],
+        "--manifest",
+        source["manifest"],
+    ]
+    if stage == "prepare":
+        arguments.extend(("--create-template", output_name))
+        summary = (
+            "将核验候选与当前来源摘要，在 Workflow/Plans 下 create-only 创建"
+            "逐字段人工审核模板；不会批准候选或发布元数据。"
+        )
+        success_message = "元数据待审模板已创建；填写后再运行审核回执步骤。"
+        failure_message = "元数据审核模板创建未完成"
+    else:
+        arguments.extend(
+            (
+                "--review-template",
+                output_name,
+                "--report-name",
+                report_name,
+            )
+        )
+        summary = (
+            "将校验已编辑模板中的每字段决定、理由、候选摘要和当前来源；"
+            "仅所有适用检查通过才写入审核回执，不直接发布元数据。"
+        )
+        success_message = "元数据审核回执已创建；请核对批准/拒绝/升级计数。"
+        failure_message = "元数据审核回执创建未完成"
+    success = _run_confirmed_action(
+        "review_metadata_translation_candidate.py",
+        arguments,
+        (
+            f"{summary}\n计划：{plan_path}\n候选：{candidate_name}"
+            f"\n来源：{source['source_root']} / {source['catalog']}"
+            f"\n模板：{output_name}"
+            + (f"\n新回执：{report_name}" if report_name else "")
+        ),
+        "确认执行元数据审核步骤？输入 yes 确认 > ",
+        success_message,
+        failure_message,
+        process_runner,
+        input_fn,
+        output,
+    )
+    if success and project_context is not None and stage == "finalize":
+        project_context["metadata_review"] = str(
+            Path(plan_path).parent / report_name
+        )
+
+
+def _run_metadata_publish(
+    process_runner: Callable[..., subprocess.CompletedProcess],
+    input_fn: Callable[[str], str],
+    output: TextIO,
+    project_context: dict[str, str] | None = None,
+) -> None:
+    try:
+        plan_path = _prompt_path(
+            input_fn,
+            "Workflow/Plans 中的元数据计划 JSON",
+            _project_default(project_context, "metadata_plan"),
+        )
+        candidate_name = _prompt_path(
+            input_fn,
+            "Workflow/Plans 中的候选 JSON 文件名",
+            Path(_project_default(project_context, "metadata_candidate") or "").name
+            or None,
+        )
+        review_name = _prompt_path(
+            input_fn,
+            "Workflow/Plans 中的审核回执 JSON 文件名",
+            Path(_project_default(project_context, "metadata_review") or "").name
+            or None,
+        )
+        source = _metadata_source_values(input_fn, project_context)
+        artifact_name = input_fn(
+            "项目 Metadata 下的新双语 artifact JSON 文件名 > "
+        ).strip()
+    except KeyboardInterrupt:
+        print("已取消已审核元数据发布。", file=output)
+        return
+    names = (candidate_name, review_name, artifact_name)
+    if not all((plan_path, source["source_root"], source["catalog"], *names)):
+        print("必填路径或文件名为空；未启动发布。", file=output)
+        return
+    if any(
+        not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json", name)
+        for name in names
+    ):
+        print("artifact 文件名必须是简单 JSON 文件名；未启动发布。", file=output)
+        return
+    success = _run_confirmed_action(
+        "publish_metadata_translation.py",
+        [
+            "--plan",
+            plan_path,
+            "--candidate",
+            candidate_name,
+            "--review",
+            review_name,
+            "--source-root",
+            source["source_root"],
+            "--catalog",
+            source["catalog"],
+            "--manifest",
+            source["manifest"],
+            "--artifact-name",
+            artifact_name,
+        ],
+        (
+            "将重新核验计划、候选、审核回执及当前 catalog/manifest；"
+            "仅创建经批准的双语 Metadata artifact，不覆盖已有冲突文件。"
+            f"\n计划：{plan_path}\n候选：{candidate_name}\n审核：{review_name}"
+            f"\n来源：{source['source_root']} / {source['catalog']}"
+            f"\n新 artifact：{artifact_name}"
+        ),
+        "确认发布已审核元数据 artifact？输入 yes 确认 > ",
+        "元数据 artifact 已发布；请核对摘要和输出路径。",
+        "元数据 artifact 发布未完成",
+        process_runner,
+        input_fn,
+        output,
+    )
+    if success and project_context is not None:
+        project_context["metadata_artifact"] = str(
+            Path(plan_path).parent.parent.parent / "Metadata" / artifact_name
+        )
+
+
+def _run_metadata_epub_candidate(
+    process_runner: Callable[..., subprocess.CompletedProcess],
+    input_fn: Callable[[str], str],
+    output: TextIO,
+    project_context: dict[str, str] | None = None,
+) -> None:
+    try:
+        input_root = _prompt_path(
+            input_fn,
+            "已审核译文输入根目录",
+            _project_default(project_context, "translation_root"),
+        )
+        epub_catalog = _prompt_path(
+            input_fn,
+            "显式有序 EPUB catalog JSON 相对路径（相对于译文输入根目录，使用正斜杠）",
+        )
+        try:
+            epub_catalog_path = resolve_relative_path(input_root, epub_catalog)
+            with open_regular_file(epub_catalog_path, binary=True):
+                pass
+        except (OSError, ValueError):
+            print(
+                "EPUB catalog 必须是译文输入根目录内现有的普通文件，"
+                "并使用正斜杠相对路径（例如 catalog.json）；未启动构建。",
+                file=output,
+            )
+            return
+        source = _metadata_source_values(input_fn, project_context)
+        plan_path = _prompt_path(
+            input_fn,
+            "Workflow/Plans 中的元数据计划 JSON",
+            _project_default(project_context, "metadata_plan"),
+        )
+        candidate_name = _prompt_path(
+            input_fn,
+            "Workflow/Plans 中的元数据候选 JSON 文件名",
+            Path(_project_default(project_context, "metadata_candidate") or "").name
+            or None,
+        )
+        review_name = _prompt_path(
+            input_fn,
+            "Workflow/Plans 中的审核回执 JSON 文件名",
+            Path(_project_default(project_context, "metadata_review") or "").name
+            or None,
+        )
+        artifact_name = _prompt_path(
+            input_fn,
+            "项目 Metadata 中的批准 artifact JSON 文件名",
+            Path(_project_default(project_context, "metadata_artifact") or "").name
+            or None,
+        )
+        output_root = _prompt_path(input_fn, "EPUB candidate 输出根目录")
+        pandoc = _text_with_default(input_fn, "Pandoc 可执行文件", "pandoc")
+        chapter_limit_text = _text_with_default(
+            input_fn,
+            "单章最大字节数",
+            "16777216",
+        )
+        total_limit_text = _text_with_default(
+            input_fn,
+            "全部章节最大字节数",
+            "1073741824",
+        )
+        output_limit_text = _text_with_default(
+            input_fn,
+            "EPUB 最大输出字节数",
+            "1073741824",
+        )
+        timeout_text = _text_with_default(input_fn, "Pandoc 超时秒数", "120")
+    except KeyboardInterrupt:
+        print("已取消 metadata EPUB 候选构建。", file=output)
+        return
+    if not all(
+        (
+            input_root,
+            epub_catalog,
+            source["source_root"],
+            plan_path,
+            candidate_name,
+            review_name,
+            artifact_name,
+            output_root,
+            pandoc,
+        )
+    ):
+        print("必填路径为空；已取消 metadata EPUB 构建。", file=output)
+        return
+    try:
+        chapter_limit = _positive_integer(
+            chapter_limit_text,
+            maximum=1_073_741_824,
+        )
+        total_limit = _positive_integer(
+            total_limit_text,
+            maximum=1_073_741_824,
+        )
+        output_limit = _positive_integer(
+            output_limit_text,
+            maximum=1_073_741_824,
+        )
+        timeout = _positive_integer(timeout_text, maximum=86_400)
+    except ValueError:
+        print("EPUB 字节上限或超时值无效；未启动构建。", file=output)
+        return
+    arguments = [
+        "--input-root",
+        input_root,
+        "--epub-catalog",
+        epub_catalog,
+        "--source-root",
+        source["source_root"],
+        "--source-manifest",
+        source["manifest"],
+        "--metadata-source-catalog",
+        source["catalog"],
+        "--metadata-plan",
+        plan_path,
+        "--metadata-candidate",
+        candidate_name,
+        "--metadata-review",
+        review_name,
+        "--metadata-artifact",
+        artifact_name,
+        "--output-root",
+        output_root,
+        "--pandoc",
+        pandoc,
+        "--max-chapter-bytes",
+        str(chapter_limit),
+        "--max-total-bytes",
+        str(total_limit),
+        "--max-output-bytes",
+        str(output_limit),
+        "--timeout-seconds",
+        str(timeout),
+    ]
+    _run_confirmed_action(
+        "build_epub_candidate_with_metadata.py",
+        arguments,
+        (
+            "将仅把字段级 freshness 仍有效的批准元数据叠加到临时 EPUB catalog，"
+            "构建新的不可发布候选；不改原 catalog、译文或批准 artifact。"
+            f"\n译文：{input_root}\nEPUB catalog：{epub_catalog}"
+            f"\n来源：{source['source_root']} / {source['catalog']}"
+            f"\n计划/候选/审核/artifact：{plan_path} / {candidate_name} / "
+            f"{review_name} / {artifact_name}\n输出根目录：{output_root}"
+            f"\n限制：单章 {chapter_limit} bytes；总输入 {total_limit} bytes；"
+            f"输出 {output_limit} bytes；超时 {timeout} 秒"
+        ),
+        "确认构建 metadata EPUB 候选？输入 yes 确认 > ",
+        "Metadata EPUB candidate 已构建；请核对 build sidecar 与 Pandoc 检查结果。",
+        "Metadata EPUB 候选构建未完成",
+        process_runner,
+        input_fn,
+        output,
+    )
+
+
+def _run_epub_candidate(
+    process_runner: Callable[..., subprocess.CompletedProcess],
+    input_fn: Callable[[str], str],
+    output: TextIO,
+    project_context: dict[str, str] | None = None,
+) -> None:
+    try:
+        input_root = _prompt_path(
+            input_fn,
+            "已审核译文输入根目录",
+            _project_default(project_context, "translation_root"),
+        )
+        catalog = _prompt_path(input_fn, "显式有序 EPUB catalog JSON 路径")
+        source_root = _prompt_path(
+            input_fn,
+            "来源归档根目录",
+            _project_default(project_context, "source_root"),
+        )
+        manifest = _text_with_default(
+            input_fn,
+            "来源 manifest 相对路径",
+            _project_default(project_context, "manifest", "source_manifest.json"),
+        )
+        output_root = _prompt_path(input_fn, "EPUB candidate 输出根目录")
+        pandoc = _text_with_default(input_fn, "Pandoc 可执行文件", "pandoc")
+        chapter_limit_text = _text_with_default(
+            input_fn,
+            "单章最大字节数",
+            "16777216",
+        )
+        total_limit_text = _text_with_default(
+            input_fn,
+            "全部章节最大字节数",
+            "1073741824",
+        )
+        output_limit_text = _text_with_default(
+            input_fn,
+            "EPUB 最大输出字节数",
+            "1073741824",
+        )
+        timeout_text = _text_with_default(input_fn, "Pandoc 超时秒数", "120")
+    except KeyboardInterrupt:
+        print("已取消 EPUB 候选构建。", file=output)
+        return
+    if not all((input_root, catalog, source_root, output_root, pandoc)):
+        print("必填项为空，已取消 EPUB 候选构建。", file=output)
+        return
+    try:
+        chapter_limit = _positive_integer(chapter_limit_text, maximum=1_073_741_824)
+        total_limit = _positive_integer(total_limit_text, maximum=1_073_741_824)
+        output_limit = _positive_integer(output_limit_text, maximum=1_073_741_824)
+        timeout = _positive_integer(timeout_text, maximum=86_400)
+    except ValueError:
+        print("EPUB 字节上限或超时值超出有效范围；未启动构建。", file=output)
+        return
+    arguments = [
+        "--input-root",
+        input_root,
+        "--catalog",
+        catalog,
+        "--source-root",
+        source_root,
+        "--source-manifest",
+        manifest,
+        "--output-root",
+        output_root,
+        "--pandoc",
+        pandoc,
+        "--max-chapter-bytes",
+        str(chapter_limit),
+        "--max-total-bytes",
+        str(total_limit),
+        "--max-output-bytes",
+        str(output_limit),
+        "--timeout-seconds",
+        str(timeout),
+    ]
+    summary = (
+        "将只读显式 EPUB catalog、所选译文 Markdown 与来源 manifest，"
+        "按 Pandoc 精确版本和给定资源上限创建新的 candidate.epub 与哈希 sidecar；"
+        "该产物不是已审核或可发行 EPUB，不调用 Provider。输出目录可能自动创建，"
+        "同一 work/build ID 的现存候选不会覆盖。"
+        f"\n译文输入：{input_root}\ncatalog：{catalog}"
+        f"\n来源：{source_root} / {manifest}\n输出根目录：{output_root}"
+        f"\n限制：单章 {chapter_limit} bytes；总输入 {total_limit} bytes；"
+        f"输出 {output_limit} bytes；超时 {timeout} 秒"
+    )
+    _run_confirmed_action(
+        "build_epub_candidate.py",
+        arguments,
+        summary,
+        "确认构建此 EPUB 候选？输入 yes 确认 > ",
+        "EPUB candidate 已构建；请核对 build sidecar 和 Pandoc 结构检查结果。",
+        "EPUB 候选构建未完成",
+        process_runner,
+        input_fn,
+        output,
+    )
+
+
 def _nonnegative_integer(value: str) -> int:
     try:
         parsed = int(value)
@@ -1251,6 +3459,23 @@ def _positive_integer(value: str, *, maximum: int | None = None) -> int:
     except ValueError as exc:
         raise ValueError from exc
     if parsed < 1 or (maximum is not None and parsed > maximum):
+        raise ValueError
+    return parsed
+
+
+def _nonnegative_float(value: str) -> float:
+    try:
+        parsed = float(value)
+    except ValueError as exc:
+        raise ValueError from exc
+    if parsed < 0 or not math.isfinite(parsed):
+        raise ValueError
+    return parsed
+
+
+def _positive_float(value: str) -> float:
+    parsed = _nonnegative_float(value)
+    if parsed <= 0:
         raise ValueError
     return parsed
 
@@ -1277,6 +3502,83 @@ def _is_reparse_point(path: Path) -> bool:
     return path.is_symlink() or (callable(is_junction) and is_junction())
 
 
+def _resolve_private_evaluation_dataset(path_text: str) -> Path:
+    if not path_text.strip():
+        raise ValueError("Evaluation dataset path is empty.")
+    candidate = Path(path_text)
+    if _is_reparse_point(candidate):
+        raise ValueError("Evaluation dataset must not be a link.")
+    resolved = candidate.resolve(strict=True)
+    if not resolved.is_file():
+        raise ValueError("Evaluation dataset must be a regular file.")
+    repository = REPO_ROOT.resolve(strict=True)
+    try:
+        common = os.path.commonpath(
+            (
+                os.path.normcase(str(repository)),
+                os.path.normcase(str(resolved)),
+            )
+        )
+    except ValueError:
+        common = ""
+    if common == os.path.normcase(str(repository)):
+        raise ValueError("Evaluation dataset must be outside the repository.")
+    return resolved
+
+
+def _resolve_private_evaluation_output_directory(path_text: str) -> Path:
+    if not path_text.strip():
+        raise ValueError("Evaluation output directory is empty.")
+    candidate = Path(path_text)
+    if not candidate.is_absolute():
+        raise ValueError("Evaluation output directory must be absolute.")
+    if _is_reparse_point(candidate):
+        raise ValueError("Evaluation output directory must not be a link.")
+    resolved = candidate.resolve(strict=True)
+    if not resolved.is_dir():
+        raise ValueError("Evaluation output must be an existing directory.")
+    repository = REPO_ROOT.resolve(strict=True)
+    try:
+        common = os.path.commonpath(
+            (
+                os.path.normcase(str(repository)),
+                os.path.normcase(str(resolved)),
+            )
+        )
+    except ValueError:
+        common = ""
+    if common == os.path.normcase(str(repository)):
+        raise ValueError("Evaluation output directory must be outside the repository.")
+    return resolved
+
+
+def _resolve_private_new_file(path_text: str) -> Path:
+    if not path_text.strip():
+        raise ValueError("Output path is empty.")
+    candidate = Path(path_text)
+    if not candidate.is_absolute() or not candidate.name:
+        raise ValueError("Output path must be absolute.")
+    if _is_reparse_point(candidate.parent) or not candidate.parent.is_dir():
+        raise ValueError("Output parent must be an existing, non-linked directory.")
+    parent = candidate.parent.resolve(strict=True)
+    target = resolve_child_path(str(parent), candidate.name, allow_missing=True)
+    if _is_reparse_point(target) or target.exists():
+        raise ValueError("Output path already exists or is linked.")
+    repository = REPO_ROOT.resolve(strict=True)
+    try:
+        common = os.path.commonpath(
+            (
+                os.path.normcase(str(repository)),
+                os.path.normcase(str(target)),
+            )
+        )
+    except ValueError:
+        common = ""
+    if common == os.path.normcase(str(repository)):
+        raise ValueError("Output path must be outside the repository.")
+    return target
+
+
 def _prompt_path(
     input_fn: Callable[[str], str],
     prompt: str,
@@ -1285,6 +3587,42 @@ def _prompt_path(
     if default:
         return _text_with_default(input_fn, prompt, default)
     return input_fn(f"{prompt}（留空取消）> ").strip()
+
+
+_RELATIVE_PATH_ARGUMENTS = frozenset(
+    {
+        "--ai-index",
+        "--bundle-set",
+        "--catalog",
+        "--checkpoint",
+        "--edition-manifest",
+        "--manifest",
+    }
+)
+
+
+def _normalize_relative_path_arguments(arguments: list[str]) -> list[str]:
+    normalized = list(arguments)
+    for index, option in enumerate(normalized[:-1]):
+        if option not in _RELATIVE_PATH_ARGUMENTS:
+            continue
+        value = normalized[index + 1]
+        windows_path = PureWindowsPath(value)
+        if windows_path.drive or windows_path.root:
+            continue
+        normalized[index + 1] = value.replace("\\", "/")
+    return normalized
+
+
+def _process_runner_with_relative_path_normalization(
+    process_runner: Callable[..., subprocess.CompletedProcess],
+) -> Callable[..., subprocess.CompletedProcess]:
+    def run(arguments, *args, **kwargs):
+        if isinstance(arguments, (list, tuple)):
+            arguments = _normalize_relative_path_arguments(list(arguments))
+        return process_runner(arguments, *args, **kwargs)
+
+    return run
 
 
 def _run_project_setup(
@@ -1443,12 +3781,373 @@ def _run_project_setup(
     print("会话项目已设置；退出统一入口后自动丢弃。", file=output)
 
 
+def _select_knowledge_artifact(
+    input_fn: Callable[[str], str],
+    output: TextIO,
+) -> str | None:
+    return select_option(
+        "知识类型",
+        (
+            ("glossary", "术语表 Glossary"),
+            ("summary", "全书概要"),
+        ),
+        input_fn=input_fn,
+        output=output,
+    )
+
+
+def _run_knowledge_review_prepare(
+    process_runner: Callable[..., subprocess.CompletedProcess],
+    input_fn: Callable[[str], str],
+    output: TextIO,
+    project_context: dict[str, str] | None = None,
+) -> None:
+    try:
+        artifact_kind = _select_knowledge_artifact(input_fn, output)
+        if artifact_kind is None:
+            print("已取消知识审核模板准备。", file=output)
+            return
+        knowledge_root = _prompt_path(
+            input_fn,
+            "候选知识目录",
+            _project_default(project_context, "knowledge_root"),
+        )
+        filename = input_fn("新待审回执文件名（相对知识目录）> ").strip()
+    except KeyboardInterrupt:
+        print("已取消知识审核模板准备。", file=output)
+        return
+    if not knowledge_root or not filename:
+        print("必填项为空，已取消知识审核模板准备。", file=output)
+        return
+    if Path(filename).name != filename or filename in {".", ".."}:
+        print("回执必须是知识目录中的单个文件名；未启动工具。", file=output)
+        return
+    if artifact_kind == "glossary":
+        script_name = "apply_knowledge_review.py"
+        arguments = [
+            "--knowledge-root",
+            knowledge_root,
+            "--create-template",
+            filename,
+        ]
+        summary = (
+            "将读取术语表候选及 provenance，按候选字节摘要排他创建所有决定均为 pending 的人工审核模板；"
+            "不读取章节正文、不调用 Provider，模板自身不能发布术语表。"
+        )
+    else:
+        script_name = "apply_story_summary_review.py"
+        arguments = [
+            "--knowledge-root",
+            knowledge_root,
+            "--create-template",
+            filename,
+        ]
+        summary = (
+            "将读取全书概要及来源 provenance，按候选字节摘要排他创建 pending 人工审核模板；"
+            "不调用 Provider，模板自身不能发布概要。"
+        )
+    _run_confirmed_action(
+        script_name,
+        arguments,
+        f"{summary}\n知识目录：{knowledge_root}\n新回执：{filename}",
+        "确认创建待审回执？输入 yes 确认 > ",
+        "知识人工审核模板已创建；需由审核者填写决定与理由后才能发布。",
+        "知识人工审核模板未创建",
+        process_runner,
+        input_fn,
+        output,
+    )
+
+
+def _run_knowledge_publish(
+    process_runner: Callable[..., subprocess.CompletedProcess],
+    input_fn: Callable[[str], str],
+    output: TextIO,
+    project_context: dict[str, str] | None = None,
+) -> None:
+    try:
+        artifact_kind = _select_knowledge_artifact(input_fn, output)
+        if artifact_kind is None:
+            print("已取消知识发布。", file=output)
+            return
+        knowledge_root = _prompt_path(
+            input_fn,
+            "候选知识目录",
+            _project_default(project_context, "knowledge_root"),
+        )
+        receipt = input_fn("已完成的审核回执文件名> ").strip()
+        output_name = input_fn("新 reviewed artifact 文件名> ").strip()
+        source_root = _prompt_path(
+            input_fn,
+            "来源归档根目录",
+            _project_default(project_context, "source_root"),
+        )
+        manifest = _text_with_default(
+            input_fn,
+            "来源 manifest 相对路径",
+            _project_default(project_context, "manifest", "source_manifest.json"),
+        )
+        source_input_root = _prompt_path(
+            input_fn,
+            "已核验 AI 输入根目录（可选）",
+            _project_default(project_context, "ai_root"),
+        )
+        bundle_scope = None
+        if artifact_kind == "glossary":
+            bundle_scope = select_option(
+                "术语表来源范围",
+                (
+                    ("full-book", "核验完整 AI book bundle"),
+                    ("chapter-local", "核验候选声明的局部来源"),
+                ),
+                default="full-book",
+                input_fn=input_fn,
+                output=output,
+            )
+            if bundle_scope is None:
+                print("已取消知识发布。", file=output)
+                return
+            if bundle_scope == "full-book":
+                catalog = _prompt_path(
+                    input_fn,
+                    "当前 catalog 相对来源根目录路径",
+                    _project_default(project_context, "catalog"),
+                )
+                checkpoint = _prompt_path(
+                    input_fn,
+                    "当前完整 checkpoint 相对来源根目录路径",
+                    _project_default(project_context, "checkpoint"),
+                )
+                bundle_set = _prompt_path(
+                    input_fn,
+                    "当前 verified bundle-set 相对来源根目录路径",
+                    _project_default(project_context, "bundle_set"),
+                )
+                human_root = _prompt_path(
+                    input_fn,
+                    "人读版目录",
+                    _project_default(project_context, "human_root"),
+                )
+                ai_root = _prompt_path(
+                    input_fn,
+                    "AI 版目录",
+                    _project_default(project_context, "ai_root"),
+                )
+                edition_manifest = _text_with_default(
+                    input_fn,
+                    "双版本 manifest 相对路径",
+                    _project_default(
+                        project_context,
+                        "edition_manifest",
+                        "source_editions_manifest.json",
+                    ),
+                )
+            else:
+                catalog = checkpoint = bundle_set = human_root = ai_root = ""
+                edition_manifest = ""
+    except KeyboardInterrupt:
+        print("已取消知识发布。", file=output)
+        return
+    if not all((knowledge_root, receipt, output_name, source_root, manifest)):
+        print("必填项为空，已取消知识发布。", file=output)
+        return
+    if any(
+        Path(name).name != name or name in {".", ".."}
+        for name in (receipt, output_name)
+    ):
+        print("审核回执与输出必须是知识目录中的单个文件名；未启动工具。", file=output)
+        return
+
+    if artifact_kind == "glossary":
+        if bundle_scope == "full-book" and not all(
+            (catalog, checkpoint, bundle_set, human_root, ai_root, edition_manifest)
+        ):
+            print("完整 book bundle 参数不完整；未启动发布。", file=output)
+            return
+        arguments = [
+            "--knowledge-root",
+            knowledge_root,
+            "--source-root",
+            source_root,
+            "--manifest",
+            manifest,
+            "--review",
+            receipt,
+            "--output",
+            output_name,
+        ]
+        if bundle_scope == "full-book":
+            arguments.extend(
+                (
+                    "--require-full-book-coverage",
+                    "--catalog",
+                    catalog,
+                    "--checkpoint",
+                    checkpoint,
+                    "--bundle-set",
+                    bundle_set,
+                    "--human-root",
+                    human_root,
+                    "--ai-root",
+                    ai_root,
+                    "--edition-manifest",
+                    edition_manifest,
+                )
+            )
+        summary = (
+            "将复核术语候选、回执、来源证据和当前 manifest；"
+            "完整全书模式还会加载并验证当前 AI book bundle。"
+            "只有所有术语决定及来源门禁通过才会排他创建 reviewed glossary；"
+            "检查过程会读取被引用的本地来源正文，不调用 Provider。"
+        )
+        script_name = "apply_knowledge_review.py"
+    else:
+        if not output_name.lower().endswith(".json"):
+            print("已审核概要输出文件名必须以 .json 结尾；未启动工具。", file=output)
+            return
+        arguments = [
+            "--knowledge-root",
+            knowledge_root,
+            "--source-root",
+            source_root,
+            "--manifest",
+            manifest,
+            "--review",
+            receipt,
+            "--output",
+            output_name,
+        ]
+        if source_input_root:
+            arguments.extend(("--source-input-root", source_input_root))
+        summary = (
+            "将验证概要候选/来源 provenance、人工批准回执和当前 source manifest，"
+            "读取来源正文重验版本与 claim evidence 后排他创建 reviewed summary bundle；"
+            "不调用 Provider。"
+        )
+        script_name = "apply_story_summary_review.py"
+    _run_confirmed_action(
+        script_name,
+        arguments,
+        (
+            f"{summary}\n知识目录：{knowledge_root}\n来源根目录：{source_root}"
+            f"\n审核回执：{receipt}\n新输出：{output_name}"
+        ),
+        "确认创建已批准知识 artifact？输入 yes 确认 > ",
+        "已批准知识 artifact 已创建；请核对来源摘要和输出路径。",
+        "知识发布未完成",
+        process_runner,
+        input_fn,
+        output,
+    )
+
+
+def _knowledge_capability_for_cli(output: TextIO) -> dict | None | bool:
+    try:
+        profile_path = Path(default_profile_path())
+        try:
+            profile_mode = profile_path.lstat().st_mode
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise ValueError("API_DIAG_PROFILE_UNREADABLE") from exc
+        if not stat.S_ISREG(profile_mode):
+            raise ValueError("API_DIAG_PROFILE_NOT_REGULAR")
+        return load_api_profile_knowledge_capability(profile_path)
+    except (OSError, TypeError, ValueError) as exc:
+        code = str(exc)
+        if not re.fullmatch(r"API_DIAG_[A-Z_]+", code):
+            code = "API_DIAG_CAPABILITY_UNAVAILABLE"
+        print(
+            f"无法将知识职责绑定到已登记的 API 能力（{code}）；"
+            "未启动预检或 Provider。请先通过 /api 和 /api-capabilities 检查。",
+            file=output,
+        )
+        return False
+
+
+def _expected_knowledge_capability_arguments(capability: dict) -> list[str]:
+    names = {
+        "provider_id": "--expected-provider-id",
+        "endpoint_sha256": "--expected-endpoint-sha256",
+        "protocol": "--expected-protocol",
+        "capability_sha256": "--expected-capability-sha256",
+    }
+    return [
+        argument
+        for field, name in names.items()
+        for argument in (name, capability[field])
+    ]
+
+
+def _knowledge_capability_is_current(capability: dict) -> bool:
+    try:
+        current = load_api_profile_knowledge_capability(default_profile_path())
+    except (OSError, TypeError, ValueError):
+        return False
+    return current == capability
+
+
+def _api_role_capability_for_cli(
+    role: str,
+    output: TextIO,
+) -> dict | None | bool:
+    try:
+        profile_path = Path(default_profile_path())
+        try:
+            profile_mode = profile_path.lstat().st_mode
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise ValueError("API_DIAG_PROFILE_UNREADABLE") from exc
+        if not stat.S_ISREG(profile_mode):
+            raise ValueError("API_DIAG_PROFILE_NOT_REGULAR")
+        return load_api_profile_role_capability(profile_path, role=role)
+    except (OSError, TypeError, ValueError) as exc:
+        code = str(exc)
+        if not re.fullmatch(r"API_DIAG_[A-Z_]+", code):
+            code = "API_DIAG_CAPABILITY_UNAVAILABLE"
+        print(
+            f"无法将 {role} 职责绑定到已登记的 API 能力（{code}）；"
+            "未启动预检或 Provider。请先通过 /api 和 /api-capabilities 检查。",
+            file=output,
+        )
+        return False
+
+
+def _expected_api_role_capability_arguments(capability: dict) -> list[str]:
+    fields = {
+        "provider_id": "--expected-provider-id",
+        "endpoint_sha256": "--expected-endpoint-sha256",
+        "protocol": "--expected-protocol",
+        "capability_sha256": "--expected-capability-sha256",
+    }
+    return [
+        argument
+        for field, name in fields.items()
+        for argument in (name, capability[field])
+    ]
+
+
+def _api_role_capability_is_current(capability: dict, role: str) -> bool:
+    try:
+        current = load_api_profile_role_capability(
+            default_profile_path(),
+            role=role,
+        )
+    except (OSError, TypeError, ValueError):
+        return False
+    return current == capability
+
+
 def _run_knowledge_plan(
     process_runner: Callable[..., subprocess.CompletedProcess],
     input_fn: Callable[[str], str],
     output: TextIO,
     project_context: dict[str, str] | None = None,
 ) -> None:
+    capability = _knowledge_capability_for_cli(output)
+    if capability is False:
+        return
     try:
         source_root = _prompt_path(
             input_fn,
@@ -1501,17 +4200,24 @@ def _run_knowledge_plan(
             "AI 版目录",
             _project_default(project_context, "ai_root"),
         )
-        tokenizer_json = input_fn("匹配模型的 tokenizer.json 路径 > ").strip()
-        model_id = input_fn("本次声明的模型 ID > ").strip()
+        if capability is None:
+            tokenizer_json = input_fn("匹配模型的 tokenizer.json 路径 > ").strip()
+            model_id = input_fn("本次声明的模型 ID > ").strip()
+        else:
+            tokenizer_json = capability["tokenizer_path"]
+            model_id = capability["model_id"]
+            context_window_tokens = capability["context_window_tokens"]
+            max_output_tokens = capability["max_output_tokens"]
         max_input_characters = _positive_integer(
             input_fn("最大输入字符数 > ").strip()
         )
-        context_window_tokens = _positive_integer(
-            input_fn("context window tokens > ").strip()
-        )
-        max_output_tokens = _positive_integer(
-            input_fn("每次最大输出 tokens > ").strip()
-        )
+        if capability is None:
+            context_window_tokens = _positive_integer(
+                input_fn("context window tokens > ").strip()
+            )
+            max_output_tokens = _positive_integer(
+                input_fn("每次最大输出 tokens > ").strip()
+            )
         safety_margin_tokens = _positive_integer(
             input_fn("安全余量 tokens > ").strip()
         )
@@ -1576,13 +4282,32 @@ def _run_knowledge_plan(
         "--max-provider-calls",
         str(max_provider_calls),
     ]
+    if capability is not None:
+        arguments.append("--require-registered-capability")
+        capability_summary = (
+            f"\n已绑定 API 能力登记：{capability['provider_id']} / {model_id} / "
+            f"{capability['protocol']}（来源类型={capability['source_kind']}；"
+            "登记声明未经在线验证）"
+        )
+    else:
+        capability_summary = (
+            f"\n模型仅按调用者声明：{model_id}；当前无向导 profile，"
+            "端点、模型匹配与能力未验证。"
+        )
     summary = (
         "将本地读取并验证所选 AI bundle 和 tokenizer，计算分批 token/调用计划；"
         "不读取凭据、不联网、不写候选或其他文件、不输出原文。"
-        f"\n模型仅按调用者声明：{model_id}；端点兼容性、模型匹配和费用仍未核验。"
+        f"{capability_summary}"
         f"\n归档：{source_root}\ncatalog：{catalog}\ncheckpoint：{checkpoint}"
         f"\nbundle-set：{bundle_set}\nmanifests：{manifest} / {edition_manifest}"
-        f"\n人读版：{human_root}\nAI 版：{ai_root}\ntokenizer：{tokenizer_json}"
+        f"\n人读版：{human_root}\nAI 版：{ai_root}"
+    )
+    summary += (
+            f"\ntokenizer：{tokenizer_json}"
+            if capability is None
+            else ""
+    )
+    summary += (
         f"\n限制：characters={max_input_characters}, context={context_window_tokens}, "
         f"output={max_output_tokens}, safety={safety_margin_tokens}, "
         f"message_overhead={message_overhead_tokens}, calls={max_provider_calls}"
@@ -1604,6 +4329,9 @@ def _run_knowledge_generation(
     output: TextIO,
     project_context: dict[str, str] | None = None,
 ) -> None:
+    capability = _knowledge_capability_for_cli(output)
+    if capability is False:
+        return
     try:
         source_root = _prompt_path(
             input_fn,
@@ -1656,17 +4384,24 @@ def _run_knowledge_generation(
         )
         project = input_fn("项目名（与 JSON 配置二选一）> ").strip()
         config_file = input_fn("JSON 配置文件路径（与项目名二选一）> ").strip()
-        tokenizer_json = input_fn("匹配模型的 tokenizer.json 路径 > ").strip()
-        model_id = input_fn("计划使用的实际请求模型 ID > ").strip()
+        if capability is None:
+            tokenizer_json = input_fn("匹配模型的 tokenizer.json 路径 > ").strip()
+            model_id = input_fn("计划使用的实际请求模型 ID > ").strip()
+        else:
+            tokenizer_json = capability["tokenizer_path"]
+            model_id = capability["model_id"]
+            context_window_tokens = capability["context_window_tokens"]
+            max_output_tokens = capability["max_output_tokens"]
         max_input_characters = _positive_integer(
             input_fn("最大输入字符数 > ").strip()
         )
-        context_window_tokens = _positive_integer(
-            input_fn("context window tokens > ").strip()
-        )
-        max_output_tokens = _positive_integer(
-            input_fn("每次最大输出 tokens > ").strip()
-        )
+        if capability is None:
+            context_window_tokens = _positive_integer(
+                input_fn("context window tokens > ").strip()
+            )
+            max_output_tokens = _positive_integer(
+                input_fn("每次最大输出 tokens > ").strip()
+            )
         safety_margin_tokens = _positive_integer(
             input_fn("安全余量 tokens > ").strip()
         )
@@ -1764,6 +4499,8 @@ def _run_knowledge_generation(
         "--max-provider-calls",
         str(max_provider_calls),
     ]
+    if capability is not None:
+        plan_arguments.append("--require-registered-capability")
     print(
         "只读预检将核验当前 verified AI bundle 和 tokenizer，并计算请求预算；"
         "不读取凭据、不联网、不写文件，也不会输出来源正文。",
@@ -1816,23 +4553,48 @@ def _run_knowledge_generation(
                 report["book_bundle"].get("ai_bundle_relative_path"),
                 str,
             )
+            or report.get("model_id") != model_id
+            or report.get("model_id_source")
+            != (
+                "saved_api_profile_capability_registry"
+                if capability is not None
+                else "caller_declared_not_verified"
+            )
+            or report.get("api_capability")
+            != (
+                {
+                    "provider_id": capability["provider_id"],
+                    "endpoint_sha256": capability["endpoint_sha256"],
+                    "protocol": capability["protocol"],
+                    "capability_sha256": capability["capability_sha256"],
+                }
+                if capability is not None
+                else None
+            )
         ):
             raise ValueError
     except (TypeError, json.JSONDecodeError, ValueError):
         print("知识预算预检未返回有效报告；未启动 Provider 调用。", file=output)
         return
 
+    capability_status = (
+        f"\n能力登记绑定：{capability['provider_id']} / "
+        f"{capability['protocol']}；登记值不是在线验证。"
+        if capability is not None
+        else "\n模型、tokenizer 与端点匹配仅为调用者声明，尚未核验。"
+    )
     print(
         "预检通过："
         f"{report['episode_count']} 话，{report['paragraph_count']} 段，"
         f"{report['extraction_batch_count']} 个抽取批次，至少 "
         f"{report['minimum_provider_calls']} 次、最多 "
         f"{report['max_provider_calls']} 次请求。"
-        f"\n模型声明：{model_id}；tokenizer SHA-256：{report['tokenizer_sha256']}"
+        f"\n模型：{model_id}；tokenizer SHA-256：{report['tokenizer_sha256']}"
+        f"{capability_status}"
         f"\n候选目录：{candidate_dir}"
         "\n下一步会把日文来源文本与提取出的知识候选发送给所选 Provider，"
-        "类别为 source_text 和 book_knowledge。端点、实际费用及 tokenizer/模型兼容性"
-        "仍需项目配置与服务方核实；单次未知响应会留下 intent 并阻止自动重发。",
+        "类别为 source_text 和 book_knowledge。实际费用及模型、tokenizer 的上游兼容性"
+        "仍需服务方证据确认；单次未知响应会留下 intent 并阻止自动重发。",
         file=output,
     )
     try:
@@ -1844,6 +4606,24 @@ def _run_knowledge_generation(
         return
     if confirmation != "yes":
         print("已取消；Provider 未被调用。", file=output)
+        return
+
+    if capability is not None and not _knowledge_capability_is_current(capability):
+        print(
+            "API profile 或能力登记已在预检后变化；请重新预检。"
+            "未加载 API 凭据，也未调用 Provider。",
+            file=output,
+        )
+        return
+
+    provider_runner = _process_runner_with_saved_profile(
+        process_runner,
+        input_fn,
+        output,
+        include_embedding_credentials=False,
+        include_decision_credentials=False,
+    )
+    if provider_runner is None:
         return
 
     execution_arguments = [
@@ -1891,8 +4671,12 @@ def _run_knowledge_generation(
         "--expected-tokenizer-sha256",
         report["tokenizer_sha256"],
     ]
+    if capability is not None:
+        execution_arguments.extend(
+            _expected_knowledge_capability_arguments(capability)
+        )
     try:
-        result = process_runner(
+        result = provider_runner(
             [
                 sys.executable,
                 str(REPO_ROOT / "scripts" / "auto_extract_knowledge.py"),
@@ -1931,6 +4715,9 @@ def _run_knowledge_review_plan(
     output: TextIO,
     project_context: dict[str, str] | None = None,
 ) -> None:
+    capability = _api_role_capability_for_cli("KNOWLEDGE_REVIEW_MODEL", output)
+    if capability is False:
+        return
     try:
         source_root = _prompt_path(
             input_fn,
@@ -1999,14 +4786,20 @@ def _run_knowledge_review_plan(
         if not all(required_paths):
             print("必填路径为空，已取消知识候选审核预检。", file=output)
             return
-        tokenizer_json = input_fn("匹配模型的 tokenizer.json 路径 > ").strip()
-        model_id = input_fn("本次声明的审核模型 ID > ").strip()
-        context_window_tokens = _positive_integer(
-            input_fn("context window tokens > ").strip()
-        )
-        max_output_tokens = _positive_integer(
-            input_fn("每次最大输出 tokens > ").strip()
-        )
+        if capability is None:
+            tokenizer_json = input_fn("匹配模型的 tokenizer.json 路径 > ").strip()
+            model_id = input_fn("本次声明的审核模型 ID > ").strip()
+            context_window_tokens = _positive_integer(
+                input_fn("context window tokens > ").strip()
+            )
+            max_output_tokens = _positive_integer(
+                input_fn("每次最大输出 tokens > ").strip()
+            )
+        else:
+            tokenizer_json = capability["tokenizer_path"]
+            model_id = capability["model_id"]
+            context_window_tokens = capability["context_window_tokens"]
+            max_output_tokens = capability["max_output_tokens"]
         safety_margin_tokens = _positive_integer(
             input_fn("安全余量 tokens > ").strip()
         )
@@ -2065,17 +4858,28 @@ def _run_knowledge_review_plan(
         "--max-provider-calls",
         str(max_provider_calls),
     ]
+    if capability is not None:
+        arguments.extend(
+            _expected_api_role_capability_arguments(capability)
+        )
+    capability_summary = (
+        f"\n知识审核职责 API 能力已登记：{capability['provider_id']} / "
+        f"{model_id} / {capability['protocol']}；此登记是本地声明，"
+        "不代表 endpoint 或模型能力已在线验证。"
+        if capability is not None
+        else f"\n模型仅按调用者声明：{model_id}；模型/tokenizer 匹配、"
+        "endpoint 和费用均未核验。"
+    )
     summary = (
         "将本地读取并验证当前完整 AI bundle、知识候选和 tokenizer，"
         "计算证据审核批次与 token 预算；不读取凭据、不联网、不写文件、"
         "不输出原文或候选证据段落。"
-        f"\n模型仅按调用者声明：{model_id}；模型/tokenizer 匹配、"
-        "endpoint 和费用均未核验。"
-        f"\n归档：{source_root}\ncatalog：{catalog}\ncheckpoint：{checkpoint}"
-        f"\nbundle-set：{bundle_set}\nmanifests：{manifest} / {edition_manifest}"
-        f"\n人读版：{human_root}\nAI 版：{ai_root}"
-        f"\n知识目录：{knowledge_root}\ntokenizer：{tokenizer_json}"
-        f"\n限制：context={context_window_tokens}, output={max_output_tokens}, "
+        + capability_summary
+        + f"\n归档：{source_root}\ncatalog：{catalog}\ncheckpoint：{checkpoint}"
+        + f"\nbundle-set：{bundle_set}\nmanifests：{manifest} / {edition_manifest}"
+        + f"\n人读版：{human_root}\nAI 版：{ai_root}"
+        + f"\n知识目录：{knowledge_root}\ntokenizer：{tokenizer_json}"
+        + f"\n限制：context={context_window_tokens}, output={max_output_tokens}, "
         f"safety={safety_margin_tokens}, message_overhead={message_overhead_tokens}, "
         f"calls={max_provider_calls}"
     )
@@ -2096,6 +4900,9 @@ def _run_knowledge_review(
     output: TextIO,
     project_context: dict[str, str] | None = None,
 ) -> None:
+    capability = _api_role_capability_for_cli("KNOWLEDGE_REVIEW_MODEL", output)
+    if capability is False:
+        return
     try:
         source_root = _prompt_path(
             input_fn,
@@ -2148,14 +4955,22 @@ def _run_knowledge_review(
         )
         project = input_fn("项目名（与 JSON 配置二选一）> ").strip()
         config_file = input_fn("JSON 配置文件路径（与项目名二选一）> ").strip()
-        tokenizer_json = input_fn("匹配实际请求模型的 tokenizer.json 路径 > ").strip()
-        model_id = input_fn("实际请求模型 ID > ").strip()
-        context_window_tokens = _positive_integer(
-            input_fn("context window tokens > ").strip()
-        )
-        max_output_tokens = _positive_integer(
-            input_fn("每次最大输出 tokens > ").strip()
-        )
+        if capability is None:
+            tokenizer_json = input_fn(
+                "匹配实际请求模型的 tokenizer.json 路径 > "
+            ).strip()
+            model_id = input_fn("实际请求模型 ID > ").strip()
+            context_window_tokens = _positive_integer(
+                input_fn("context window tokens > ").strip()
+            )
+            max_output_tokens = _positive_integer(
+                input_fn("每次最大输出 tokens > ").strip()
+            )
+        else:
+            tokenizer_json = capability["tokenizer_path"]
+            model_id = capability["model_id"]
+            context_window_tokens = capability["context_window_tokens"]
+            max_output_tokens = capability["max_output_tokens"]
         safety_margin_tokens = _positive_integer(
             input_fn("安全余量 tokens > ").strip()
         )
@@ -2230,6 +5045,10 @@ def _run_knowledge_review(
         "--max-provider-calls",
         str(max_provider_calls),
     ]
+    if capability is not None:
+        arguments.extend(
+            _expected_api_role_capability_arguments(capability)
+        )
     script = REPO_ROOT / "scripts" / "review_knowledge_candidates.py"
     print(
         "只读预检将核验当前 verified AI bundle、候选证据和 tokenizer，"
@@ -2273,11 +5092,33 @@ def _run_knowledge_review(
         return
     try:
         report = json.loads(plan_result.stdout)
+        expected_capability = (
+            {
+                field: capability[field]
+                for field in (
+                    "provider_id",
+                    "endpoint_sha256",
+                    "protocol",
+                    "capability_sha256",
+                )
+            }
+            if capability is not None
+            else None
+        )
         if (
             not isinstance(report, dict)
             or report.get("status") != "plan_ready"
             or report.get("model_id") != model_id
-            or report.get("model_id_source") != "caller_declared_not_verified"
+            or report.get("model_id_source")
+            != (
+                "saved_api_profile_capability_registry"
+                if capability is not None
+                else "caller_declared_not_verified"
+            )
+            or (
+                capability is not None
+                and report.get("api_capability") != expected_capability
+            )
             or type(report.get("review_candidate_count")) is not int
             or type(report.get("review_batch_count")) is not int
             or type(report.get("minimum_provider_calls")) is not int
@@ -2289,12 +5130,20 @@ def _run_knowledge_review(
         print("知识审核预检未返回有效报告；未启动 Provider 调用。", file=output)
         return
 
+    review_route_summary = (
+        f"\n知识审核职责 API 能力登记：{capability['provider_id']} / "
+        f"{model_id} / {capability['protocol']}；未在线验证 endpoint 或服务能力。"
+        if capability is not None
+        else f"\n模型仅按调用者声明：{model_id}；模型/tokenizer 匹配、"
+        "endpoint 和费用仍未核验。"
+    )
     print(
         "预检通过："
         f"{report['review_candidate_count']} 项候选，"
         f"{report['review_batch_count']} 批，至少 "
         f"{report['minimum_provider_calls']} 次请求。"
-        f"\n模型声明：{model_id}；tokenizer SHA-256：{report['tokenizer_sha256']}"
+        + review_route_summary
+        + f"\ntokenizer SHA-256：{report['tokenizer_sha256']}"
         f"\n候选目录：{knowledge_root}"
         "\n下一步会将候选知识及其引用的 AI 版证据段落发送到配置所选 Provider，"
         "类别为 source_text 和 book_knowledge。此命令只生成审核报告，不发布知识；"
@@ -2312,6 +5161,26 @@ def _run_knowledge_review(
     if confirmation != "yes":
         print("已取消；Provider 未被调用。", file=output)
         return
+    if capability is not None and not _api_role_capability_is_current(
+        capability,
+        "KNOWLEDGE_REVIEW_MODEL",
+    ):
+        print(
+            "知识审核职责 API 能力登记在预检后发生变化；Provider 未被调用。"
+            "请重新运行审核预检。",
+            file=output,
+        )
+        return
+
+    provider_runner = _process_runner_with_saved_profile(
+        process_runner,
+        input_fn,
+        output,
+        include_embedding_credentials=False,
+        include_decision_credentials=False,
+    )
+    if provider_runner is None:
+        return
 
     execution_arguments = [
         *arguments,
@@ -2322,7 +5191,7 @@ def _run_knowledge_review(
         project or config_file,
     ]
     try:
-        result = process_runner(
+        result = provider_runner(
             [
                 sys.executable,
                 str(script),
@@ -2501,6 +5370,282 @@ def _run_knowledge_check(
     )
 
 
+def _select_project_or_config(
+    input_fn: Callable[[str], str],
+    output: TextIO,
+) -> tuple[str, str] | None:
+    choice = select_option(
+        "项目配置来源",
+        (
+            ("project", "使用 projects/ 下的项目名"),
+            ("config", "使用显式 JSON 配置文件"),
+        ),
+        default="project",
+        input_fn=input_fn,
+        output=output,
+    )
+    if choice is None:
+        return None
+    if choice == "project":
+        value = input_fn("项目目录名> ").strip()
+        return ("--project", value) if value else None
+    value = _prompt_path(input_fn, "项目 JSON 配置文件路径")
+    return ("--config", value) if value else None
+
+
+def _run_tm_embedding_candidate(
+    process_runner: Callable[..., subprocess.CompletedProcess],
+    input_fn: Callable[[str], str],
+    output: TextIO,
+    project_context: dict[str, str] | None = None,
+) -> None:
+    try:
+        config_arg = _select_project_or_config(input_fn, output)
+        if config_arg is None:
+            print("配置来源为空或已取消，未生成 TM 候选。", file=output)
+            return
+        output_name = _text_with_default(
+            input_fn,
+            "TM 目录中的新候选文件名",
+            "translation_memory.reembedded.json",
+        )
+        batch_size_text = _text_with_default(input_fn, "嵌入批次大小", "50")
+    except KeyboardInterrupt:
+        print("已取消 TM 嵌入候选生成。", file=output)
+        return
+    if Path(output_name).name != output_name or not output_name.lower().endswith(".json"):
+        print("候选输出必须是 TM 目录中的 .json 文件名；未启动工具。", file=output)
+        return
+    try:
+        batch_size = _positive_integer(batch_size_text, maximum=512)
+    except ValueError:
+        print("嵌入批次大小必须为 1 至 512；未启动工具。", file=output)
+        return
+    arguments = [
+        config_arg[0],
+        config_arg[1],
+        "--output",
+        output_name,
+        "--batch-size",
+        str(batch_size),
+    ]
+    _run_confirmed_action(
+        "rebuild_tm_embeddings.py",
+        arguments,
+        (
+            "将从配置的 TM 选择并核验当前来源版本，向已配置 embedding Provider 发送所选原文段落，"
+            "创建新嵌入候选。候选 create-only；不修改原 TM 或 reviewed snapshot。"
+            "调用需要 source_text 授权，并可能产生费用；生成后仍需人工审核和显式切换。"
+            f"\n配置：{config_arg[1]}\n候选文件：{output_name}\n批次大小：{batch_size}"
+        ),
+        "确认向 embedding Provider 发送 TM 原文并创建候选？输入 yes 确认 > ",
+        "TM 嵌入候选已创建；请按回执核对摘要并进入人工审核。",
+        "TM 嵌入候选未创建",
+        process_runner,
+        input_fn,
+        output,
+        provider_action=True,
+        provider_environment="embedding",
+    )
+
+
+def _collect_tm_review_arguments(
+    input_fn: Callable[[str], str],
+    project_context: dict[str, str] | None,
+    *,
+    publish: bool,
+) -> tuple[list[str], str] | None:
+    tm_path = _prompt_path(
+        input_fn,
+        "当前 translation_memory.json 路径",
+        _project_default(project_context, "tm_path"),
+    )
+    source_root = _prompt_path(
+        input_fn,
+        "来源归档根目录",
+        _project_default(project_context, "source_root"),
+    )
+    translation_root = _prompt_path(
+        input_fn,
+        "译文根目录",
+        _project_default(project_context, "translation_root"),
+    )
+    manifest = _text_with_default(
+        input_fn,
+        "来源 manifest 相对路径",
+        _project_default(project_context, "manifest", "source_manifest.json"),
+    )
+    ai_root_default = _project_default(project_context, "ai_root")
+    if ai_root_default:
+        ai_root = (
+            input_fn(
+                f"AI edition 根目录（输入 - 按归档原文核验）"
+                f" [{ai_root_default}] > "
+            ).strip()
+            or ai_root_default
+        )
+    else:
+        ai_root = input_fn("AI edition 根目录（留空按归档原文核验）> ").strip()
+    if ai_root == "-":
+        ai_root = ""
+    edition_manifest = ""
+    ai_index = ""
+    if ai_root:
+        edition_manifest = _text_with_default(
+            input_fn,
+            "edition manifest 相对路径",
+            _project_default(
+                project_context,
+                "edition_manifest",
+                "source_editions_manifest.json",
+            ),
+        )
+        ai_index = _text_with_default(
+            input_fn,
+            "AI edition 索引相对路径",
+            _project_default(project_context, "ai_index", "catalog.json"),
+        )
+    if not all((tm_path, source_root, translation_root, manifest)):
+        return None
+    arguments = [
+        "--tm",
+        tm_path,
+        "--source-root",
+        source_root,
+        "--translation-root",
+        translation_root,
+        "--manifest",
+        manifest,
+    ]
+    if ai_root:
+        arguments.extend(
+            (
+                "--ai-root",
+                ai_root,
+                "--edition-manifest",
+                edition_manifest,
+                "--ai-index",
+                ai_index,
+            )
+        )
+    if publish:
+        receipt_name = input_fn("TM 目录中的已完成审核回执文件名> ").strip()
+        output_name = input_fn("新 reviewed TM 快照文件名> ").strip()
+        if not receipt_name or not output_name:
+            return None
+        if any(
+            Path(name).name != name or name in {".", ".."}
+            for name in (receipt_name, output_name)
+        ):
+            return None
+        receipt = str(Path(tm_path).parent / receipt_name)
+        arguments.extend(
+            (
+                "--review",
+                receipt,
+                "--output",
+                output_name,
+            )
+        )
+        details = (
+            f"TM：{tm_path}\n来源：{source_root}\n译文：{translation_root}"
+            f"\n回执：{receipt_name}\n新快照：{output_name}"
+        )
+    else:
+        filename = input_fn("新 pending TM 审核模板文件名> ").strip()
+        if (
+            not filename
+            or Path(filename).name != filename
+            or filename in {".", ".."}
+        ):
+            return None
+        arguments.extend(("--create-template", filename))
+        details = (
+            f"TM：{tm_path}\n来源：{source_root}\n译文：{translation_root}"
+            f"\n新回执：{filename}"
+        )
+    if ai_root:
+        details += (
+            f"\nAI 版：{ai_root}\n版次 manifest：{edition_manifest}"
+            f"\nAI 索引：{ai_index}"
+        )
+    return arguments, details
+
+
+def _run_tm_review_prepare(
+    process_runner: Callable[..., subprocess.CompletedProcess],
+    input_fn: Callable[[str], str],
+    output: TextIO,
+    project_context: dict[str, str] | None = None,
+) -> None:
+    try:
+        collected = _collect_tm_review_arguments(
+            input_fn,
+            project_context,
+            publish=False,
+        )
+    except KeyboardInterrupt:
+        print("已取消 TM 审核模板准备。", file=output)
+        return
+    if collected is None:
+        print("路径或文件名无效，已取消 TM 审核模板准备。", file=output)
+        return
+    arguments, details = collected
+    _run_confirmed_action(
+        "apply_tm_review.py",
+        arguments,
+        (
+            "将读取 TM、当前 manifest、所选原文与译文以核验来源/候选摘要，"
+            "再在 TM 文件所在目录排他创建全部为 pending 的回执；"
+            "回执不包含原文/译文，也不作审核决定，不调用 Provider。"
+            f"\n{details}"
+        ),
+        "确认创建 TM 人工审核回执？输入 yes 确认 > ",
+        "TM 审核模板已创建；所有 pair 仍须人工给出决定。",
+        "TM 审核模板未创建",
+        process_runner,
+        input_fn,
+        output,
+    )
+
+
+def _run_tm_review_publish(
+    process_runner: Callable[..., subprocess.CompletedProcess],
+    input_fn: Callable[[str], str],
+    output: TextIO,
+    project_context: dict[str, str] | None = None,
+) -> None:
+    try:
+        collected = _collect_tm_review_arguments(
+            input_fn,
+            project_context,
+            publish=True,
+        )
+    except KeyboardInterrupt:
+        print("已取消 reviewed TM 快照发布。", file=output)
+        return
+    if collected is None:
+        print("路径或文件名无效，已取消 reviewed TM 快照发布。", file=output)
+        return
+    arguments, details = collected
+    _run_confirmed_action(
+        "apply_tm_review.py",
+        arguments,
+        (
+            "将按回执逐 pair 核对决定，重验当前 TM 摘要、来源/译文与 manifest，"
+            "并排他创建独立 reviewed retrieval snapshot；原 TM 和现有快照不改写。"
+            "该操作不调用 Provider；切换运行时检索仍需显式配置。"
+            f"\n{details}"
+        ),
+        "确认创建 reviewed TM 快照？输入 yes 确认 > ",
+        "reviewed TM 快照已创建；当前运行配置未自动切换。",
+        "reviewed TM 快照未创建",
+        process_runner,
+        input_fn,
+        output,
+    )
+
+
 def _run_tm_check(
     process_runner: Callable[..., subprocess.CompletedProcess],
     input_fn: Callable[[str], str],
@@ -2595,6 +5740,380 @@ def _run_tm_check(
     )
 
 
+def _run_tm_ranking_evaluation(
+    script_name: str,
+    label: str,
+    process_runner: Callable[..., subprocess.CompletedProcess],
+    input_fn: Callable[[str], str],
+    output: TextIO,
+    *,
+    supports_human_scores: bool = False,
+) -> None:
+    human_score_labels_path = None
+    query_groups_path = None
+    try:
+        raw_path = _prompt_path(
+            input_fn,
+            "仓库外的匿名评测 JSON 路径",
+        )
+        if not raw_path:
+            print(f"已取消{label}。", file=output)
+            return
+        dataset_path = _resolve_private_evaluation_dataset(raw_path)
+        split = select_option(
+            "选择评测数据集",
+            (
+                ("development", "Development（默认，仅查看开发集）"),
+                ("held_out", "Held-out（仅在方案和门槛冻结后查看）"),
+            ),
+            default="development",
+            input_fn=input_fn,
+            output=output,
+        )
+        if split is not None and supports_human_scores:
+            human_score_text = input_fn(
+                "可选的仓库外 0–4 人工评分 sidecar 路径（留空跳过）> "
+            ).strip()
+            if human_score_text:
+                human_score_labels_path = _resolve_private_evaluation_dataset(
+                    human_score_text
+                )
+        if split is not None:
+            query_groups_text = input_fn(
+                "可选的仓库外匿名章节分组 sidecar 路径（留空跳过区间估计）> "
+            ).strip()
+            if query_groups_text:
+                query_groups_path = _resolve_private_evaluation_dataset(
+                    query_groups_text
+                )
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"{label}输入无效（{type(exc).__name__}）；未启动工具。", file=output)
+        return
+    except KeyboardInterrupt:
+        print(f"已取消{label}。", file=output)
+        return
+    if split is None:
+        print(f"已取消{label}。", file=output)
+        return
+
+    arguments = [str(dataset_path), "--split", split]
+    if human_score_labels_path is not None:
+        arguments.extend(
+            ("--human-score-labels", str(human_score_labels_path))
+        )
+    if query_groups_path is not None:
+        arguments.extend(("--query-groups", str(query_groups_path)))
+    score_summary = (
+        f"\n人工评分 sidecar：{human_score_labels_path}"
+        if human_score_labels_path is not None
+        else "\n人工评分 sidecar：未提供"
+    )
+    group_summary = (
+        f"\n匿名章节分组 sidecar：{query_groups_path}"
+        if query_groups_path is not None
+        else "\n匿名章节分组 sidecar：未提供"
+    )
+    _run_confirmed_read_only_script(
+        script_name,
+        arguments,
+        (
+            f"将只读本机匿名评测数据，输出所选 {split} split 的聚合指标；"
+            "不读取 API profile/凭据，不联网，不修改数据，也不输出 query/candidate ID。"
+            f"\n数据集：{dataset_path}\nsplit：{split}{score_summary}{group_summary}"
+        ),
+        label,
+        process_runner,
+        input_fn,
+        output,
+    )
+
+
+def _run_tm_decision_label(
+    process_runner: Callable[..., subprocess.CompletedProcess],
+    input_fn: Callable[[str], str],
+    output: TextIO,
+) -> None:
+    try:
+        worksheet_text = _prompt_path(
+            input_fn,
+            "仓库外的 Decision 人工标注工作表",
+        )
+        if not worksheet_text:
+            print("已取消 Decision 样本标注。", file=output)
+            return
+        worksheet = _resolve_private_evaluation_dataset(worksheet_text)
+        output_text = _prompt_path(
+            input_fn,
+            "仓库外的新建标注 trial JSON 绝对路径",
+        )
+        if not output_text:
+            print("已取消 Decision 样本标注。", file=output)
+            return
+        target = _resolve_private_new_file(output_text)
+        default_score_target = target.with_name(
+            f"{target.stem}.human-scores.json"
+        )
+        score_target = _resolve_private_new_file(str(default_score_target))
+        if score_target == target:
+            print("trial 与人工评分 sidecar 输出路径不能相同。", file=output)
+            return
+        reviewer = input_fn("审核者不透明标签（未经身份认证）> ").strip()
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", reviewer):
+            print("审核者标签无效，未启动标注工具。", file=output)
+            return
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"Decision 标注路径无效（{type(exc).__name__}）；未启动工具。", file=output)
+        return
+    except KeyboardInterrupt:
+        print("已取消 Decision 样本标注。", file=output)
+        return
+
+    _run_confirmed_create_only_script(
+        "label_tm_decision.py",
+        [
+            str(worksheet),
+            str(target),
+            "--reviewer",
+            reviewer,
+            "--human-score-output",
+            str(score_target),
+        ],
+        (
+            "将读取仓库外 worksheet，在本机终端以随机顺序展示 query 与 TM 原译对，"
+            "并创建带人工审核声明的 trial 输入及 0–4 人工评分 sidecar；"
+            "不读取 API profile/凭据、不联网、不调用 Provider。"
+            "两个输出必须都为新文件；原始数据访问权限仍取决于当前账户。"
+            f"\n工作表：{worksheet}\n审核者标签：{reviewer}"
+        ),
+        "Decision 样本标注",
+        str(target),
+        process_runner,
+        input_fn,
+        output,
+        additional_output_paths=(str(score_target),),
+    )
+
+
+def _run_tm_decision_label_agreement(
+    process_runner: Callable[..., subprocess.CompletedProcess],
+    input_fn: Callable[[str], str],
+    output: TextIO,
+) -> None:
+    try:
+        first_text = _prompt_path(input_fn, "第一位审核者的仓库外评分 sidecar")
+        if not first_text:
+            print("已取消 Decision 标注一致性评估。", file=output)
+            return
+        first_path = _resolve_private_evaluation_dataset(first_text)
+        second_text = _prompt_path(input_fn, "第二位审核者的仓库外评分 sidecar")
+        if not second_text:
+            print("已取消 Decision 标注一致性评估。", file=output)
+            return
+        second_path = _resolve_private_evaluation_dataset(second_text)
+        if first_path == second_path:
+            raise ValueError("Reviewer sidecar paths must be distinct.")
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(
+            f"Decision 标注一致性输入无效（{type(exc).__name__}）；未启动工具。",
+            file=output,
+        )
+        return
+    except KeyboardInterrupt:
+        print("已取消 Decision 标注一致性评估。", file=output)
+        return
+
+    _run_confirmed_read_only_script(
+        "compare_tm_decision_labels.py",
+        [str(first_path), str(second_path)],
+        (
+            "将只读两份仓库外 Decision 人工评分 sidecar，输出相关性、忠实度、"
+            "usable 标签及 0–4 评分的一致性聚合指标；不读取含原译文的 trial 文件，"
+            "不输出 query/candidate ID，不读取 API profile/凭据、不联网、不修改文件。"
+            "审核者标签只是操作者声明，不能证明身份或审核独立性。"
+            f"\n第一份 sidecar：{first_path}\n第二份 sidecar：{second_path}"
+        ),
+        "Decision 标注一致性评估",
+        process_runner,
+        input_fn,
+        output,
+    )
+
+
+def _run_tm_decision_trial(
+    process_runner: Callable[..., subprocess.CompletedProcess],
+    input_fn: Callable[[str], str],
+    output: TextIO,
+) -> None:
+    try:
+        trial_text = _prompt_path(
+            input_fn,
+            "仓库外的 Gemini Decision trial JSON",
+        )
+        if not trial_text:
+            print("已取消 Gemini Decision 试验。", file=output)
+            return
+        trial_path = _resolve_private_evaluation_dataset(trial_text)
+        output_text = _prompt_path(
+            input_fn,
+            "仓库外已有的试验输出目录",
+        )
+        if not output_text:
+            print("已取消 Gemini Decision 试验。", file=output)
+            return
+        output_directory = _resolve_private_evaluation_output_directory(
+            output_text
+        )
+        split = select_option(
+            "选择试验 split",
+            (
+                ("development", "Development"),
+                ("held_out", "Held-out（仅在方案冻结后运行）"),
+            ),
+            default="development",
+            input_fn=input_fn,
+            output=output,
+        )
+        if split is None:
+            print("已取消 Gemini Decision 试验。", file=output)
+            return
+        operation = select_option(
+            "Gemini Decision 试验操作",
+            (
+                ("dry-run", "本地预检，不读取配置或联网"),
+                ("send", "发送试验数据到 Google Gemini Decision 1"),
+                ("freeze-development", "冻结 development 结果"),
+                ("resolve-unknown", "处理 sent_unknown 请求"),
+            ),
+            default="dry-run",
+            input_fn=input_fn,
+            output=output,
+        )
+        if operation is None:
+            print("已取消 Gemini Decision 试验。", file=output)
+            return
+        if operation == "freeze-development" and split != "development":
+            print("只能冻结 development split；未启动试验工具。", file=output)
+            return
+
+        arguments = [
+            str(trial_path),
+            str(output_directory),
+            "--split",
+            split,
+        ]
+        query_id = None
+        resolution = None
+        if operation == "send":
+            arguments.append("--send")
+        elif operation == "freeze-development":
+            arguments.append("--freeze-development")
+        elif operation == "resolve-unknown":
+            query_id = input_fn("待处理的 query ID > ").strip()
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", query_id):
+                print("query ID 无效；未启动试验工具。", file=output)
+                return
+            resolution = select_option(
+                "sent_unknown 处理方式",
+                (
+                    (
+                        "confirmed_not_sent",
+                        "服务商记录确认未收到，解除后允许重试",
+                    ),
+                    ("record_as_error", "记录为错误并永久跳过重试"),
+                ),
+                input_fn=input_fn,
+                output=output,
+            )
+            if resolution is None:
+                print("已取消 Gemini Decision 消歧。", file=output)
+                return
+            arguments.extend(
+                (
+                    "--resolve-unknown",
+                    query_id,
+                    "--resolution",
+                    resolution,
+                )
+            )
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(
+            f"Gemini Decision 试验路径无效（{type(exc).__name__}）；未启动工具。",
+            file=output,
+        )
+        return
+    except (KeyboardInterrupt, EOFError):
+        print("已取消 Gemini Decision 试验。", file=output)
+        return
+
+    if operation == "send":
+        summary = (
+            "将把 query、日文原文与中文译文发送到已配置的 Google Gemini "
+            "Decision 1 binding；每条 query 一个共享 Noul/Choice/Score 请求，"
+            "费用不预估。请先核对 endpoint、source_text/translation_text "
+            "授权及预算。请求状态未知时不会自动重发。"
+        )
+    elif operation == "freeze-development":
+        summary = (
+            "将按已完成的 development checkpoint 写入冻结状态；不读取 "
+            "API profile/凭据，不联网。"
+        )
+    elif operation == "resolve-unknown":
+        summary = (
+            "将处理指定 sent_unknown intent。只有服务商侧记录确认未收到时才选 "
+            "confirmed_not_sent；否则可将其固定记录为 request_error。"
+        )
+    else:
+        summary = (
+            "只在本机校验 trial 输入和输出目录；不读取 API profile/凭据、"
+            "不联网、不写试验结果。"
+        )
+    print(
+        f"{summary}\nTrial：{trial_path}\n输出目录：{output_directory}"
+        f"\nsplit：{split}"
+        + (f"\nquery ID：{query_id}\nresolution：{resolution}" if query_id else ""),
+        file=output,
+    )
+    try:
+        confirmation = input_fn("启动该操作？输入 yes 确认 > ").strip().casefold()
+    except (KeyboardInterrupt, EOFError):
+        print("已取消 Gemini Decision 试验。", file=output)
+        return
+    if confirmation != "yes":
+        print("已取消 Gemini Decision 试验；未启动子命令。", file=output)
+        return
+
+    script = REPO_ROOT / "scripts" / "run_tm_decision_trial.py"
+    try:
+        result = process_runner(
+            [sys.executable, str(script), *arguments],
+            cwd=str(REPO_ROOT),
+            check=False,
+            shell=False,
+            stdin=None,
+            stdout=None,
+            stderr=None,
+        )
+    except (KeyboardInterrupt, EOFError, OSError, ValueError, subprocess.SubprocessError):
+        if operation == "send":
+            message = (
+                "Gemini Decision 发送已中断；先检查输出目录中的 sent_unknown "
+                "intent 和服务商状态，不要直接重试。"
+            )
+        else:
+            message = (
+                "Gemini Decision 本地操作已中断；检查输出目录中的 checkpoint/"
+                "intent 状态后再继续。"
+            )
+        print(message, file=output)
+        return
+    if result.returncode:
+        print(
+            f"Gemini Decision 试验未完成（退出码：{result.returncode}）；"
+            "检查输出目录的 checkpoint/intent 后再决定下一步。",
+            file=output,
+        )
+
+
 def dispatch(
     name: str,
     *,
@@ -2602,10 +6121,14 @@ def dispatch(
     input_fn: Callable[[str], str] = input,
     output: TextIO = sys.stdout,
     project_context: dict[str, str] | None = None,
+    line_mode: bool = False,
 ) -> bool:
     """Run one registered action; return False when the session should exit."""
+    process_runner = _process_runner_with_relative_path_normalization(
+        process_runner
+    )
     if name == "api":
-        _run_api_setup(process_runner, output)
+        _run_api_setup(process_runner, output, line_mode=line_mode)
     elif name == "project":
         if project_context is None:
             print("会话项目上下文不可用。", file=output)
@@ -2617,8 +6140,37 @@ def dispatch(
         print("已清除当前进程内的会话项目路径。", file=output)
     elif name == "status":
         _print_status(output)
+    elif name == "api-diagnose":
+        _print_api_diagnosis(output)
+    elif name == "api-capabilities":
+        _run_api_capabilities(
+            process_runner,
+            output,
+            line_mode=line_mode,
+        )
+    elif name == "source-ingest":
+        _run_source_ingestion(
+            process_runner,
+            input_fn,
+            output,
+            project_context,
+        )
+    elif name == "source-import":
+        _run_local_source_import(
+            process_runner,
+            input_fn,
+            output,
+            project_context,
+        )
     elif name == "source-check":
         _run_source_manifest_check(
+            process_runner,
+            input_fn,
+            output,
+            project_context,
+        )
+    elif name == "editions-prepare":
+        _run_source_editions_prepare(
             process_runner,
             input_fn,
             output,
@@ -2688,6 +6240,83 @@ def dispatch(
             output,
             project_context,
         )
+    elif name == "translation-publish-run":
+        _run_translation_publish_batch(
+            process_runner,
+            input_fn,
+            output,
+            project_context,
+        )
+    elif name == "translation-run":
+        _run_translation_execution(
+            process_runner,
+            input_fn,
+            output,
+            project_context,
+        )
+    elif name == "translation-ai-review":
+        _run_ai_translation_review(
+            process_runner,
+            input_fn,
+            output,
+            project_context,
+        )
+    elif name == "translation-decision-shadow":
+        _run_translation_decision_shadow(
+            process_runner,
+            input_fn,
+            output,
+            project_context,
+        )
+    elif name == "epub-candidate":
+        _run_epub_candidate(
+            process_runner,
+            input_fn,
+            output,
+            project_context,
+        )
+    elif name == "metadata-prepare":
+        _run_metadata_prepare(
+            process_runner,
+            input_fn,
+            output,
+            project_context,
+        )
+    elif name == "metadata-generate":
+        _run_metadata_generation(
+            process_runner,
+            input_fn,
+            output,
+            project_context,
+        )
+    elif name == "metadata-import":
+        _run_metadata_import(
+            process_runner,
+            input_fn,
+            output,
+            project_context,
+        )
+    elif name == "metadata-review":
+        _run_metadata_review(
+            process_runner,
+            input_fn,
+            output,
+            project_context,
+        )
+    elif name == "metadata-publish":
+        _run_metadata_publish(
+            process_runner,
+            input_fn,
+            output,
+            project_context,
+        )
+    elif name == "metadata-epub-candidate":
+        _run_metadata_epub_candidate(
+            process_runner,
+            input_fn,
+            output,
+            project_context,
+        )
     elif name == "knowledge-plan":
         _run_knowledge_plan(
             process_runner,
@@ -2716,6 +6345,20 @@ def dispatch(
             output,
             project_context,
         )
+    elif name == "knowledge-review-prepare":
+        _run_knowledge_review_prepare(
+            process_runner,
+            input_fn,
+            output,
+            project_context,
+        )
+    elif name == "knowledge-publish":
+        _run_knowledge_publish(
+            process_runner,
+            input_fn,
+            output,
+            project_context,
+        )
     elif name == "knowledge-check":
         _run_knowledge_check(
             process_runner,
@@ -2725,6 +6368,62 @@ def dispatch(
         )
     elif name == "tm-check":
         _run_tm_check(
+            process_runner,
+            input_fn,
+            output,
+            project_context,
+        )
+    elif name == "tm-decision-evaluate":
+        _run_tm_ranking_evaluation(
+            "evaluate_tm_decision.py",
+            "Gemini Decision 排序评估",
+            process_runner,
+            input_fn,
+            output,
+            supports_human_scores=True,
+        )
+    elif name == "tm-decision-label":
+        _run_tm_decision_label(
+            process_runner,
+            input_fn,
+            output,
+        )
+    elif name == "tm-decision-agreement":
+        _run_tm_decision_label_agreement(
+            process_runner,
+            input_fn,
+            output,
+        )
+    elif name == "tm-decision-trial":
+        _run_tm_decision_trial(
+            process_runner,
+            input_fn,
+            output,
+        )
+    elif name == "tm-embedding-evaluate":
+        _run_tm_ranking_evaluation(
+            "evaluate_tm_embeddings.py",
+            "Gemini Embedding 检索评估",
+            process_runner,
+            input_fn,
+            output,
+        )
+    elif name == "tm-embedding-candidate":
+        _run_tm_embedding_candidate(
+            process_runner,
+            input_fn,
+            output,
+            project_context,
+        )
+    elif name == "tm-review-prepare":
+        _run_tm_review_prepare(
+            process_runner,
+            input_fn,
+            output,
+            project_context,
+        )
+    elif name == "tm-publish-reviewed":
+        _run_tm_review_publish(
             process_runner,
             input_fn,
             output,
@@ -2741,13 +6440,20 @@ def dispatch(
     return True
 
 
-def _select_menu_item(output: TextIO, input_fn: Callable[[str], str]) -> str:
-    if choice is not None and sys.stdin.isatty() and sys.stdout.isatty():
-        return choice(
+def _select_menu_item(
+    output: TextIO,
+    input_fn: Callable[[str], str],
+    *,
+    line_mode: bool = False,
+) -> str:
+    if not line_mode and supports_keyboard_selector():
+        selected = select_option(
             "翻译工作流",
-            options=MENU_OPTIONS,
-            bottom_toolbar="Enter 选择  |  Ctrl+C 退出",
+            MENU_OPTIONS,
+            input_fn=input_fn,
+            output=output,
         )
+        return "quit" if selected is None else selected
     print("\n翻译工作流", file=output)
     for index, (_, label) in enumerate(MENU_OPTIONS, start=1):
         print(f"  {index}. {label}", file=output)
@@ -2756,7 +6462,7 @@ def _select_menu_item(output: TextIO, input_fn: Callable[[str], str]) -> str:
     return input_fn("选择> ").strip()
 
 
-def run_session(
+def _run_session(
     *,
     line_mode: bool = False,
     menu_selector: Callable[[], str] | None = None,
@@ -2768,9 +6474,7 @@ def run_session(
     use_tui = (
         not line_mode
         and menu_selector is None
-        and choice is not None
-        and sys.stdin.isatty()
-        and sys.stdout.isatty()
+        and supports_keyboard_selector()
     )
     prompt_session = PromptSession() if use_tui and PromptSession is not None else None
     project_context: dict[str, str] = {}
@@ -2780,7 +6484,7 @@ def run_session(
             selected = (
                 menu_selector()
                 if menu_selector is not None
-                else _select_menu_item(output, input_fn)
+                else _select_menu_item(output, input_fn, line_mode=line_mode)
             )
             if selected == "command":
                 if command_reader is not None:
@@ -2818,6 +6522,7 @@ def run_session(
                 input_fn=input_fn,
                 output=output,
                 project_context=project_context,
+                line_mode=line_mode,
             ):
                 return 0
         except (EOFError, KeyboardInterrupt):
@@ -2825,6 +6530,26 @@ def run_session(
             return 0
         except (OSError, subprocess.SubprocessError) as exc:
             print(f"操作未能启动：{type(exc).__name__}", file=output)
+
+
+def run_session(
+    *,
+    line_mode: bool = False,
+    menu_selector: Callable[[], str] | None = None,
+    command_reader: Callable[[], str] | None = None,
+    input_fn: Callable[[str], str] = input,
+    output: TextIO = sys.stdout,
+    process_runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+) -> int:
+    with force_line_mode(line_mode):
+        return _run_session(
+            line_mode=line_mode,
+            menu_selector=menu_selector,
+            command_reader=command_reader,
+            input_fn=input_fn,
+            output=output,
+            process_runner=process_runner,
+        )
 
 
 def main(argv: list[str] | None = None) -> int:

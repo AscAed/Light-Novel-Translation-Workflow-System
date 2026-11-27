@@ -14,7 +14,12 @@ from ai_translation_review import (
     _strict_json_object,
     _validate_stored_report,
 )
-from pipeline import Config, UnifiedAgent, validate_translation_rework_provider_configuration
+from pipeline import (
+    FULL_TRANSLATION_CATEGORIES,
+    Config,
+    UnifiedAgent,
+    validate_translation_rework_provider_configuration,
+)
 from translation_review import (
     _MAX_REVIEW_BYTES,
     _MAX_TRANSLATION_BYTES,
@@ -470,9 +475,9 @@ async def _generate_translation_rework_candidate_locked(
                 "Load project configuration before starting AI rework."
             )
         validate_translation_rework_provider_configuration(rework_model)
-    model = rework_model or Config.PROOFREAD_MODEL
+    model = rework_model or Config.REWORK_MODEL or Config.PROOFREAD_MODEL
     if not isinstance(model, str) or not model.strip():
-        raise RuntimeError("PROOFREAD_MODEL is not configured for AI rework.")
+        raise RuntimeError("No provider is configured for AI rework.")
     route_sha256 = _provider_fingerprint(model)
 
     run_root, run, _ = _load_run(run_directory)
@@ -572,7 +577,7 @@ async def _generate_translation_rework_candidate_locked(
                 ),
                 temperature=0.1,
                 top_p=0.7,
-                data_categories=("source_text", "translation_text"),
+                data_categories=FULL_TRANSLATION_CATEGORIES,
                 allow_fallback=False,
             )
 

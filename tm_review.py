@@ -236,13 +236,21 @@ def create_tm_review_template(
     translation_root: str,
     manifest_relative_path: str,
     chapter_names: list[str] | None = None,
+    *,
+    source_input_root: str | None = None,
+    source_input_map: dict[str, dict] | None = None,
 ) -> dict:
     """Create a pending receipt for explicitly selected, source-verified chapters."""
     tm_bytes, tm = _read_json(tm_path)
     selected = _selected_chapters(tm, chapter_names)
     manifest_digest = _manifest_digest(source_root, manifest_relative_path)
     _require_verified_sources(
-        selected, source_root, translation_root, manifest_relative_path
+        selected,
+        source_root,
+        translation_root,
+        manifest_relative_path,
+        source_input_root=source_input_root,
+        source_input_map=source_input_map,
     )
     if hashlib.sha256(_read_json(tm_path)[0]).hexdigest() != hashlib.sha256(
         tm_bytes
@@ -474,6 +482,9 @@ def publish_reviewed_tm(
     source_root: str,
     translation_root: str,
     manifest_relative_path: str,
+    *,
+    source_input_root: str | None = None,
+    source_input_map: dict[str, dict] | None = None,
 ) -> dict:
     """Publish an immutable snapshot containing only explicitly approved pairs."""
     tm_bytes, tm = _read_json(tm_path)
@@ -482,7 +493,12 @@ def publish_reviewed_tm(
     manifest_digest = _manifest_digest(source_root, manifest_relative_path)
     selected = _selected_chapters(tm, receipt.get("chapters"))
     _require_verified_sources(
-        selected, source_root, translation_root, manifest_relative_path
+        selected,
+        source_root,
+        translation_root,
+        manifest_relative_path,
+        source_input_root=source_input_root,
+        source_input_map=source_input_map,
     )
     review, decisions = _validate_receipt(
         receipt, tm, tm_digest, manifest_digest, selected
@@ -497,7 +513,12 @@ def publish_reviewed_tm(
         hashlib.sha256(receipt_bytes).hexdigest(),
     )
     _require_verified_sources(
-        selected, source_root, translation_root, manifest_relative_path
+        selected,
+        source_root,
+        translation_root,
+        manifest_relative_path,
+        source_input_root=source_input_root,
+        source_input_map=source_input_map,
     )
     if hashlib.sha256(_read_json(tm_path)[0]).hexdigest() != tm_digest:
         raise ValueError("Translation memory changed during review publication.")

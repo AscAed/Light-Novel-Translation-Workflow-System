@@ -729,6 +729,10 @@ class StorySummaryReviewTests(unittest.TestCase):
             {
                 "source_input_file": "episode.md",
                 "source_sha256": ai_sha256,
+                "raw_source_sha256": self.artifact["content_sha256"],
+                "source_edition_sha256": hashlib.sha256(
+                    ai_text.encode("utf-8")
+                ).hexdigest(),
                 "included_characters": len(ai_text),
                 "included_sha256": ai_sha256,
                 "included_paragraph_count": 2,
@@ -743,11 +747,18 @@ class StorySummaryReviewTests(unittest.TestCase):
         ai_input = ai_root / "episode.md"
         ai_input.write_text(ai_text, encoding="utf-8")
         source_sha256 = hashlib.sha256(ai_input.read_bytes()).hexdigest()
+        provenance["source_files"][0]["source_edition_sha256"] = source_sha256
+        (self.knowledge_root / "KNOWLEDGE_PROVENANCE_draft.json").write_text(
+            json.dumps(provenance, ensure_ascii=False),
+            encoding="utf-8",
+        )
         source_input_map = {
             self.artifact["relative_path"]: {
                 "source_version_id": self.artifact["version_id"],
                 "source_input_file": "episode.md",
                 "source_sha256": source_sha256,
+                "source_edition_sha256": source_sha256,
+                "raw_source_sha256": self.artifact["content_sha256"],
             }
         }
         self._create_template()
@@ -785,6 +796,16 @@ class StorySummaryReviewTests(unittest.TestCase):
             )
 
         self.assertEqual(summary, self.summary_bytes.decode("utf-8"))
+        published = json.loads(self.output_path.read_text(encoding="utf-8"))
+        published_source = published["source_provenance"]["source_files"][0]
+        self.assertEqual(
+            published_source["raw_source_sha256"],
+            self.artifact["content_sha256"],
+        )
+        self.assertEqual(
+            published_source["source_edition_sha256"],
+            source_sha256,
+        )
 
     def test_selected_chapter_summary_binds_position_source_and_book_bundle(self):
         provenance = json.loads(

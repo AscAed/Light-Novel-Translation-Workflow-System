@@ -15,7 +15,7 @@ project CLI
     ├── prompts/*.md: 阶段指令
     ├── rag_engine.py: 书籍上下文检索与记忆写入
     ├── projects/<project>/{生肉,熟肉,Knowledge}/: 输入、输出、知识数据
-    └── providers: Sakura-compatible endpoint / DeepSeek-compatible endpoint / Gemini SDK
+    └── providers: API-pool Chat/Responses/Anthropic/Interactions adapters + legacy direct-provider routes
 
 scripts/review_translation_candidate.py
 └── ai_translation_review.py -> FINAL_REVIEW_MODEL
@@ -23,7 +23,7 @@ scripts/review_translation_candidate.py
         -> hash-bound review decision -> create-only publication gate
 scripts/run_ai_translation_workflow.py
 └── ai_translation_workflow.py
-    └── ai_translation_rework.py -> PROOFREAD_MODEL
+    └── ai_translation_rework.py -> REWORK_MODEL (legacy fallback: PROOFREAD_MODEL)
         -> create-only ReviewCandidates/ + content-free AIReworks/
         -> repeat review until pass or human boundary
 
@@ -37,7 +37,11 @@ tests/run_tests.py -> tests/mock_server.py -> tests/test_e2e.py
 
 The local plan chain exposes separate preview, plan-save, review-template, and approval actions. Plan/review/receipt outputs are create-only and must remain outside the plan's bound source root (normally `SourceArchive/`); the review template reads the indexed human-edition files and starts with every decision `pending`. Approval rechecks the plan, completed review template, and human index, displays the mapping, and requires the exact plan SHA-256 before writing a receipt. The reviewer label is an unauthenticated caller claim. This chain does not call a Provider or start translation.
 
-当前 API 池 profile schema v5 保留 v4 引入的六项独立生成职责和可选 `FINAL_REVIEW_MODEL`，并为生成/embedding 绑定保存显式模型来源证据。翻译流水线使用标注/初译/校对/反思/润色绑定，知识抽取入口使用知识绑定；显式 AI 返工仍使用校对绑定。旧 v1–v4 profile 加载时不自动迁移或推断来源；高暴露请求在来源未登记时按 `unknown` 拒绝。环境变量/显式 JSON 缺少新绑定时仍保留标注→校对、知识→校对、反思→初译的兼容回退。来源门禁与 Provider 类别 allowlist 分别校验；各职责不代表独立 Agent 或已验证的质量能力。
+当前 API 池 profile schema 为 v14。生成协议字段自 v6 起为每个生成 API 保存 `openai-compatible-chat`、`openai-responses`、`anthropic-messages` 或 `google-interactions`；v4 引入独立职责路由，v5 引入显式模型来源证据，v10 增加独立 `REWORK_MODEL`，v11 增加独立 `KNOWLEDGE_REVIEW_MODEL`，v12 增加独立 `METADATA_TRANSLATION_MODEL`，v13 增加可选 `COMPLEX_PROOFREAD_MODEL`，v14 将标注和初译最低类别扩为 `source_text`、`translation_text`、`book_knowledge`，因为两阶段静态上下文含 TM 原译对。v14 不新增职责。复杂复核只能在常规校对报告 `severe` 时额外调用一次，且必须与常规校对使用独立 endpoint/model、来源显式核验为 `overseas`；未配置时不增加调用。启用 Gemini Decision 1 或 Google GenAI Embedding 时，v8–v14 profile 可保存独立 Decisions/Embedding binding、Google 数据层级、来源声明、类别授权和独立凭据引用；v9 起可为 Gemini Embedding 2 保存显式输出维度。schema v7 中缺少 Google 数据层级的 binding 视为 `unknown`，真实请求前需经向导重新确认。运行时把文本协议交给共享客户端工厂：Chat 使用 OpenAI SDK，其余协议通过独立 `aiohttp` adapter 映射现有文本生成调用和响应结构；Google Interactions 默认使用稳定版 `/v1/interactions`，模型目录查询使用 `/v1beta/models`，明确配置的 beta 生成路径会保留。当前生成适配范围为文本与结构化 JSON；streaming、tools、多模态内容和事件流尚未接入。翻译流水线使用标注/初译/校对/反思/润色绑定；标注和初译请求均声明其静态上下文类别；定向返工优先使用 `REWORK_MODEL`，旧 profile 缺少该职责时兼容回退到校对绑定；知识候选审核优先使用 `KNOWLEDGE_REVIEW_MODEL`，旧 profile 缺少该职责时兼容回退到 `PROOFREAD_MODEL`；metadata candidate 使用独立 `METADATA_TRANSLATION_MODEL`，最小 grant 为 `source_text`，不覆盖章节正文。旧 v1–v5 profile 通过向导显式迁移并默认映射到 Chat；v1–v13 可读取且不因读取自动迁移。缺少 `translation_text` grant 的旧 profile 不会被静默扩权，runtime/preflight 会在取 Key 前拒绝实际需要该类别的标注/初译请求；职责重分配只有在对新类别明确授权后才保存。高暴露请求在来源未登记时按 `unknown` 拒绝。来源门禁与 Provider 类别 allowlist 分别校验；各职责不代表独立 Agent 或已验证的质量能力。
+
+RAG 查询先用现有 cosine 检索得到候选；仅在绑定了来源合格且获准的 Decision provider、存在 reviewed TM snapshot 且有至少两个候选时，Decision 1 才接收当前原文和候选原文/译文对。生产路径每个候选分别回答 query relevance 和原译对 fidelity，聚合分数取两项 yes 概率与 confidence 的较低值；只有达到实现内 confidence 与 margin 门槛的唯一候选才升至第一位，否则检索顺序不变。受控 trial 在共享请求中额外采集 Choice 与固定 0–4 Score rubric，用于人工标签离线对照；它们不改变生产排序。formal reviewed run 先在 `StageReports/DecisionIntents/` 查找按话目和请求 SHA-256 绑定的 intent；命中 completed 可在 API Key 检查前复用，不经 Provider。首次 dispatch 只有在 Key 存在后才 create-only 写入 `sent_unknown` 并发送请求；响应后以原子替换保存 `completed`、决策状态、可能的首位候选索引、SDK 时延和输入 token 数。未知或请求错误不重发并回退 cosine；不同请求哈希仍可发送。该机制只约束本地客户端至多尝试一次，不保证 Provider 服务端 exactly-once。正文、候选分数和完整次序不进入 intent；阶段报告仍只保存状态、请求数、时延、token 与固定模型/策略身份，不保存文本、Choice 或 Score。报告不是账单或质量证明。D1 不写入 TM，也不单独批准内容、触发审核通过或发布。
+
+译文风险旁路是与 RAG 排序、AI 终审隔离的可选动作：`translation_decision_shadow.py` 复用已校验的 run/source/candidate/review-policy 上下文和每话工作流锁，向 D1 一次发送当前原文/译文并提出三项固定 Noul 风险判断。统一 CLI 和脚本分别要求操作者确认；preview 只显示路径绑定摘要、长度和接收方，不读取 Key。请求意图先写入 `AIReviews/<episode>/DecisionShadow/`，记录不含正文、译文、Key 或自由文本错误；最大序列化输入为 24,000 字符且超限拒绝，不截断。完成结果只含三个概率/置信度、请求状态及有限遥测，不进入 AI 终审报告、不改变候选/审核链/返工预算/TM/发布。`sent_unknown` 不自动重发，必须核验服务商请求记录并由操作者明确确认未收到；该旁路不替代 G3 评测或当前终审。
 
 该图仅描述仓库代码。没有证据表明存在独立服务、云部署、Web UI、Agent 编排平台或持续集成。
 
@@ -57,11 +61,19 @@ Kakuyomu 普通 episode URL 采集、作品主页目录发现和到现有翻译�
 
 | 模块 | 当前责任 | 主要输入/输出 |
 | --- | --- | --- |
-| `pipeline.py` | 配置解析、项目模式 AI 默认选源/版本映射、章节循环、分职责阶段调用、输出保存与正式运行阶段轨迹 | `ANNOTATION_MODEL`、`INITIAL_MODEL`、`PROOFREAD_MODEL`、可选 `REFLECTION_MODEL`、`STYLE_MODEL`；缺少独立标注/反思配置时兼容回退；正式 run 另写 hash-only `StageReports` |
+| `translator_cli.py` / `interactive_selector.py` / `run_translator.py` | 统一 TUI、slash 命令和行模式入口；复用同一注册动作，并通过固定 argv 子进程适配既有脚本 | 终端输入与会话路径 -> 业务脚本调用/脱敏状态摘要 |
+| `scripts/configure_api_pool.py` | 交互式维护 API 池、职责、来源和数据授权；独立安全模式维护非秘密模型能力声明 | API 配置输入 -> profile v14（协议字段自 v6、Google binding 自 v8、Embedding 2 输出维度自 v9、返工职责自 v10、知识审核职责自 v11、Metadata translation 自 v12、复杂校对自 v13、标注/初译 TM 上下文类别授权自 v14）；能力登记 -> profile 旁的 model-capabilities.json |
+| `api_pool_diagnostics.py` / `model_capability_store.py` | 不访问凭据的本机 profile 诊断、精确路由能力绑定、Tokenizer 本地文件指纹校验 | profile 非秘密路由字段 + 本地 tokenizer -> 脱敏诊断/独立能力登记 |
+| `api_pool_store.py` | 校验、迁移和原子保存非秘密 profile；分离凭据引用与 Key；选择平台默认 profile 路径 | schema v1–v14 profile -> 运行时设置/非秘密备份 |
+| `gemini_decision.py` | 调用 Google Decisions API，对已审核 TM 候选执行封闭式、非决定性排序；校验来源/类别授权和置信度，失败时不改 cosine 顺序 | 当前 source + 最多 8 组 TM source/translation -> 候选排序索引 |
+| `translation_decision_shadow.py` / `scripts/run_translation_decision_shadow.py` | 经双重确认，对当前终审 run 候选采集固定译文风险 Noul signals；hash-bound、独立留档、失败不影响既有审核/发布 | 当前 source/candidate/review policy -> `AIReviews/<episode>/DecisionShadow/` 内容无关记录 |
+| `credential_store.py` / `windows_credentials.py` | 将 Key 存取委派给 Windows Credential Manager 或 Linux 显式 Secret Service；服务不可用时失败关闭 | credential reference + Key -> 操作系统凭据服务 |
+| `pipeline.py` | 配置解析、项目模式 AI 默认选源/版本映射、章节循环、分职责阶段调用、输出保存与正式运行阶段轨迹 | `ANNOTATION_MODEL`、`INITIAL_MODEL`、`PROOFREAD_MODEL`、可选 `REFLECTION_MODEL`、`STYLE_MODEL`；缺少独立标注/反思配置时兼容回退；formal run 写入内容无关 `StageReports` 与有限 D1 运行指标 |
 | `ai_translation_review.py` / `scripts/review_translation_candidate.py` | 显式执行单轮双次 AI 终审；绑定来源、候选、策略和 reviewer route；逐次持久化通过校验的结构化结果；两次门禁通过后调用现有发布器 | 活动 run、策略 JSON、`FINAL_REVIEW_MODEL` -> 仅含 verdict/登记 code/段落索引/检查的 `AIReviews/` sidecar、报告与 schema v4 决策；单次命令失败时不发布；有限返工由下方工作流 CLI 编排 |
-| `ai_translation_workflow.py` / `ai_translation_rework.py` / `scripts/run_ai_translation_workflow.py` | 显式续接单话的终审、有限定向返工、复审和通过后发布；返工只改 findings 指向的段落 | `PROOFREAD_MODEL`、source/candidate、策略定义与 findings -> create-only `ReviewCandidates/` 和内容无关 `AIReworks/`；结构错误、授权/路由不符、预算耗尽或需人工状态不发布 |
+| `ai_translation_workflow.py` / `ai_translation_rework.py` / `scripts/run_ai_translation_workflow.py` | 显式续接单话的终审、有限定向返工、复审和通过后发布；返工只改 findings 指向的段落 | `REWORK_MODEL`（旧 profile 回退到 `PROOFREAD_MODEL`）、source/candidate、策略定义与 findings -> create-only `ReviewCandidates/` 和内容无关 `AIReworks/`；结构错误、授权/路由不符、预算耗尽或需人工状态不发布 |
 | `translation_review.py` / `translation_review_state.py` | 记录/核验候选版本决策链、人工仲裁、审核快照并执行 create-only 发布 | run/source/candidate/policy 摘要、阶段 verdict 与检查 -> `ReviewDecisions/`、`ReviewResolutions/`、正式译文/回执 |
-| `rag_engine.py` | TM 相似检索、词条匹配、指导检索、TM 更新 | `Knowledge` 文件；可选审核 TM 快照；写入完整 JSON TM 和可选来源索引 |
+| `rag_engine.py` | TM 相似检索、最多 64 项的逐实例 query embedding LRU 与相同 route/query 并发 single-flight、已审核候选的可选 Decision 1 重排、词条/指导检索、TM 更新；缓存/flight 命中仍重验发送授权和当前 route/vector identity | `Knowledge` 文件；可选审核 TM 快照；写入完整 JSON TM 和可选来源索引 |
+| `embedding_provider.py` | Gemini/OpenAI-compatible 向量调用与向量身份校验；Gemini Embedding 2 每批发送独立 `Content` 项并逐项校验向量，查询/文档前缀区分；可选输出维度经 SDK `EmbedContentConfig` 传递且校验响应长度 | 输入段落 -> embedding vector 与 provider/model/task/dimension identity |
 | `scripts/align_chapters.py` | 对已有双语章节做段落对齐、生成嵌入与段落来源映射 | `生肉/`、`熟肉/` -> `translation_memory.json` |
 | `scripts/validate_tm_provenance.py` | 只读核对 TM 来源哈希、段落索引、原译词对及 manifest 当前来源版本；统一 CLI 使用显式路径模式并由 AI edition index 构造来源映射 | 显式 TM JSON、来源归档、译文和 AI 版根目录 -> 状态报告；保留旧 `--project`/`--config` 兼容入口 |
 | `scripts/apply_tm_review.py` | 创建 TM 逐对审核回执模板并发布来源核验的 approved-only 快照 | 完整 TM、回执、manifest、原/译文件 -> 新审核回执或快照 |
@@ -95,7 +107,7 @@ Kakuyomu 普通 episode URL 采集、作品主页目录发现和到现有翻译�
 
 `TranslationPipeline` 输出也有显式模式边界：项目/Kakuyomu run 使用内部 `reviewed_run_draft` 并要求活动 run；未审核兼容调用必须设置 `TRANSLATION_OUTPUT_MODE="compatibility_draft"`，测试工作区使用独立 `test_draft`。显式 JSON 配置只接受兼容 draft 标记，缺失或与 reviewed publication 冲突时拒绝创建 pipeline。兼容输出即使位于任意外部目录也不具备正式发布资格；正式译文只能由审核发布器从有效 run 草稿 create-only 创建。直接使用 Python API 的调用方也必须明确指定输出模式。
 
-AI 终审和自动返工都是显式 CLI，不会在 `TranslationPipeline` 初译后自动触发。终审将完整 source/candidate 和策略定义发送给 `FINAL_REVIEW_MODEL`，但不发送 book knowledge；同一候选执行两次结构化评估，每次通过校验后将不含正文/自由文本的规范化结果原子保存至 run 内 `AIReviews/`，恢复时按来源、候选、策略、路由和序号身份复用已完成评估，仅请求缺失项。两次评估必须同时通过 fidelity/fluency/style、八项发布检查及定性收敛门。若 Provider 已返回而对应 sidecar 尚未落盘时进程中断，该次请求仍可能重复。工作流 CLI 在 `rework` 时将完整 source/candidate（限制合计 64,000 字符）、阻断 findings 和相应策略定义发送给不同的 `PROOFREAD_MODEL`，不发送 book knowledge；严格校验 JSON 后仅替换命中段落，并 create-only 保存候选和内容无关 sidecar，再续审。通过时复用既有审核发布器；冲突、预算耗尽、需要人工或生成契约失败均不发布。结构绑定与合成测试不证明实际修订修复了语义问题，reviewer 身份、语义质量和真实端点仍未验证。
+AI 终审和自动返工都是显式 CLI，不会在 `TranslationPipeline` 初译后自动触发。终审将完整 source/candidate 和本地 review-policy definitions 发送给 `FINAL_REVIEW_MODEL`；策略定义按 `book_knowledge` 授权类别管理，但不发送 glossary、summary、TM 或其他作品知识。同一候选执行两次结构化评估，每次通过校验后将不含正文/自由文本的规范化结果原子保存至 run 内 `AIReviews/`，恢复时按来源、候选、策略、路由和序号身份复用已完成评估，仅请求缺失项。两次评估必须同时通过 fidelity/fluency/style、八项发布检查及定性收敛门。若 Provider 已返回而对应 sidecar 尚未落盘时进程中断，该次请求仍可能重复。工作流 CLI 在 `rework` 时将完整 source/candidate（限制合计 64,000 字符）、阻断 findings 和对应 review-policy definitions 发送给不同的 `REWORK_MODEL`（未配置时回退 `PROOFREAD_MODEL`）；策略定义按 `book_knowledge` 管理，不发送 glossary、summary、TM 或其他作品知识。严格校验 JSON 后仅替换命中段落，并 create-only 保存候选和内容无关 sidecar，再续审。通过时复用既有审核发布器；冲突、预算耗尽、需要人工或生成契约失败均不发布。结构绑定与合成测试不证明实际修订修复了语义问题，reviewer 身份、语义质量和真实端点仍未验证。
 
 Kakuyomu run 还要求每个待翻译的非空章节拥有来源版本和当前整书 bundle 均匹配的 `ChapterDrafts/.../STORY_SUMMARY_reviewed.json`。启动预检覆盖全部待翻译章节，避免后续章节缺少回执时前面章节已调用模型；每章上下文构建时再次复核。局部 `Glossary_reviewed.json` 可选；与全书批准词条冲突时失败关闭。
 
@@ -103,7 +115,7 @@ Kakuyomu run 还要求每个待翻译的非空章节拥有来源版本和当前�
 2. `TranslationPipeline` 在加载作品信息、RAG 和翻译阶段前，验证项目模式的概要 bundle 已批准、覆盖完整 AI 章节映射，并与每章 AI 文件名及 `source_version_id` 一致；缺失、过期或不匹配时失败关闭。显式 JSON 兼容配置仍可配置旧概要路径。显式配置 `TM_REVIEWED_PATH` 时同时传入译文根目录以核验审核快照。
 3. 每章检索指导、词条和概要上下文；RAG 默认只从显式设置且通过当前来源核验的 `TM_REVIEWED_PATH` 快照检索。未设置快照时不注入 TM 示例，也不生成查询 embedding。完整可写 TM 仍接收候选写入；`ALLOW_UNREVIEWED_TM=true` 仅可用于兼容调用，正式项目翻译会拒绝此配置；已配置快照始终优先。
 4. 按阶段调用上下文标注、初译、逻辑校对、润色。
-5. 校验阶段结果是非空文本数组、段落数与原文一致，并在每段内核对 `「」『』` 的字符数量和序列；验证失败时不创建译文/TM。通过后、提交前复读源文，并在配置 `source_version_id` 时复核 manifest artifact 的类型、路径和版本状态。AI 映射下复读正文只从 `RAWs_AI` 取字节，归档侧只读 manifest 元数据并比对登记 digest；显式非 AI 映射仍按 manifest 路径读取并校验来源文件。正式 run 同时向 `Workflow/Runs/<run_id>/StageReports/` 追加按话目的阶段状态、输入/输出摘要、模型标识和失败类型；报告不含正文/提示词，也不等同于独立语义审核。源文变化时拒绝发布，但复读与后续写入之间仍无并发写锁。随后 `chapter_transaction.py` 在输出目录排他创建逐章恢复日志，再排他写译文、原子更新 TM，成功后移除日志。重跑时先检查待处理日志，再决定跳过已有译文；恢复前核验章节映射、源文/译文哈希、格式门禁、输出内容和 TM 基线，冲突时停止且不覆盖已有内容。日志记录完整译文文本，临时保存在本地输出目录；日志 SHA-256 用于一致性校验，不认证审核者或文件来源。此机制只支持单写入者的进程中断恢复，不保证多进程并发、断电后的目录项持久性或自动解决外部冲突。TM 以同目录临时文件加原子替换写入；嵌入失败时保留词对但不写入伪造向量。格式门禁不验证语义准确性，也不构成知识审核。
+5. 校验阶段结果是非空文本数组、段落数与原文一致，并在每段内核对 `「」『』` 的字符数量和序列；验证失败时不创建译文/TM。通过后、提交前复读源文，并在配置 `source_version_id` 时复核 manifest artifact 的类型、路径和版本状态。AI 映射下复读正文只从 `RAWs_AI` 取字节，归档侧只读 manifest 元数据并比对登记 digest；显式非 AI 映射仍按 manifest 路径读取并校验来源文件。正式 run 同时向 `Workflow/Runs/<run_id>/StageReports/` 追加按话目的阶段状态、输入/输出摘要、模型标识和失败类型，并可保存有限 Gemini Decision 状态/请求数/SDK 时延/输入 token 观测；观测不含 query、候选分数/完整次序、Choice/Score、正文或提示词，也不等同于独立语义审核或计费账本。D1 的请求 intent 在 Provider 调用前写入独立子目录，解决章节 StageReport 延后写入造成的重复调用风险；进程终止时仍可能缺少 StageReport observation，但 intent 保留本地恢复状态。源文变化时拒绝发布，但复读与后续写入之间仍无并发写锁。随后 `chapter_transaction.py` 在输出目录排他创建逐章恢复日志，再排他写译文、原子更新 TM，成功后移除日志。重跑时先检查待处理日志，再决定跳过已有译文；恢复前核验章节映射、源文/译文哈希、格式门禁、输出内容和 TM 基线，冲突时停止且不覆盖已有内容。日志记录完整译文文本，临时保存在本地输出目录；日志 SHA-256 用于一致性校验，不认证审核者或文件来源。此机制只支持单写入者的进程中断恢复，不保证多进程并发、断电后的目录项持久性或自动解决外部冲突。TM 以同目录临时文件加原子替换写入；嵌入失败时保留词对但不写入伪造向量。格式门禁不验证语义准确性，也不构成知识审核。
 6. `align_chapters.py` 按 `CHAPTER_MAP` 或平铺扫描结果读取原译文件；锚点不匹配时使用 Gale-Church 对齐，验证 embedding 数量后原子更新 TM。溯源记录保存原文/译文相对路径；只读审计用相同路径验证文件哈希和段落引用。
 
 ## 外部集成与约束

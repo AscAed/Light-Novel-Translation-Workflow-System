@@ -99,6 +99,14 @@ def _validate_provenance(provenance: dict) -> list[dict]:
             or not _SHA256_PATTERN.fullmatch(digest)
         ):
             raise ValueError(f"Knowledge source entry {index} is malformed.")
+        for field in ("raw_source_sha256", "source_edition_sha256"):
+            digest = source.get(field)
+            if digest is not None and (
+                not isinstance(digest, str) or not _SHA256_PATTERN.fullmatch(digest)
+            ):
+                raise ValueError(
+                    f"Knowledge source entry {index} has an invalid {field}."
+                )
         filename_key = filename.casefold()
         if filename_key in seen_filenames:
             raise ValueError(f"Knowledge provenance repeats source entry {index}.")
@@ -161,12 +169,32 @@ def audit_knowledge_provenance(
                         )
                     )
                     continue
+                edition_digest = source_input.get(
+                    "source_edition_sha256",
+                    source_input.get("source_sha256"),
+                )
+                if (
+                    source.get("source_edition_sha256") is not None
+                    and source.get("source_edition_sha256") != edition_digest
+                ) or (
+                    source.get("raw_source_sha256") is not None
+                    and source.get("raw_source_sha256")
+                    != source_input.get("raw_source_sha256")
+                ):
+                    findings.append(
+                        _finding(
+                            "mismatch",
+                            label,
+                            "Source entry does not preserve the current raw and AI edition hashes.",
+                        )
+                    )
+                    continue
                 from source_editions import read_verified_ai_edition_bytes
 
                 source_bytes = read_verified_ai_edition_bytes(
                     source_input_root,
                     source_input["source_input_file"],
-                    source_input["source_sha256"],
+                    edition_digest,
                 )
                 source_text = source_bytes.decode("utf-8")
                 normalized_text = source_text.replace(
@@ -246,6 +274,35 @@ def audit_knowledge_provenance(
                 )
             )
             continue
+        expected_raw_digest = source.get("raw_source_sha256")
+        if expected_raw_digest is None and source_input is not None:
+            expected_raw_digest = source_input.get("raw_source_sha256")
+        if (
+            expected_raw_digest is not None
+            and expected_raw_digest != recorded["content_sha256"]
+        ):
+            findings.append(
+                _finding(
+                    "mismatch",
+                    label,
+                    "Recorded raw source hash does not match the normalized archive version.",
+                )
+            )
+            continue
+        expected_edition_digest = source.get("source_edition_sha256")
+        if expected_edition_digest is not None and source_input is not None:
+            if expected_edition_digest != source_input.get(
+                "source_edition_sha256",
+                source_input.get("source_sha256"),
+            ):
+                findings.append(
+                    _finding(
+                        "mismatch",
+                        label,
+                        "Recorded AI edition hash does not match the verified edition map.",
+                    )
+                )
+                continue
         if text_digest != source["source_sha256"]:
             findings.append(
                 _finding(
@@ -367,6 +424,11 @@ def _verified_bundle_source_input_map(
             "source_version_id": episode.get("source_version_id"),
             "source_input_file": episode.get("source_input_file"),
             "source_sha256": episode.get("source_sha256"),
+            "source_edition_sha256": episode.get(
+                "source_edition_sha256",
+                episode.get("source_sha256"),
+            ),
+            "raw_source_sha256": episode.get("raw_source_sha256"),
         }
     return source_input_map
 

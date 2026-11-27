@@ -11,11 +11,23 @@ from unittest.mock import AsyncMock, patch
 
 import book_bundles
 from book_bundles import export_book_bundles, load_verified_ai_book_bundle
+from scripts.apply_knowledge_review import (
+    create_knowledge_review_template,
+    main as apply_knowledge_review_main,
+)
+from scripts.apply_story_summary_review import (
+    main as apply_story_summary_review_main,
+)
 from pipeline import Config
 from scripts import auto_extract_knowledge
 from scripts.export_book_bundles import main as export_main
-from scripts.review_knowledge_candidates import _load_current_review_inputs
+from scripts.review_knowledge_candidates import (
+    _execute_review,
+    _load_current_review_inputs,
+    _review_plan,
+)
 from source_editions import prepare_source_editions
+from story_summary_review import create_summary_review_template
 from story_summary_review import _validate_summary_provenance
 from source_ingestion import (
     EpisodeMetadata,
@@ -232,7 +244,7 @@ class BookBundleTests(unittest.TestCase):
         self.assertFalse(plan["source_text_included"])
         self.assertNotIn("Synthetic first episode.", json.dumps(plan))
 
-    def test_ai_knowledge_review_inputs_follow_extraction_and_verified_bundle(self):
+    def test_verified_bundle_knowledge_generation_review_and_publication(self):
         report = self._export()
         bundle_set = json.loads(
             (
@@ -252,6 +264,8 @@ class BookBundleTests(unittest.TestCase):
                 raw_file=episode["source_file"],
                 source_input_file=source_input_file,
                 source_sha256=episode["source_sha256"],
+                raw_source_sha256=episode["raw_source_sha256"],
+                source_edition_sha256=episode["source_edition_sha256"],
                 source_version_id=episode["source_version_id"],
                 chapter_position=episode["position"],
                 tm_key=episode["episode_id"],
@@ -306,6 +320,7 @@ class BookBundleTests(unittest.TestCase):
 
         route = SimpleNamespace(
             provider_id="synthetic-provider",
+            protocol="openai-compatible-chat",
             base_url="https://provider.invalid/v1",
             api_key_env="SYNTHETIC_KEY",
             request_model="synthetic-model-v1",
@@ -318,6 +333,19 @@ class BookBundleTests(unittest.TestCase):
             patch.object(Config, "OUTPUT_DIR", str(self.root / "translations")),
             patch.object(Config, "SOURCE_MANIFEST_PATH", "source_manifest.json"),
             patch.object(Config, "AI_EDITION_ROOT", str(self.ai_root)),
+            patch.object(
+                Config,
+                "PROVIDER_DATA_POLICY",
+                {
+                    "synthetic-provider": frozenset(
+                        {"source_text", "book_knowledge"}
+                    )
+                },
+            ),
+            patch(
+                "api_pool.model_origin_class_for_provider",
+                return_value="overseas",
+            ),
             patch(
                 "scripts.auto_extract_knowledge.get_primary_provider_route",
                 return_value=route,
@@ -442,6 +470,194 @@ class BookBundleTests(unittest.TestCase):
         self.assertEqual(
             candidates[0]["evidence"][0]["text"],
             "Synthetic first episode.",
+        )
+
+        review_plan = _review_plan(
+            candidates,
+            model_id="synthetic-review-model",
+            tokenizer=CharacterTokenizer(),
+            tokenizer_sha256="b" * 64,
+            context_window_tokens=100_000,
+            max_output_tokens=2_000,
+            safety_margin_tokens=1_000,
+            message_overhead_tokens=100,
+            max_provider_calls=10,
+        )
+        review_response = {
+            "decisions": [
+                {
+                    "candidate_id": candidate["candidate_id"],
+                    "decision": "approved",
+                    "evidence_ids": [
+                        evidence["source_id"]
+                        for evidence in candidate["evidence"]
+                    ],
+                    "rationale": "The cited synthetic evidence supports this claim.",
+                }
+                for candidate in candidates
+            ]
+        }
+        reviewer_client = SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(
+                    create=AsyncMock(
+                        return_value=SimpleNamespace(
+                            choices=[
+                                SimpleNamespace(
+                                    finish_reason="stop",
+                                    message=SimpleNamespace(
+                                        content=json.dumps(
+                                            review_response,
+                                            ensure_ascii=False,
+                                        )
+                                    ),
+                                )
+                            ],
+                            usage=SimpleNamespace(prompt_tokens=500),
+                        )
+                    )
+                )
+            )
+        )
+        review_result = asyncio.run(
+            _execute_review(
+                knowledge_root=str(knowledge_root),
+                plan=review_plan,
+                candidates=candidates,
+                bundle_identity=current_identity,
+                glossary_bytes=(knowledge_root / "Glossary_draft.json").read_bytes(),
+                summary_bytes=(knowledge_root / "STORY_SUMMARY_draft.md").read_bytes(),
+                provenance_bytes=(
+                    knowledge_root / "KNOWLEDGE_PROVENANCE_draft.json"
+                ).read_bytes(),
+                provider_id="synthetic-provider",
+                provider_fingerprint="f" * 64,
+                client=reviewer_client,
+            )
+        )
+        self.assertEqual(review_result["status"], "all_candidates_approved")
+        self.assertEqual(review_result["provider_calls_made"], 1)
+        ai_review_report = json.loads(
+            (knowledge_root / review_result["output"]).read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertFalse(ai_review_report["candidate_completeness_assessed"])
+
+        glossary_template = create_knowledge_review_template(
+            str(knowledge_root),
+            "glossary-review.json",
+        )
+        glossary_review_path = knowledge_root / glossary_template["output"]
+        glossary_receipt = json.loads(
+            glossary_review_path.read_text(encoding="utf-8")
+        )
+        glossary_receipt["reviewer"] = {
+            "provider_id": "synthetic-human-reviewer",
+            "model_id": "local-manual-review",
+            "review_id": "synthetic-glossary-approval",
+        }
+        glossary_receipt["reviewed_at_utc"] = "2026-11-23T00:00:00Z"
+        for decision in glossary_receipt["decisions"]:
+            decision["decision"] = "approved"
+            decision["rationale"] = (
+                "Synthetic integration fixture approval."
+            )
+        glossary_review_path.write_text(
+            json.dumps(glossary_receipt, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            apply_knowledge_review_main(
+                [
+                    "--knowledge-root",
+                    str(knowledge_root),
+                    "--source-root",
+                    str(self.source_root),
+                    "--manifest",
+                    "source_manifest.json",
+                    "--review",
+                    glossary_template["output"],
+                    "--output",
+                    "Glossary_reviewed.json",
+                    "--require-full-book-coverage",
+                    "--catalog",
+                    "catalog.json",
+                    "--checkpoint",
+                    "source_checkpoint.json",
+                    "--bundle-set",
+                    report["bundle_set_relative_path"],
+                    "--human-root",
+                    str(self.human_root),
+                    "--ai-root",
+                    str(self.ai_root),
+                    "--edition-manifest",
+                    "source_editions_manifest.json",
+                ]
+            ),
+            0,
+        )
+
+        summary_template = create_summary_review_template(
+            str(knowledge_root),
+            "summary-review.json",
+        )
+        summary_review_path = knowledge_root / summary_template["output"]
+        summary_receipt = json.loads(
+            summary_review_path.read_text(encoding="utf-8")
+        )
+        summary_receipt["reviewer"] = {
+            "provider_id": "synthetic-human-reviewer",
+            "model_id": "local-manual-review",
+            "review_id": "synthetic-summary-approval",
+        }
+        summary_receipt["reviewed_at_utc"] = "2026-11-23T00:00:00Z"
+        summary_receipt["decision"] = "approved"
+        summary_receipt["rationale"] = (
+            "Synthetic integration fixture approval."
+        )
+        summary_review_path.write_text(
+            json.dumps(summary_receipt, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            apply_story_summary_review_main(
+                [
+                    "--knowledge-root",
+                    str(knowledge_root),
+                    "--source-root",
+                    str(self.source_root),
+                    "--manifest",
+                    "source_manifest.json",
+                    "--source-input-root",
+                    str(self.ai_root),
+                    "--review",
+                    summary_template["output"],
+                    "--output",
+                    "STORY_SUMMARY_reviewed.json",
+                ]
+            ),
+            0,
+        )
+
+        glossary_bundle = json.loads(
+            (knowledge_root / "Glossary_reviewed.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        summary_bundle = json.loads(
+            (knowledge_root / "STORY_SUMMARY_reviewed.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(
+            glossary_bundle["approval_status"],
+            "approved_terms_only",
+        )
+        self.assertEqual(summary_bundle["approval_status"], "approved")
+        self.assertEqual(
+            summary_bundle["source_provenance"]["book_bundle"]["ai_bundle_id"],
+            current_identity["ai_bundle_id"],
         )
 
     def test_repeated_export_is_idempotent(self):

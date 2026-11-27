@@ -1,12 +1,15 @@
 import hashlib
+import io
 import json
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from scripts.plan_knowledge_extraction import plan_full_book_extraction
+from scripts import plan_knowledge_extraction
 
 
 class CharacterTokenizer:
@@ -99,6 +102,26 @@ class TestKnowledgeExtractionPlan(unittest.TestCase):
         self.assertNotIn("episode-1.md", serialized)
         self.assertEqual(list(self.root.iterdir()), [])
 
+    def test_registered_capability_accepts_each_supported_protocol(self):
+        from api_protocols import SUPPORTED_GENERATION_PROTOCOLS
+
+        for protocol in SUPPORTED_GENERATION_PROTOCOLS:
+            with self.subTest(protocol=protocol):
+                report = self._plan(
+                    capability_provider_id="pool-main",
+                    capability_endpoint_sha256="d" * 64,
+                    capability_protocol=protocol,
+                    capability_sha256="e" * 64,
+                )
+                self.assertEqual(report["status"], "ready_for_extraction")
+        with self.assertRaisesRegex(ValueError, "capability"):
+            self._plan(
+                capability_provider_id="pool-main",
+                capability_endpoint_sha256="d" * 64,
+                capability_protocol="unknown-protocol",
+                capability_sha256="e" * 64,
+            )
+
     def test_plan_reserves_a_synthesis_call_for_multiple_batches(self):
         with patch(
             "scripts.plan_knowledge_extraction.plan_paragraph_batches",
@@ -155,6 +178,117 @@ class TestKnowledgeExtractionPlan(unittest.TestCase):
         ):
             with self.assertRaisesRegex(ValueError, "reserve"):
                 self._plan(max_provider_calls=2)
+
+    def test_cli_resolves_registered_capability_itself(self):
+        tokenizer_path = self.root / "tokenizer.json"
+        tokenizer_path.write_text("{}", encoding="utf-8")
+        capability = {
+            "provider_id": "pool-main",
+            "model_id": "registered-model",
+            "endpoint_sha256": "d" * 64,
+            "protocol": "openai-compatible-chat",
+            "tokenizer_path": str(tokenizer_path),
+            "tokenizer_sha256": "a" * 64,
+            "context_window_tokens": 128000,
+            "max_output_tokens": 8192,
+            "source_kind": "channel_docs",
+            "capability_sha256": "b" * 64,
+        }
+        output = io.StringIO()
+        arguments = [
+            "--source-root", str(self.root / "archive"),
+            "--catalog", "catalog.json",
+            "--checkpoint", "checkpoint.json",
+            "--bundle-set", "bundle-set.json",
+            "--human-root", str(self.root / "human"),
+            "--ai-root", str(self.root / "ai"),
+            "--tokenizer-json", str(tokenizer_path),
+            "--model-id", "registered-model",
+            "--max-input-characters", "100000",
+            "--context-window-tokens", "128000",
+            "--max-output-tokens", "8192",
+            "--safety-margin-tokens", "1000",
+            "--message-overhead-tokens", "20",
+            "--max-provider-calls", "10",
+            "--require-registered-capability",
+        ]
+
+        with (
+            patch(
+                "scripts.plan_knowledge_extraction.load_api_profile_knowledge_capability",
+                return_value=capability,
+            ),
+            patch(
+                "scripts.plan_knowledge_extraction.plan_full_book_extraction",
+                return_value={"status": "ready_for_extraction"},
+            ) as build_plan,
+            redirect_stdout(output),
+        ):
+            result = plan_knowledge_extraction.main(arguments)
+
+        self.assertEqual(result, 0)
+        self.assertEqual(
+            build_plan.call_args.kwargs["capability_provider_id"],
+            "pool-main",
+        )
+        self.assertEqual(
+            build_plan.call_args.kwargs["capability_endpoint_sha256"],
+            "d" * 64,
+        )
+        self.assertEqual(
+            build_plan.call_args.kwargs["capability_sha256"],
+            "b" * 64,
+        )
+
+    def test_cli_rejects_registered_capability_input_mismatch(self):
+        tokenizer_path = self.root / "tokenizer.json"
+        tokenizer_path.write_text("{}", encoding="utf-8")
+        capability = {
+            "provider_id": "pool-main",
+            "model_id": "registered-model",
+            "endpoint_sha256": "d" * 64,
+            "protocol": "openai-compatible-chat",
+            "tokenizer_path": str(tokenizer_path),
+            "tokenizer_sha256": "a" * 64,
+            "context_window_tokens": 128000,
+            "max_output_tokens": 8192,
+            "source_kind": "unknown",
+            "capability_sha256": "b" * 64,
+        }
+        errors = io.StringIO()
+        arguments = [
+            "--source-root", str(self.root / "archive"),
+            "--catalog", "catalog.json",
+            "--checkpoint", "checkpoint.json",
+            "--bundle-set", "bundle-set.json",
+            "--human-root", str(self.root / "human"),
+            "--ai-root", str(self.root / "ai"),
+            "--tokenizer-json", str(tokenizer_path),
+            "--model-id", "caller-model",
+            "--max-input-characters", "100000",
+            "--context-window-tokens", "128000",
+            "--max-output-tokens", "8192",
+            "--safety-margin-tokens", "1000",
+            "--message-overhead-tokens", "20",
+            "--max-provider-calls", "10",
+            "--require-registered-capability",
+        ]
+
+        with (
+            patch(
+                "scripts.plan_knowledge_extraction.load_api_profile_knowledge_capability",
+                return_value=capability,
+            ),
+            patch(
+                "scripts.plan_knowledge_extraction.plan_full_book_extraction"
+            ) as build_plan,
+            redirect_stderr(errors),
+        ):
+            result = plan_knowledge_extraction.main(arguments)
+
+        self.assertEqual(result, 1)
+        build_plan.assert_not_called()
+        self.assertIn("ValueError", errors.getvalue())
 
 
 if __name__ == "__main__":

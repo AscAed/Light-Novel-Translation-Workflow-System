@@ -257,6 +257,10 @@ def _validate_summary_provenance(provenance: dict) -> dict:
                 "source_version_id": version_id,
             }
         )
+        for field in ("raw_source_sha256", "source_edition_sha256"):
+            digest = item.get(field)
+            if digest is not None:
+                normalized_sources[-1][field] = _require_sha256(digest, field)
         source_input_file = item.get("source_input_file")
         if source_input_file is not None:
             source_input_file = _require_text(
@@ -383,7 +387,12 @@ def _validate_summary_provenance(provenance: dict) -> dict:
             "source_input_file",
             "source_sha256",
         }
-        if not isinstance(chapter_local, dict) or set(chapter_local) != expected_fields:
+        optional_hash_fields = {"raw_source_sha256", "source_edition_sha256"}
+        if (
+            not isinstance(chapter_local, dict)
+            or not expected_fields <= set(chapter_local)
+            or not set(chapter_local) <= expected_fields | optional_hash_fields
+        ):
             raise ValueError("Summary provenance has malformed chapter-local identity.")
         episode_id = _require_text(
             chapter_local.get("episode_id"), "episode_id", maximum=128
@@ -417,6 +426,11 @@ def _validate_summary_provenance(provenance: dict) -> dict:
         source_sha256 = _require_sha256(
             chapter_local.get("source_sha256"), "chapter-local source_sha256"
         )
+        chapter_local_hashes = {
+            field: _require_sha256(chapter_local[field], f"chapter-local {field}")
+            for field in optional_hash_fields
+            if field in chapter_local
+        }
         if (
             normalized.get("input_coverage", {}).get("scope")
             != "selected_chapter"
@@ -425,6 +439,10 @@ def _validate_summary_provenance(provenance: dict) -> dict:
             or normalized_sources[0]["source_version_id"] != source_version_id
             or normalized_sources[0].get("source_input_file") != source_input_file
             or normalized_sources[0].get("chapter_position") != position
+            or any(
+                normalized_sources[0].get(field) != digest
+                for field, digest in chapter_local_hashes.items()
+            )
         ):
             raise ValueError(
                 "Summary chapter-local identity does not match its source coverage."
@@ -436,6 +454,7 @@ def _validate_summary_provenance(provenance: dict) -> dict:
             "source_version_id": source_version_id,
             "source_input_file": source_input_file,
             "source_sha256": source_sha256,
+            **chapter_local_hashes,
         }
     elif normalized.get("input_coverage", {}).get("scope") == "selected_chapter":
         raise ValueError("Summary chapter-local coverage has no bound episode identity.")
@@ -991,6 +1010,11 @@ def verify_summary_sources(
         )
         if artifact["kind"] != "normalized_source" or artifact["relative_path"] != filename:
             raise ValueError("Summary source version does not match its path.")
+        if (
+            source.get("raw_source_sha256") is not None
+            and source["raw_source_sha256"] != artifact["content_sha256"]
+        ):
+            raise ValueError("Summary raw source hash does not match its archive version.")
         current = latest.get(artifact["artifact_id"])
         if current is None or current["version_id"] != version_id:
             raise ValueError("Summary source versions are not current.")
@@ -1010,20 +1034,48 @@ def verify_summary_sources(
                 source_input = {
                     "source_version_id": version_id,
                     "source_input_file": source_input_file,
-                    "source_sha256": artifact["content_sha256"],
+                    "source_sha256": source.get(
+                        "source_edition_sha256",
+                        source["source_sha256"],
+                    ),
+                    "raw_source_sha256": artifact["content_sha256"],
                 }
             if (
                 not isinstance(source_input, dict)
                 or source_input.get("source_version_id") != version_id
                 or source_input.get("source_input_file") != source_input_file
+                or (
+                    source.get("source_edition_sha256") is not None
+                    and source.get("source_edition_sha256")
+                    != source_input.get(
+                        "source_edition_sha256",
+                        source_input.get("source_sha256"),
+                    )
+                )
+                or (
+                    source.get("raw_source_sha256") is not None
+                    and source.get("raw_source_sha256")
+                    != source_input.get("raw_source_sha256")
+                )
             ):
                 raise ValueError(
                     "Summary source does not match the current AI edition map."
                 )
+            expected_raw_digest = source.get("raw_source_sha256")
+            if expected_raw_digest is None:
+                expected_raw_digest = source_input.get("raw_source_sha256")
+            if (
+                expected_raw_digest is not None
+                and expected_raw_digest != artifact["content_sha256"]
+            ):
+                raise ValueError(
+                    "Summary raw source hash does not match its archive version."
+                )
             source_bytes = read_verified_ai_edition_bytes(
                 source_input_root,
                 source_input["source_input_file"],
-                source_input["source_sha256"],
+                source_input.get("source_edition_sha256")
+                or source_input.get("source_sha256"),
                 max_bytes=_MAX_SOURCE_BYTES,
             )
         else:

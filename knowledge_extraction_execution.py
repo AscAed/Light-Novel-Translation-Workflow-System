@@ -281,6 +281,7 @@ class KnowledgeExtractionLedger:
         request_payload: dict,
         provider_call: Callable[[], Awaitable[object]],
         validate_response: Callable[[str, object, object], object],
+        pre_request_check: Callable[[], object] | None = None,
     ) -> tuple[object, dict]:
         if not isinstance(request_id, str) or not _REQUEST_ID.fullmatch(request_id):
             raise ValueError("Knowledge extraction request ID is invalid.")
@@ -366,6 +367,9 @@ class KnowledgeExtractionLedger:
                     "Knowledge extraction request may have been sent; "
                     "automatic resend is refused."
                 )
+
+            if pre_request_check is not None:
+                pre_request_check()
 
             intent = {
                 "schema_version": 1,

@@ -11,6 +11,9 @@ from typing import List, Optional
 PROVIDER_DATA_CATEGORIES = frozenset(
     {"source_text", "translation_text", "book_knowledge", "evaluation_samples"}
 )
+HIGH_EXPOSURE_DATA_CATEGORIES = PROVIDER_DATA_CATEGORIES
+LOW_EXPOSURE_DATA_CATEGORIES = frozenset()
+PROVIDER_DATA_EXPOSURE_LEVELS = frozenset({"low", "high", "unknown"})
 KNOWLEDGE_DRAFT_FILENAMES = frozenset(
     {"glossary_draft.json", "story_summary_draft.md"}
 )
@@ -94,6 +97,71 @@ def parse_provider_data_policy(value) -> dict[str, frozenset[str]]:
     return policy
 
 
+def classify_provider_data_exposure(data_categories) -> str:
+    """Classify provider payload data; unclassified content is never low exposure."""
+    if isinstance(data_categories, str):
+        requested_categories = {data_categories}
+    elif data_categories is None:
+        requested_categories = set()
+    else:
+        category_values = list(data_categories)
+        if any(not isinstance(category, str) for category in category_values):
+            raise ValueError("Provider data categories must be text values.")
+        requested_categories = set(category_values)
+
+    unknown_categories = requested_categories - PROVIDER_DATA_CATEGORIES
+    if unknown_categories:
+        raise ValueError(
+            "Unknown provider data categories: "
+            + ", ".join(sorted(unknown_categories))
+            + "."
+        )
+    if not requested_categories:
+        return "unknown"
+    if requested_categories <= LOW_EXPOSURE_DATA_CATEGORIES:
+        return "low"
+    if requested_categories & HIGH_EXPOSURE_DATA_CATEGORIES:
+        return "high"
+    return "unknown"
+
+
+def require_provider_origin_for_exposure(
+    provider_id,
+    model_id,
+    exposure: str,
+) -> None:
+    """Require explicit overseas model origin for high or unknown exposure."""
+    if (
+        not isinstance(exposure, str)
+        or exposure not in PROVIDER_DATA_EXPOSURE_LEVELS
+    ):
+        raise ValueError("Provider data exposure must be low, high, or unknown.")
+    if exposure == "low":
+        return
+
+    from api_pool import model_origin_class_for_provider
+
+    origin_class = model_origin_class_for_provider(provider_id, model_id)
+    if origin_class != "overseas":
+        label = "High" if exposure == "high" else "Unknown"
+        raise PermissionError(
+            f"{label}-exposure book data requires a model explicitly "
+            "classified as overseas; configured model origin is "
+            f"{origin_class}."
+        )
+
+
+def select_model_for_complexity(normal_model, complex_model, complexity: str):
+    """Select only an explicitly configured complex route; never infer fallback."""
+    if complexity == "normal":
+        if not normal_model:
+            raise ValueError("Normal-complexity tasks require a normal model.")
+        return normal_model
+    if complexity == "complex":
+        return complex_model or None
+    raise ValueError("Task complexity must be normal or complex.")
+
+
 def require_provider_data_authorized(
     provider_id: Optional[str],
     data_categories,
@@ -113,28 +181,13 @@ def require_provider_data_authorized(
             raise ValueError("Provider data categories must be text values.")
         requested_categories = set(category_values)
 
-    high_exposure_categories = {
-        "source_text",
-        "translation_text",
-        "book_knowledge",
-        "evaluation_samples",
-    }
-    unknown_categories = requested_categories - PROVIDER_DATA_CATEGORIES
-    if unknown_categories:
-        raise ValueError(
-            "Unknown provider data categories: "
-            + ", ".join(sorted(unknown_categories))
-            + "."
+    exposure = classify_provider_data_exposure(requested_categories)
+    if requested_categories:
+        require_provider_origin_for_exposure(
+            provider_id,
+            model_id,
+            exposure,
         )
-    if requested_categories & high_exposure_categories:
-        from api_pool import model_origin_class_for_provider
-
-        origin_class = model_origin_class_for_provider(provider_id, model_id)
-        if origin_class != "overseas":
-            raise PermissionError(
-                "High-exposure book data requires a model explicitly classified "
-                f"as overseas; configured model origin is {origin_class}."
-            )
     if endpoint_is_local:
         return
     if not provider_id:

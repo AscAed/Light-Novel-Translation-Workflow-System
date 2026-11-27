@@ -950,6 +950,7 @@ class MetadataTranslationTests(unittest.TestCase):
 
     def test_metadata_execution_route_enforces_source_text_origin_gate(self):
         import pipeline
+        from model_capability_store import endpoint_fingerprint
         from scripts.generate_metadata_translation_candidate import (
             _load_execution_route,
         )
@@ -959,9 +960,17 @@ class MetadataTranslationTests(unittest.TestCase):
             api_key_env="SYNTHETIC_PROVIDER_KEY",
             provider_id="synthetic-provider",
             request_model="synthetic-request-model",
+            protocol="openai-compatible-chat",
         )
         policy = {
             "synthetic-provider": frozenset({"source_text"}),
+        }
+        role_capability = {
+            "provider_id": "synthetic-provider",
+            "model_id": "synthetic-request-model",
+            "endpoint_sha256": endpoint_fingerprint(route.base_url),
+            "protocol": "openai-compatible-chat",
+            "capability_sha256": "c" * 64,
         }
         with patch.object(pipeline.Config, "load_config"), patch.object(
             pipeline.Config,
@@ -971,17 +980,26 @@ class MetadataTranslationTests(unittest.TestCase):
             "pipeline.get_primary_provider_route",
             return_value=route,
         ), patch(
+            "api_pool_diagnostics.load_api_profile_role_capability",
+            return_value=role_capability,
+        ), patch(
             "pipeline.get_api_key",
             return_value="synthetic-key",
-        ), patch(
+        ) as get_key, patch(
             "api_pool.model_origin_class_for_provider",
             return_value="unknown",
         ), patch(
             "pipeline.get_openai_client",
         ) as client_factory:
-            with self.assertRaisesRegex(PermissionError, "origin is unknown"):
+            with self.assertRaisesRegex(
+                ValueError,
+                "saved metadata role route",
+            ):
                 _load_execution_route("synthetic-model")
+            with self.assertRaisesRegex(PermissionError, "origin is unknown"):
+                _load_execution_route("pool:main")
             client_factory.assert_not_called()
+            get_key.assert_not_called()
 
         fake_client = object()
         with patch.object(pipeline.Config, "load_config"), patch.object(
@@ -991,6 +1009,9 @@ class MetadataTranslationTests(unittest.TestCase):
         ), patch(
             "pipeline.get_primary_provider_route",
             return_value=route,
+        ), patch(
+            "api_pool_diagnostics.load_api_profile_role_capability",
+            return_value=role_capability,
         ), patch(
             "pipeline.get_api_key",
             return_value="synthetic-key",
@@ -1004,7 +1025,7 @@ class MetadataTranslationTests(unittest.TestCase):
             "ai_translation_review._provider_fingerprint",
             return_value="a" * 64,
         ):
-            result = _load_execution_route("synthetic-model")
+            result = _load_execution_route("pool:main")
 
         self.assertEqual(result[0], "synthetic-provider")
         self.assertIs(result[3], fake_client)
@@ -1012,6 +1033,108 @@ class MetadataTranslationTests(unittest.TestCase):
             client_factory.call_args.kwargs["data_categories"],
             {"source_text"},
         )
+
+        route_identity = {
+            "provider_id": "synthetic-provider",
+            "model_id": "synthetic-request-model",
+            "endpoint_sha256": endpoint_fingerprint(route.base_url),
+            "protocol": "openai-compatible-chat",
+            "capability_sha256": "c" * 64,
+        }
+        with patch.object(pipeline.Config, "load_config"), patch(
+            "pipeline.Config.PROVIDER_DATA_POLICY",
+            policy,
+        ), patch(
+            "pipeline.get_primary_provider_route",
+            return_value=route,
+        ), patch(
+            "api_pool_diagnostics.load_api_profile_role_capability",
+            return_value=role_capability,
+        ), patch(
+            "api_pool.model_origin_class_for_provider",
+            return_value="overseas",
+        ), patch(
+            "pipeline.get_api_key",
+            return_value="synthetic-key",
+        ) as get_key, patch(
+            "pipeline.resolve_openai_client_settings",
+        ), patch(
+            "pipeline.get_openai_client",
+            return_value=fake_client,
+        ), patch(
+            "ai_translation_review._provider_fingerprint",
+            return_value="a" * 64,
+        ):
+            _load_execution_route(
+                "pool:main",
+                expected_provider_id="synthetic-provider",
+                expected_endpoint_sha256=route_identity["endpoint_sha256"],
+                expected_protocol="openai-compatible-chat",
+                expected_capability_sha256="c" * 64,
+            )
+            get_key.assert_called_once_with("SYNTHETIC_PROVIDER_KEY")
+
+        with patch.object(pipeline.Config, "load_config"), patch(
+            "pipeline.get_primary_provider_route",
+            return_value=route,
+        ), patch(
+            "api_pool_diagnostics.load_api_profile_role_capability",
+            return_value=role_capability,
+        ), patch("pipeline.get_api_key") as get_key:
+            with self.assertRaisesRegex(ValueError, "route or capability changed"):
+                _load_execution_route(
+                    "pool:main",
+                    expected_provider_id="synthetic-provider",
+                    expected_endpoint_sha256=route_identity["endpoint_sha256"],
+                    expected_protocol="openai-compatible-chat",
+                    expected_capability_sha256="d" * 64,
+                )
+            get_key.assert_not_called()
+
+    def test_metadata_execution_route_requires_source_grant_before_key_access(self):
+        import pipeline
+        from model_capability_store import endpoint_fingerprint
+        from scripts.generate_metadata_translation_candidate import (
+            _load_execution_route,
+        )
+
+        route = SimpleNamespace(
+            base_url="https://provider.test/v1",
+            api_key_env="SYNTHETIC_PROVIDER_KEY",
+            provider_id="synthetic-provider",
+            request_model="synthetic-request-model",
+            protocol="openai-compatible-chat",
+        )
+        role_capability = {
+            "provider_id": "synthetic-provider",
+            "model_id": "synthetic-request-model",
+            "endpoint_sha256": endpoint_fingerprint(route.base_url),
+            "protocol": "openai-compatible-chat",
+            "capability_sha256": "c" * 64,
+        }
+        with (
+            patch.object(pipeline.Config, "load_config"),
+            patch.object(pipeline.Config, "PROVIDER_DATA_POLICY", {}),
+            patch(
+                "pipeline.get_primary_provider_route",
+                return_value=route,
+            ),
+            patch(
+                "api_pool_diagnostics.load_api_profile_role_capability",
+                return_value=role_capability,
+            ),
+            patch(
+                "api_pool.model_origin_class_for_provider",
+                return_value="overseas",
+            ),
+            patch("pipeline.get_api_key") as get_key,
+            patch("pipeline.get_openai_client") as client_factory,
+        ):
+            with self.assertRaises(PermissionError):
+                _load_execution_route("pool:main")
+
+        get_key.assert_not_called()
+        client_factory.assert_not_called()
 
     def test_generation_cli_default_mode_does_not_load_provider_or_write(self):
         plan = create_metadata_translation_plan(self._verified_bundle())

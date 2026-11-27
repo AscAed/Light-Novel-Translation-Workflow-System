@@ -17,23 +17,23 @@
 
 | 顺序 | 当前阶段 | 责任 | 外发数据类别 | 证据/边界 |
 | --- | --- | --- | --- |
-| 0 | 上下文标注 | 推断段落说话人和上下文提示 | `source_text`、`book_knowledge` | `pipeline.py::_run_context_annotation` 使用 `ANNOTATION_MODEL`；旧配置/缺省环境变量回退 `PROOFREAD_MODEL`；校验结构化字段、段落顺序和源段落原样保留 |
-| 1 | 初译 | 使用书籍上下文及词条翻译段落数组 | `source_text`、`book_knowledge` | `prompts/translator_skill.md`；`INITIAL_MODEL`；要求 1:1 JSON 数组 |
+| 0 | 上下文标注 | 推断段落说话人和上下文提示 | `source_text`、`translation_text`、`book_knowledge` | `pipeline.py::_run_context_annotation` 使用 `ANNOTATION_MODEL`；旧配置/缺省环境变量回退 `PROOFREAD_MODEL`；校验结构化字段、段落顺序和源段落原样保留 |
+| 1 | 初译 | 使用书籍上下文及词条翻译段落数组 | `source_text`、`translation_text`、`book_knowledge` | `prompts/translator_skill.md`；`INITIAL_MODEL`；要求 1:1 JSON 数组 |
 | 2 | 逻辑校对 | 对照原文和初译，返回严重度、意见、修订段落 | `source_text`、`translation_text`、`book_knowledge` | `prompts/proofreader_skill.md`；`PROOFREAD_MODEL`；正式项目路径在无效响应或未解决的 `severe` 时阻断；显式 JSON/兼容路径保留旧回退行为 |
 | 3 | 文风润色 | 对校对译文进行中文风格调整 | `source_text`、`translation_text`、`book_knowledge` | `prompts/polisher_skill.md`；`STYLE_MODEL`；正式项目路径对响应契约/段落数据错误失败关闭，兼容路径仍回退至校对结果 |
 | 4 | 保存与学习 | 校验段落映射、文本非空及每段日文引号序列；提交前复读源文并在版本映射场景复核 manifest，再保存输出和 TM | 不调用 Provider | `pipeline.py::run_chapter`、`chapter_transaction.py`、`utils.py::require_aligned_paragraphs`；正式项目质量门禁异常发生在提交调用前，本章译文/TM 不写入；源文变化或格式门禁失败时也不写输出/TM。逐章恢复日志先记录预期结果，TM 更新采用候选状态并在原子写成功后切换进程内状态。重跑优先验证并恢复待处理日志；源文、输出或 TM 基线冲突时停止且不覆盖。源文复读与提交之间仍无并发写锁 |
 
-`STRICT_REFLECTION_MODE` 默认关闭；启用时，反思重译使用 `REFLECTION_MODEL`，未配置时回退 `INITIAL_MODEL`；它还会接收 `translation_text`，所需类别为三类全集，正式项目路径在现有反思预算耗尽后仍报告 `severe` 时阻断。代码中的当前两次重试上限是既有实现细节，不是已确认的终审返工策略。正式项目门禁不自动打开反思重译，避免未显式配置时增加模型请求和外发数据类别。当前 profile v5 保留 v4 的类别矩阵：标注/知识/初译职责需要 `source_text`、`book_knowledge`，校对/反思/润色/终审需要三类全集；高暴露请求还要按实际来源模型通过来源门禁。共享 Provider 时按已分配职责取类别授权并集。旧 v1–v4 profile 保留原结构，显式升级才写入来源字段；旧类别矩阵不会因读取而静默改变。启用 Gemini 回退时，对 Gemini 按实际阶段类别预检。`PROVIDER_DATA_POLICY` 仍默认拒绝未获准的远端数据。
+`STRICT_REFLECTION_MODE` 默认关闭；启用时，反思重译使用 `REFLECTION_MODEL`，未配置时回退 `INITIAL_MODEL`；它还会接收 `translation_text`，所需类别为三类全集，正式项目路径在现有反思预算耗尽后仍报告 `severe` 时阻断。代码中的当前两次重试上限是既有实现细节，不是已确认的终审返工策略。正式项目门禁不自动打开反思重译，避免未显式配置时增加模型请求和外发数据类别。当前 API pool profile schema 为 v14：标注/初译最低 grant 均含 `source_text`、`translation_text`、`book_knowledge`，与其静态上下文中的 TM 原译对一致；v1–v13 读取时保留原 grants，不自动扩权，缺少 `translation_text` 时在读取 Key 前拒绝。其他职责按实际 payload 类别与当前 profile role 逐项校验。共享 Provider 时按已分配职责取类别授权并集；高暴露请求还需通过模型来源门禁。启用 Gemini 回退时，按实际阶段类别预检。`PROVIDER_DATA_POLICY` 仍默认拒绝未获准的远端数据。
 
 当前流程不是多 Agent 服务集群；各阶段在同一 Python 进程中顺序调用模型接口。
 
 ## AI 终审与发布
 
-`scripts/review_translation_candidate.py` 对显式指定 run/话目/策略文件执行一次终审。初审绑定已验证 `Drafts/` 草稿；续审必须使用 run 内 `ReviewCandidates/<episode_id>/` 候选。终审器把完整原文、候选和策略 code 定义发送给 `FINAL_REVIEW_MODEL`，每个请求最多 64,000 合并字符且拒绝截断；不发送 book knowledge。模型输出仅接受严格 JSON，finding 只保留策略 code 与原文/译文段落索引。
+`scripts/review_translation_candidate.py` 对显式指定 run/话目/策略文件执行一次终审。初审绑定已验证 `Drafts/` 草稿；续审必须使用 run 内 `ReviewCandidates/<episode_id>/` 候选。终审器把完整原文、候选和本地 review-policy code 定义发送给 `FINAL_REVIEW_MODEL`，每个请求最多 64,000 合并字符且拒绝截断；策略定义按 `book_knowledge` 授权类别管理，但不发送 glossary、summary、TM 或其他作品知识。模型输出仅接受严格 JSON，finding 只保留策略 code 与原文/译文段落索引。
 
 通过需要两次评估对 fidelity、fluency、style 全部判 pass，优化潜力均为 `none` 或 `low`，且现有八项发布检查在两次评估中全部为 pass。每次结构化评估通过校验后会以原子 create-only sidecar 保存到 `AIReviews/<episode_id>/`；sidecar 绑定 run/source/candidate/policy/reviewer route 和评估序号，仅保存规范化 verdict、登记 code、段落索引和检查项，不包含原文、译文或模型自由文本。重试先校验并复用已有 sidecar，只请求尚缺的评估。此处“none/low”只是用户收敛方向的定性代理，评估结果不证明译文正确或 reviewer 语义独立。通过时程序生成绑定决策、候选路径/哈希和 run 的审核快照，再调用现有 create-only 发布器；该发布器继续复核来源、候选和检查回执。`rework`、`needs_human` 均不会发布。
 
-单次 `scripts/review_translation_candidate.py` 只执行一轮双次评估；闭环入口 `scripts/run_ai_translation_workflow.py` 会在 `rework` 时调用 `PROOFREAD_MODEL` 生成下一候选，再用同策略复审，直到通过或转人工。返工输入是完整 source/candidate 中不超过 64,000 个合并字符，以及阻断 findings、对应策略定义和段落索引；不发送 book knowledge。生成模型仅可返回严格 JSON 中列明的目标段落译文，程序只替换这些段落，保留其余文字和段落分隔，并复核 UTF-8 字节上限、段落对齐和日文引号契约。数据类别为 `source_text`、`translation_text`。终审路由与 `PROOFREAD_MODEL` 必须使用不同的规范化端点和模型身份。
+单次 `scripts/review_translation_candidate.py` 只执行一轮双次评估；闭环入口 `scripts/run_ai_translation_workflow.py` 会在 `rework` 时调用配置的 `REWORK_MODEL`（未配置时回退 `PROOFREAD_MODEL`）生成下一候选，再用同策略复审，直到通过或转人工。返工输入是完整 source/candidate 中不超过 64,000 个合并字符，以及阻断 findings、对应策略定义和段落索引；策略定义按 `book_knowledge` 授权类别管理，但不发送 glossary、summary、TM 或其他作品知识。生成模型仅可返回严格 JSON 中列明的目标段落译文，程序只替换这些段落，保留其余文字和段落分隔，并复核 UTF-8 字节上限、段落对齐和日文引号契约。返工数据类别为 `source_text`、`translation_text`、`book_knowledge`。终审 route 必须与 `INITIAL_MODEL`、`PROOFREAD_MODEL`、已配置的 `REWORK_MODEL` 和 `COMPLEX_PROOFREAD_MODEL` 使用不同的规范化 endpoint/model identity。
 
 每个返工版本写入 `ReviewCandidates/<episode_id>/revision-NNNN.md`，配套 `AIReworks/<episode_id>/revision-NNNN.json` 只存候选、父决定、审核报告、策略、findings 和路由的摘要/身份，不存正文或模型自由文本。两者均 create-only；重跑可校验并复用已存在候选，不能将没有生成记录的候选伪装成 AI 生成。Provider 返回后、候选落盘前发生进程中断时，重试可能再次调用并计费；响应过长、schema 错误或目标段落不完整则失败关闭，不写候选。
 
@@ -62,6 +62,14 @@
 ```
 
 CLI 在任何模型请求前静态校验 `FINAL_REVIEW_MODEL` 和返工 Provider 配置、角色路由区分及本次所需授权；该检查不连接服务。显式运行前仍需核对凭据、接收方数据政策和输入可外发。本阶段验证使用注入的合成生成器/assessor，未调用真实 Provider，也未对试点数据或译文做人工质量验收。
+
+### Gemini D1 译文风险旁路
+
+`translator_cli.py` 的“Gemini D1 译文风险旁路”是可选、独立于终审/返工/发布的观察动作。它读取既有 run 校验过的当前原文、候选译文和审核策略，最多以一个 Decisions API 请求询问三项封闭风险：语义偏移、实质漏译、无据增译。输出只有对应的 yes 概率/置信度，不生成解释、修订或通过意见。统一 CLI 第一次确认只启动本地预检；检查显示的来源/候选/策略摘要及文本长度后，子命令还要求精确输入 `SEND` 才会发送完整原文与译文。仅在数据可向已配置 Google binding 发送、`source_text` 与 `translation_text` 授权齐全且 Google tier 已明确时才可执行。该动作只读取 D1 profile binding/grants，不加载普通生成 API、项目 JSON 或仓库 `.env`；请求超时取 `API_TIMEOUT` 环境值，未设置时为 10 秒。
+
+风险信号只写入 `AIReviews/<episode_id>/DecisionShadow/` 独立记录；当前终审报告、verdict、返工预算、人工批准、TM 和发布均不读取它。preview 不写文件、不加载 Key；输入超过 24,000 个序列化字符会失败关闭且不截断。每次发送前在每话锁内再次核验源文/候选/策略摘要并记录 `sent_unknown` 意图。若进程中断导致状态未知，不得自动重发；只有核验 Google 请求记录确认未收到后，操作者才可使用 `--resolve-unknown-not-sent` 并输入精确 `CONFIRM NOT SENT` 恢复。相同请求的终态按原记录复用。
+
+该旁路当前没有连接人工标签、held-out evaluator 或自动升级复核阈值，因此它不构成质量提升证据或 G3 验收；只有 G3 对相应用途通过后，才可另行决定是否将风险信号接入现有终审/人工复核提示。
 
 未提供显式 `CHAPTER_MAP` 时，普通目录扫描与 `scripts/align_chapters.py` 只枚举配置目录第一层 Markdown，不递归扫描；项目名翻译模式必须有 `SourceArchive/`、`RAWs_AI/` 并通过 AI 清洗索引核验，再生成版本绑定映射，不扫描人读版目录。缺少 AI 版时明确失败；如确需旧目录，必须通过显式 `--config` 指定。项目名模式还要求 `Knowledge/STORY_SUMMARY_reviewed.json` 通过审核、覆盖完整 AI 章节映射并匹配所有文件/来源版本；缺少或过期时在读取其他知识前失败。旧 Markdown 概要兼容仅适用于显式 JSON 配置。`workflow_paths.json` 可分别设置已存在的译文 `output_dir` 和可选人读版 `human_edition_root`，两者不得重叠原文根；未设置人读根时默认为项目 `生肉/`。空章节扫描会明确失败；对齐器在全部译文缺失时也会非零退出且不保存 TM。本书采集版本归档在 `projects/祝福のネトラレラ/SourceArchive/`，翻译输入 AI 版在 `projects/祝福のネトラレラ/RAWs_AI/`，人读版在 `D:\OWN\Programming\AI\TranslatorAI\祝福のネトラレラ(祝福的寝取系女主)\生肉`，译文根在同书外部目录 `...\熟肉`。人读版按 `<章节名>/<话名.md>` 组织；仓库通用默认 `projects/祝福のネトラレラ/生肉`、`熟肉` 不是本书实际位置。路径证据见[项目现状](project-status.md#未知与待验证)及[开发与验证](development.md#2026-11-17-raws-ai-作为默认翻译输入)。`projects/祝福のネトラレラ/EPUB/` 中的文件库存不代表章节映射或正文格式已验收。普通 Kakuyomu 项目仍需人工审阅章节名称/位置、来源版本、输出路径和 TM 键后再创建审批回执并真实调用。
 

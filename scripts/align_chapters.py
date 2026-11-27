@@ -49,19 +49,25 @@ def _read_bound_source(raw_dir, ai_root, spec, source_manifest_path):
     ):
         raise ValueError("Source version does not match the mapped chapter.")
     if (
-        spec.source_sha256 is not None
-        and artifact["content_sha256"] != spec.source_sha256
+        spec.raw_source_sha256 is not None
+        and artifact["content_sha256"] != spec.raw_source_sha256
     ):
         raise ValueError("Source version hash does not match the mapped chapter.")
     if spec.source_input_file is not None:
-        if not ai_root or not spec.source_sha256:
+        edition_sha256 = spec.source_edition_sha256 or spec.source_sha256
+        if not ai_root or not edition_sha256:
             raise ValueError("AI edition input root and digest are required.")
         content = read_verified_ai_edition_bytes(
             ai_root,
             spec.source_input_file,
-            spec.source_sha256,
+            edition_sha256,
         )
         return content.decode("utf-8")
+    if (
+        spec.source_sha256 is not None
+        and artifact["content_sha256"] != spec.source_sha256
+    ):
+        raise ValueError("Source version hash does not match the mapped chapter.")
     source_path = resolve_relative_path(raw_dir, spec.raw_file)
     with open_regular_file(source_path, binary=True) as stream:
         content = stream.read()
@@ -99,16 +105,18 @@ def _verify_bound_sources_current(
         ):
             raise ValueError("Mapped chapter source-version binding changed.")
         if spec.source_input_file is not None:
-            if (
-                not ai_root
-                or not spec.source_sha256
-                or artifact["content_sha256"] != spec.source_sha256
-            ):
+            edition_sha256 = spec.source_edition_sha256 or spec.source_sha256
+            if not ai_root or not edition_sha256:
                 raise ValueError("AI edition source binding changed.")
+            if (
+                spec.raw_source_sha256 is not None
+                and artifact["content_sha256"] != spec.raw_source_sha256
+            ):
+                raise ValueError("Archived source binding changed.")
             read_verified_ai_edition_bytes(
                 ai_root,
                 spec.source_input_file,
-                spec.source_sha256,
+                edition_sha256,
             )
 
 
