@@ -6,7 +6,7 @@
 - `已实现` 可选 `--query-groups` sidecar 生成章节 cluster-bootstrap 95% 区间，报告 schema v3；数据格式、split 泄漏校验和限制见[Decision 评测中的共享分组契约](decision-ranking-evaluation.md#匿名章节分组-sidecar)。
 - `已实现` `scripts/collect_tm_embedding_rankings.py` 可对两份当前 reviewed TM snapshot 使用各自的 query embedding identity 与 API profile，捕获同一批 query 的本地 cosine 排名；索引仍须具有相同章节顺序和完全相同的 reviewed 原文/译文对。默认 dry-run 不读取 API profile/凭据；显式 `--send` 并键入 `SEND` 后才加载 profile。
 - `已实现` baseline/candidate identity 相同且 profile 路径相同时可共用一次 query 请求；不同 profile 分别生成向量并发送到各自配置的接收端。采集与恢复契约升级到 v2 文件命名空间，保留既有 v1 私有工件。
-- `已实现` Gemini Embedding 2 可使用 API 默认的 3072 维或显式 3072/1536/768 维。显式维度属于请求设置；评测 identity 以实际返回的向量维度为准。向导保存维度不会重建/切换当前索引。
+- `已实现` Gemini Embedding 2 可使用 API 默认维度，或显式请求 128–3072 的整数输出维度；768、1536、3072 是推荐档，其他值仅表示 API 能力，不表示质量/性能已评测。维度属于向量身份；向导保存设置不会重建或切换当前索引。
 - `已实现` 正式 RAG 在整章 query embedding 前做 Gemini `countTokens` preflight；超出 8,192 tokens 或计数失败时，章节在 context 阶段停止。当前不切块，也不将失败降级为无 TM 匹配；合成章节级回归覆盖该边界。
 - `未验证` 当前没有经过人工审核的真实 Embedding 检索评测数据；合成单测不证明 Gemini Embedding 2 的召回、语义质量、延迟、费用或服务可用性。
 

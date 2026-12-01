@@ -118,7 +118,6 @@ def plan_paragraph_batches(
         )
 
     batches = []
-    current = []
 
     def request_size(candidate):
         user_text = render_user_text(candidate)
@@ -128,49 +127,54 @@ def plan_paragraph_batches(
         )
         return user_text, request_tokens
 
-    for paragraph in paragraphs:
-        candidate = current + [paragraph]
-        _, candidate_tokens = request_size(candidate)
-        if (
-            candidate_tokens <= input_token_limit
-            and len(candidate) <= _MAX_PARAGRAPHS_PER_BATCH
-        ):
-            current = candidate
-            continue
-
-        if not current:
+    offset = 0
+    while offset < len(paragraphs):
+        max_batch_size = min(
+            _MAX_PARAGRAPHS_PER_BATCH,
+            len(paragraphs) - offset,
+        )
+        best_size = 1
+        best_paragraphs = paragraphs[offset : offset + best_size]
+        best_user_text, best_tokens = request_size(best_paragraphs)
+        if best_tokens > input_token_limit:
             raise BatchBudgetError(
                 "A source paragraph exceeds the configured per-request token budget."
             )
-        user_text, input_tokens = request_size(current)
+
+        # Probe complete prefixes logarithmically; verify the chosen full prompt
+        # with the tokenizer before adding it to the immutable batch plan.
+        lower = best_size
+        upper = max_batch_size + 1
+        while lower + 1 < upper:
+            candidate_size = (lower + upper) // 2
+            candidate_paragraphs = paragraphs[
+                offset : offset + candidate_size
+            ]
+            candidate_user_text, candidate_tokens = request_size(
+                candidate_paragraphs
+            )
+            if candidate_tokens <= input_token_limit:
+                lower = candidate_size
+                best_size = candidate_size
+                best_paragraphs = candidate_paragraphs
+                best_user_text = candidate_user_text
+                best_tokens = candidate_tokens
+            else:
+                upper = candidate_size
+
         batches.append(
             {
-                "paragraphs": current,
-                "user_text": user_text,
-                "input_tokens": input_tokens,
+                "paragraphs": best_paragraphs,
+                "user_text": best_user_text,
+                "input_tokens": best_tokens,
             }
         )
-        if len(batches) >= max_provider_calls:
+        offset += best_size
+        if offset < len(paragraphs) and len(batches) >= max_provider_calls:
             raise BatchCountError(
                 "Full-book extraction exceeds the configured provider-call limit."
             )
 
-        current = [paragraph]
-        _, single_tokens = request_size(current)
-        if single_tokens > input_token_limit:
-            raise BatchBudgetError(
-                "A source paragraph exceeds the configured per-request token budget."
-            )
-
-    if current:
-        user_text, input_tokens = request_size(current)
-        batches.append(
-            {
-                "paragraphs": current,
-                "user_text": user_text,
-                "input_tokens": input_tokens,
-            }
-        )
     if len(batches) > max_provider_calls:
         raise BatchCountError(
             "Full-book extraction exceeds the configured provider-call limit."
@@ -180,27 +184,41 @@ def plan_paragraph_batches(
 
 def validate_batch_budget(
     *,
-    context_window_tokens: int,
+    context_window_tokens: int | None = None,
+    max_input_tokens: int | None = None,
     max_output_tokens: int,
     safety_margin_tokens: int,
     message_overhead_tokens: int,
 ) -> int:
-    values = {
-        "context_window_tokens": context_window_tokens,
-        "max_output_tokens": max_output_tokens,
-        "safety_margin_tokens": safety_margin_tokens,
-        "message_overhead_tokens": message_overhead_tokens,
-    }
-    for name, value in values.items():
+    for name, value in (
+        ("context_window_tokens", context_window_tokens),
+        ("max_input_tokens", max_input_tokens),
+    ):
+        if value is not None and (
+            isinstance(value, bool) or not isinstance(value, int) or value < 1
+        ):
+            raise BatchBudgetError(f"{name} must be a positive integer.")
+    for name, value in (
+        ("max_output_tokens", max_output_tokens),
+        ("safety_margin_tokens", safety_margin_tokens),
+        ("message_overhead_tokens", message_overhead_tokens),
+    ):
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             raise BatchBudgetError(f"{name} must be a positive integer.")
-    input_limit = (
-        context_window_tokens
-        - max_output_tokens
-        - safety_margin_tokens
-    )
+    input_limits = []
+    if context_window_tokens is not None:
+        input_limits.append(
+            context_window_tokens - max_output_tokens - safety_margin_tokens
+        )
+    if max_input_tokens is not None:
+        input_limits.append(max_input_tokens - safety_margin_tokens)
+    if not input_limits:
+        raise BatchBudgetError(
+            "A verified context window or maximum input limit is required."
+        )
+    input_limit = min(input_limits)
     if input_limit < 1:
         raise BatchBudgetError(
-            "Context window cannot contain the input, output reserve, and safety margin."
+            "Model limits cannot contain the input, output reserve, and safety margin."
         )
     return input_limit

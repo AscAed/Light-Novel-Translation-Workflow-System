@@ -22,6 +22,7 @@ from knowledge_batching import (  # noqa: E402
     plan_paragraph_batches,
     validate_batch_budget,
 )
+from knowledge_cost_budget import estimate_knowledge_cost_budget  # noqa: E402
 from scripts.auto_extract_knowledge import (  # noqa: E402
     _FULL_BOOK_SYSTEM_PROMPT,
     _render_full_book_batch_prompt,
@@ -46,7 +47,8 @@ def plan_full_book_extraction(
     tokenizer_json: str,
     model_id: str,
     max_input_characters: int,
-    context_window_tokens: int,
+    context_window_tokens: int | None = None,
+    max_input_tokens: int | None = None,
     max_output_tokens: int,
     safety_margin_tokens: int,
     message_overhead_tokens: int,
@@ -57,6 +59,14 @@ def plan_full_book_extraction(
     capability_endpoint_sha256: str | None = None,
     capability_protocol: str | None = None,
     capability_sha256: str | None = None,
+    tokenizer_compatibility: str = "unknown",
+    tokenizer_source_model_id: str = "",
+    tokenizer_artifact_id: str = "",
+    allow_approximate_tokenizer: bool = False,
+    cost_unit: str | None = None,
+    input_price_per_million_tokens: float | None = None,
+    output_price_per_million_tokens: float | None = None,
+    max_estimated_cost: float | None = None,
 ) -> dict:
     """Return a content-free plan using the same bundle and batch contracts."""
     if (
@@ -68,6 +78,24 @@ def plan_full_book_extraction(
         raise ValueError("A declared model ID is required.")
     if model_id != model_id.strip():
         raise ValueError("Model ID must not contain surrounding whitespace.")
+    if not isinstance(allow_approximate_tokenizer, bool):
+        raise ValueError("allow_approximate_tokenizer must be boolean.")
+    if tokenizer_compatibility == "approximate":
+        if (
+            not allow_approximate_tokenizer
+            or not tokenizer_source_model_id
+            or tokenizer_source_model_id == model_id
+            or not tokenizer_artifact_id
+        ):
+            raise ValueError(
+                "Approximate tokenizer use requires explicit opt-in and "
+                "a distinct source model/artifact."
+            )
+    elif tokenizer_compatibility == "exact":
+        if tokenizer_source_model_id != model_id:
+            raise ValueError("Exact tokenizer source model must match the request.")
+    elif tokenizer_compatibility != "unknown":
+        raise ValueError("Tokenizer compatibility is invalid.")
     for name, value in (
         ("max_input_characters", max_input_characters),
         ("max_provider_calls", max_provider_calls),
@@ -96,17 +124,50 @@ def plan_full_book_extraction(
             "endpoint_sha256": capability_endpoint_sha256,
             "protocol": capability_protocol,
             "capability_sha256": capability_sha256,
+            "tokenizer_compatibility": tokenizer_compatibility,
+            "tokenizer_source_model_id": tokenizer_source_model_id,
+            "tokenizer_artifact_id": tokenizer_artifact_id,
         }
     else:
         api_capability = None
+    if tokenizer_compatibility == "approximate" and api_capability is None:
+        raise ValueError(
+            "Approximate tokenizer use requires a registered API capability."
+        )
 
     tokenizer, tokenizer_sha256 = load_tokenizer_json(tokenizer_json)
     input_token_limit = validate_batch_budget(
         context_window_tokens=context_window_tokens,
+        max_input_tokens=max_input_tokens,
         max_output_tokens=max_output_tokens,
         safety_margin_tokens=safety_margin_tokens,
         message_overhead_tokens=message_overhead_tokens,
     )
+    rate_values = (
+        cost_unit,
+        input_price_per_million_tokens,
+        output_price_per_million_tokens,
+    )
+    if any(value is not None for value in rate_values):
+        if any(value is None for value in rate_values):
+            raise ValueError(
+                "Knowledge cost estimation requires a unit and both rates."
+            )
+        provider_cost_estimate = estimate_knowledge_cost_budget(
+            cost_unit=cost_unit,
+            input_price_per_million_tokens=input_price_per_million_tokens,
+            output_price_per_million_tokens=output_price_per_million_tokens,
+            max_estimated_cost=max_estimated_cost,
+            max_input_tokens_per_request=input_token_limit,
+            max_output_tokens_per_request=max_output_tokens,
+            max_provider_calls=max_provider_calls,
+        )
+    else:
+        if max_estimated_cost is not None:
+            raise ValueError(
+                "A local cost cap requires a unit and both cost rates."
+            )
+        provider_cost_estimate = None
     bundle = load_verified_ai_book_bundle(
         source_root=source_root,
         catalog_relative_path=catalog_relative_path,
@@ -243,7 +304,17 @@ def plan_full_book_extraction(
         "input_characters": input_characters,
         "input_character_limit": max_input_characters,
         "tokenizer_sha256": tokenizer_sha256,
+        "tokenizer_compatibility": tokenizer_compatibility,
+        "tokenizer_source_model_id": tokenizer_source_model_id,
+        "tokenizer_artifact_id": tokenizer_artifact_id,
+        "tokenizer_approximation_opt_in": allow_approximate_tokenizer,
+        "warnings": (
+            ["approximate_tokenizer_model_mapping"]
+            if tokenizer_compatibility == "approximate"
+            else []
+        ),
         "context_window_tokens": context_window_tokens,
+        "model_max_input_tokens": max_input_tokens,
         "max_input_tokens_per_request": input_token_limit,
         "max_output_tokens_per_request": max_output_tokens,
         "safety_margin_tokens": safety_margin_tokens,
@@ -254,7 +325,7 @@ def plan_full_book_extraction(
         "minimum_provider_calls": len(batches) + synthesis_calls_minimum,
         "max_provider_calls": max_provider_calls,
         "remaining_provider_call_budget_for_synthesis": synthesis_call_reserve,
-        "provider_cost_estimate": None,
+        "provider_cost_estimate": provider_cost_estimate,
         "provider_calls_made": 0,
         "files_written": 0,
         "source_text_included": False,
@@ -277,15 +348,28 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--tokenizer-json", required=True)
     parser.add_argument("--model-id", required=True)
     parser.add_argument("--max-input-characters", type=int, required=True)
-    parser.add_argument("--context-window-tokens", type=int, required=True)
+    parser.add_argument("--context-window-tokens", type=int)
+    parser.add_argument("--max-input-tokens", type=int)
     parser.add_argument("--max-output-tokens", type=int, required=True)
     parser.add_argument("--safety-margin-tokens", type=int, required=True)
     parser.add_argument("--message-overhead-tokens", type=int, required=True)
     parser.add_argument("--max-provider-calls", type=int, default=_MAX_PROVIDER_CALLS)
+    parser.add_argument("--cost-unit")
+    parser.add_argument("--input-price-per-million-tokens", type=float)
+    parser.add_argument("--output-price-per-million-tokens", type=float)
+    parser.add_argument("--max-estimated-cost", type=float)
     parser.add_argument(
         "--require-registered-capability",
         action="store_true",
         help="Bind model and limits to the saved API profile capability registry.",
+    )
+    parser.add_argument(
+        "--allow-approximate-tokenizer",
+        action="store_true",
+        help=(
+            "Explicitly allow a registered tokenizer from a different model; "
+            "the plan will remain marked approximate."
+        ),
     )
     parser.add_argument("--manifest", default="source_manifest.json")
     parser.add_argument(
@@ -296,8 +380,15 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         registered_capability = None
+        if args.allow_approximate_tokenizer and not args.require_registered_capability:
+            raise ValueError(
+                "--allow-approximate-tokenizer requires "
+                "--require-registered-capability."
+            )
         if args.require_registered_capability:
-            registered_capability = load_api_profile_knowledge_capability()
+            registered_capability = load_api_profile_knowledge_capability(
+                allow_approximate_tokenizer=args.allow_approximate_tokenizer
+            )
             if (
                 args.model_id != registered_capability["model_id"]
                 or Path(args.tokenizer_json).resolve(strict=True)
@@ -306,6 +397,8 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 or args.context_window_tokens
                 != registered_capability["context_window_tokens"]
+                or args.max_input_tokens
+                != registered_capability["max_input_tokens"]
                 or args.max_output_tokens
                 != registered_capability["max_output_tokens"]
             ):
@@ -323,6 +416,7 @@ def main(argv: list[str] | None = None) -> int:
             model_id=args.model_id,
             max_input_characters=args.max_input_characters,
             context_window_tokens=args.context_window_tokens,
+            max_input_tokens=args.max_input_tokens,
             max_output_tokens=args.max_output_tokens,
             safety_margin_tokens=args.safety_margin_tokens,
             message_overhead_tokens=args.message_overhead_tokens,
@@ -349,6 +443,26 @@ def main(argv: list[str] | None = None) -> int:
                 if registered_capability is not None
                 else None
             ),
+            tokenizer_compatibility=(
+                registered_capability["tokenizer_compatibility"]
+                if registered_capability is not None
+                else "unknown"
+            ),
+            tokenizer_source_model_id=(
+                registered_capability["tokenizer_source_model_id"]
+                if registered_capability is not None
+                else ""
+            ),
+            tokenizer_artifact_id=(
+                registered_capability["tokenizer_artifact_id"]
+                if registered_capability is not None
+                else ""
+            ),
+            allow_approximate_tokenizer=args.allow_approximate_tokenizer,
+            cost_unit=args.cost_unit,
+            input_price_per_million_tokens=args.input_price_per_million_tokens,
+            output_price_per_million_tokens=args.output_price_per_million_tokens,
+            max_estimated_cost=args.max_estimated_cost,
         )
     except (OSError, UnicodeError, ValueError, RuntimeError, KeyError) as exc:
         print(

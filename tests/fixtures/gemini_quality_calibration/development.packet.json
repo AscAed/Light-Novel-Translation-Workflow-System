@@ -1,0 +1,25 @@
+{
+  "schema": "translatorai.synthetic-translation-review-packet.v1",
+  "packet_id": "gqc-synthetic-development-01",
+  "split": "development",
+  "source_language": "ja",
+  "target_language": "zh-CN",
+  "cases": [
+    {
+      "case_id": "dev-a-01",
+      "story_id": "synthetic-blue-envelope",
+      "chapter_number": 1,
+      "context_ja": "",
+      "source_ja": "青い封筒は、町の時計塔にある郵便受けへ、雨の翌朝にだけ届いた。\n\nユキは宛名を確かめた。そこには「明日のユキへ」と書かれている。妹のサラが戸口に来ると、ユキは封筒を見せず、一番下の引き出しにしまった。\n\n引き出しの奥では、青い糸が封の端から伸びていた。ユキはそれを切らず、ほどけた結び目をそのままにした。",
+      "candidate_zh": "蓝色信封只会在雨后的清晨送到镇上钟楼的邮箱。\n\n雪确认了收件人，上面写着“写给昨天的雪”。妹妹莎拉走到门口时，雪把信封给她看了，然后放进最底层的抽屉。\n\n抽屉深处，一根蓝线从封口垂下来。雪没有剪断它，只让松开的结保持原样。"
+    },
+    {
+      "case_id": "dev-a-02",
+      "story_id": "synthetic-blue-envelope",
+      "chapter_number": 2,
+      "context_ja": "前話では、ユキは「明日のユキへ」と書かれた青い封筒を妹のサラに見せず、机の一番下の引き出しにしまった。封には青い糸が付いていた。",
+      "source_ja": "翌日の夕方、サラは机の横で青い糸を結び直していた。\n\n「手紙を読んだ？」とユキが尋ねると、サラは首を振った。「読んでない。糸が床に落ちていたから拾っただけ」\n\n手紙には「今夜、時計塔の鐘を鳴らすな」とあった。ユキはその鐘が霧の中の船に帰港を知らせると知っていた。",
+      "candidate_zh": "第二天傍晚，莎拉正在桌旁重新系好蓝线。\n\n雪问她是否读过信，莎拉点点头说读过。\n\n信上写着：“今晚，请敲响钟楼的钟。”雪知道那口钟会通知雾中的船只返港。"
+    }
+  ]
+}

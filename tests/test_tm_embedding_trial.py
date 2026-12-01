@@ -3,9 +3,9 @@ import json
 import os
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from scripts.collect_tm_embedding_rankings import (
     _query_binding,
@@ -133,6 +133,47 @@ class TranslationMemoryEmbeddingTrialTests(unittest.TestCase):
             embedding_generator=generator
             or (lambda query, **kwargs: ([1.0, 0.0, 0.0], dict(_IDENTITY))),
         )
+
+    def test_unknown_embedding_origin_rejects_trial_before_key_or_intent(self):
+        config = {
+            "provider": "gemini",
+            "protocol": "google-genai",
+            "model": "gemini-embedding-2",
+            "google_data_tier": "paid",
+            "model_origin_class": "overseas",
+            "model_producer": "Synthetic Google",
+            "model_origin_evidence": "synthetic test fixture",
+            "model_origin_verified_at": "2026-11-28",
+        }
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "TRANSLATORAI_EMBEDDING_CONFIG": json.dumps(config),
+                    "PROVIDER_DATA_POLICY": '{"gemini":["source_text"]}',
+                    "MOCK_SERVER_PORT": "",
+                },
+                clear=True,
+            ),
+            patch(
+                "api_pool.model_origin_class_for_provider",
+                return_value="unknown",
+            ),
+            patch(
+                "api_pool_runtime.get_runtime_profile_credential"
+            ) as get_key,
+        ):
+            with self.assertRaisesRegex(PermissionError, "origin is unknown"):
+                execute_trial(
+                    self.trial,
+                    self.input_sha256,
+                    self.baseline_index,
+                    self.candidate_index,
+                    self.output,
+                )
+
+        get_key.assert_not_called()
+        self.assertEqual(list(self.output.iterdir()), [])
 
     def test_paired_capture_keeps_text_out_of_artifacts_and_resumes(self):
         calls = []
@@ -370,10 +411,25 @@ class TranslationMemoryEmbeddingTrialTests(unittest.TestCase):
                 provider_data_policy={"stale-provider": ["source_text"]},
             )
 
-        validate.assert_called_once_with(
-            input_role="query",
-            provider_data_policy={"gemini": frozenset({"source_text"})},
-            require_api_key=True,
+        self.assertEqual(
+            validate.call_args_list,
+            [
+                call(
+                    input_role="query",
+                    provider_data_policy={
+                        "gemini": frozenset({"source_text"})
+                    },
+                    require_api_key=False,
+                    resolve_api_key=False,
+                ),
+                call(
+                    input_role="query",
+                    provider_data_policy={
+                        "gemini": frozenset({"source_text"})
+                    },
+                    require_api_key=True,
+                ),
+            ],
         )
         generate.assert_called_once_with(
             ["private query text"],
@@ -385,6 +441,55 @@ class TranslationMemoryEmbeddingTrialTests(unittest.TestCase):
         )
         self.assertEqual(vector, response[0][0])
         self.assertEqual(identity, _IDENTITY)
+
+    def test_query_binding_identity_mismatch_rejects_before_profile_key_read(self):
+        environment = {
+            "TRANSLATORAI_EMBEDDING_CONFIG": json.dumps(
+                {
+                    "provider": "gemini",
+                    "protocol": "google-genai",
+                    "model": "gemini-embedding-2",
+                    "google_data_tier": "paid",
+                    "model_origin_class": "overseas",
+                    "model_producer": "Synthetic Google",
+                    "model_origin_evidence": "synthetic test fixture",
+                    "model_origin_verified_at": "2026-11-28",
+                }
+            ),
+            "PROVIDER_DATA_POLICY": '{"gemini":["source_text"]}',
+            "MOCK_SERVER_PORT": "",
+        }
+        incompatible_index = {
+            **self.baseline_index,
+            "identity": {
+                **_IDENTITY,
+                "model": "different-reviewed-model",
+            },
+        }
+        with (
+            patch(
+                "api_pool.model_origin_class_for_provider",
+                return_value="overseas",
+            ),
+            patch(
+                "api_pool_runtime.get_runtime_profile_credential"
+            ) as get_key,
+            patch(
+                "scripts.collect_tm_embedding_rankings.generate_embeddings"
+            ) as generate,
+        ):
+            with self.assertRaisesRegex(
+                EmbeddingTrialInputError,
+                "identity does not match",
+            ):
+                _query_binding(
+                    environment,
+                    incompatible_index,
+                    label="candidate",
+                )
+
+        get_key.assert_not_called()
+        generate.assert_not_called()
 
     def test_freeze_is_idempotent_and_held_out_requires_disjoint_query_ids(self):
         self._execute()
@@ -650,6 +755,114 @@ class TranslationMemoryEmbeddingTrialTests(unittest.TestCase):
             "candidate-generator",
         )
         self.assertIn("up to two requests", output.getvalue())
+
+    def test_cli_rejects_candidate_binding_before_key_or_artifacts(self):
+        baseline_profile = self.root / "baseline-profile.json"
+        candidate_profile = self.root / "candidate-profile.json"
+        baseline_profile.write_text("{}", encoding="utf-8")
+        candidate_profile.write_text("{}", encoding="utf-8")
+        baseline_environment = {
+            "TRANSLATORAI_EMBEDDING_CONFIG": json.dumps(
+                {
+                    "provider": "gemini",
+                    "protocol": "google-genai",
+                    "model": "gemini-embedding-2",
+                    "google_data_tier": "paid",
+                    "model_origin_class": "overseas",
+                    "model_producer": "Synthetic Google",
+                    "model_origin_evidence": "synthetic test fixture",
+                    "model_origin_verified_at": "2026-11-28",
+                }
+            ),
+            "PROVIDER_DATA_POLICY": '{"gemini":["source_text"]}',
+            "MOCK_SERVER_PORT": "",
+        }
+        candidate_environment = {
+            **baseline_environment,
+            "TRANSLATORAI_EMBEDDING_CONFIG": json.dumps(
+                {
+                    "provider": "gemini",
+                    "protocol": "google-genai",
+                    "model": "gemini-embedding-2",
+                    "google_data_tier": "paid",
+                    "model_origin_class": "overseas",
+                    "model_producer": "Synthetic Google",
+                    "model_origin_evidence": "synthetic test fixture",
+                    "model_origin_verified_at": "2026-11-28",
+                }
+            ),
+        }
+        cases = (
+            (
+                "unknown-origin",
+                candidate_environment,
+                ("overseas", "overseas", "unknown"),
+            ),
+            (
+                "missing-source-grant",
+                {
+                    **candidate_environment,
+                    "PROVIDER_DATA_POLICY": "{}",
+                },
+                ("overseas", "overseas", "overseas", "overseas"),
+            ),
+        )
+        for case_name, rejected_environment, origins in cases:
+            with self.subTest(case=case_name):
+                output = io.StringIO()
+                output_path = self.root / f"private-output-{case_name}"
+                output_path.mkdir()
+                args = [
+                    str(self.query_path),
+                    str(self.baseline_path),
+                    str(self.candidate_path),
+                    str(output_path),
+                    "--source-root",
+                    "source-root",
+                    "--translation-root",
+                    "translation-root",
+                    "--manifest",
+                    "manifest.json",
+                    "--baseline-profile",
+                    str(baseline_profile),
+                    "--candidate-profile",
+                    str(candidate_profile),
+                    "--send",
+                ]
+                with (
+                    patch(
+                        "scripts.collect_tm_embedding_rankings.load_saved_embedding_environment",
+                        side_effect=(baseline_environment, rejected_environment),
+                    ),
+                    patch(
+                        "api_pool.model_origin_class_for_provider",
+                        side_effect=origins,
+                    ),
+                    patch(
+                        "api_pool_runtime.get_runtime_profile_credential",
+                        return_value="synthetic-key",
+                    ) as get_key,
+                    patch(
+                        "scripts.collect_tm_embedding_rankings.write_candidate_map"
+                    ) as write_candidate_map,
+                    patch(
+                        "scripts.collect_tm_embedding_rankings.execute_trial"
+                    ) as execute,
+                    patch(
+                        "scripts.collect_tm_embedding_rankings.generate_embeddings"
+                    ) as generate,
+                    patch("builtins.input", return_value="SEND"),
+                    redirect_stdout(output),
+                    redirect_stderr(output),
+                ):
+                    self.assertEqual(capture_cli_main(args), 2)
+
+                get_key.assert_called_once_with("embedding")
+                write_candidate_map.assert_not_called()
+                execute.assert_not_called()
+                generate.assert_not_called()
+                self.assertEqual(list(output_path.iterdir()), [])
+                self.assertIn("sensitive content was not included", output.getvalue())
 
     def test_cli_send_cancellation_does_not_read_either_profile(self):
         output = io.StringIO()

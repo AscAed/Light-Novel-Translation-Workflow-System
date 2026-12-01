@@ -24,6 +24,13 @@ _GENERATE_SUFFIXES = {
     "anthropic-messages": "/messages",
     "google-interactions": "/interactions",
 }
+_GOOGLE_THINKING_LEVELS = {
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+}
 
 
 def _replace_path(base_url, path):
@@ -164,9 +171,28 @@ def build_generation_request(
     max_tokens=None,
     response_format=None,
     response_schema=None,
+    native_reasoning_effort=None,
 ):
     if protocol not in SUPPORTED_GENERATION_PROTOCOLS:
         raise ValueError("Unsupported generation protocol.")
+    if native_reasoning_effort is not None and (
+        not isinstance(native_reasoning_effort, str)
+        or not native_reasoning_effort
+        or native_reasoning_effort != native_reasoning_effort.strip()
+        or len(native_reasoning_effort) > 32
+        or not native_reasoning_effort.isascii()
+        or any(
+            not (character.isalnum() or character in "_-")
+            for character in native_reasoning_effort
+        )
+    ):
+        raise ValueError("Native reasoning effort must be a short provider value.")
+    if (
+        protocol == "google-interactions"
+        and native_reasoning_effort is not None
+        and native_reasoning_effort not in _GOOGLE_THINKING_LEVELS
+    ):
+        raise ValueError("Google thinking level is not supported.")
     system_instruction, conversation = _split_messages(messages)
     json_mode = (
         isinstance(response_format, dict)
@@ -183,6 +209,8 @@ def build_generation_request(
             payload["max_tokens"] = max_tokens
         if response_format is not None:
             payload["response_format"] = response_format
+        if native_reasoning_effort is not None:
+            payload["reasoning_effort"] = native_reasoning_effort
         return payload
 
     if protocol == "openai-responses":
@@ -198,6 +226,8 @@ def build_generation_request(
             payload["top_p"] = top_p
         if max_tokens is not None:
             payload["max_output_tokens"] = max_tokens
+        if native_reasoning_effort is not None:
+            payload["reasoning"] = {"effort": native_reasoning_effort}
         if json_mode and isinstance(response_schema, dict):
             payload["text"] = {
                 "format": {
@@ -230,6 +260,10 @@ def build_generation_request(
                     "schema": response_schema,
                 }
             }
+        if native_reasoning_effort is not None:
+            payload.setdefault("output_config", {})["effort"] = (
+                native_reasoning_effort
+            )
         return payload
 
     input_steps = []
@@ -255,6 +289,8 @@ def build_generation_request(
         generation_config["top_p"] = top_p
     if max_tokens is not None:
         generation_config["max_output_tokens"] = max_tokens
+    if native_reasoning_effort is not None:
+        generation_config["thinking_level"] = native_reasoning_effort
     if generation_config:
         payload["generation_config"] = generation_config
     if json_mode:

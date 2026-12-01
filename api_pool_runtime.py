@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 
 from api_pool import FALLBACK_ENV, POOL_ENV
+from api_protocols import DEFAULT_GENERATION_PROTOCOL
 from api_pool_store import (
     default_profile_path,
     get_profile_digest,
@@ -36,9 +37,25 @@ _DECISION_CONFIG_ENV = "TRANSLATORAI_DECISION_CONFIG"
 _DECISION_KEY_ENV = "TRANSLATORAI_DECISION_KEY"
 _PROFILE_PATH_ENV = "TRANSLATORAI_API_PROFILE_PATH"
 _PROFILE_SHA256_ENV = "TRANSLATORAI_API_PROFILE_SHA256"
+_REASONING_INTENTS_ENV = "TRANSLATORAI_REASONING_INTENTS"
 _PROVIDER_POLICY_ENV = "PROVIDER_DATA_POLICY"
 _JYQF_FALLBACK_ENV = "ENABLE_JYQF_FALLBACK"
 _GEMINI_FALLBACK_ENV = "ENABLE_GEMINI_FALLBACK"
+_REASONING_INTENTS = {"light", "medium", "high", "extra_high"}
+_REASONING_EVIDENCE_REQUIRED_FOR_RUNTIME = {
+    "documentation",
+    "local_contract_test",
+    "endpoint_test",
+}
+
+
+def _reject_duplicate_json_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("API runtime configuration has duplicate keys.")
+        result[key] = value
+    return result
 
 
 class ProfileActivationCancelled(Exception):
@@ -56,6 +73,7 @@ def _managed_environment_keys(environment):
         _DECISION_KEY_ENV,
         _PROFILE_PATH_ENV,
         _PROFILE_SHA256_ENV,
+        _REASONING_INTENTS_ENV,
         _PROVIDER_POLICY_ENV,
         _JYQF_FALLBACK_ENV,
         _GEMINI_FALLBACK_ENV,
@@ -78,6 +96,7 @@ def build_provider_environment(
     base_environment=None,
     credential_profile_path=None,
     credential_profile_sha256=None,
+    reasoning_intents=None,
 ):
     """Return an environment with profile settings overriding prior routes."""
     if (credential_profile_path is None) != (
@@ -87,6 +106,26 @@ def build_provider_environment(
     environment = dict(os.environ if base_environment is None else base_environment)
     for name in _managed_environment_keys(environment):
         environment.pop(name, None)
+
+    if reasoning_intents is not None:
+        if not isinstance(reasoning_intents, dict) or any(
+            role not in assignments
+            or not isinstance(intent, str)
+            or intent not in _REASONING_INTENTS
+            for role, intent in reasoning_intents.items()
+        ):
+            raise ValueError("API reasoning intent configuration is invalid.")
+        active_intents = {
+            role: intent
+            for role, intent in reasoning_intents.items()
+            if role in assignments
+        }
+        if active_intents:
+            environment[_REASONING_INTENTS_ENV] = json.dumps(
+                active_intents,
+                ensure_ascii=False,
+                sort_keys=True,
+            )
 
     active_slots = set(assignments.values())
     if fallback:
@@ -247,6 +286,9 @@ def load_saved_provider_environment(
         if include_decision_credentials
         else None
     )
+    from api_pool_store import get_profile_reasoning_intents
+
+    reasoning_intents = get_profile_reasoning_intents(path=profile_path)
     profile_sha256 = get_profile_digest(path=profile_path)
     if profile_sha256 != initial_profile_sha256:
         raise ValueError("API 配置在本次启动期间已更改；请重新启动操作。")
@@ -256,6 +298,66 @@ def load_saved_provider_environment(
         base_environment=base_environment,
         credential_profile_path=profile_path,
         credential_profile_sha256=profile_sha256,
+        reasoning_intents=reasoning_intents,
+    )
+
+
+def load_saved_provider_configuration_environment(
+    *,
+    path=None,
+    base_environment=None,
+):
+    """Load saved provider routing without loading or exposing credentials."""
+    profile_path = Path(path) if path is not None else default_profile_path()
+    if not profile_path.is_file():
+        return None
+
+    initial_profile_sha256 = get_profile_digest(path=profile_path)
+    http_slots, allow_http_embedding = get_profile_http_consent_targets(
+        path=profile_path
+    )
+
+    from pipeline import validate_provider_base_url
+
+    settings = load_profile(
+        validate_provider_base_url,
+        path=profile_path,
+        allow_insecure_http_slots=http_slots,
+        allow_insecure_http_embedding=allow_http_embedding,
+        include_unassigned_pool_credentials=False,
+        load_pool_credentials=False,
+        include_embedding_credential=False,
+    )
+    from api_pool_store import get_profile_reasoning_intents
+
+    reasoning_intents = get_profile_reasoning_intents(path=profile_path)
+    profile_sha256 = get_profile_digest(path=profile_path)
+    if profile_sha256 != initial_profile_sha256:
+        raise ValueError("API 配置在本次启动期间已更改；请重新启动操作。")
+
+    environment = dict(
+        os.environ if base_environment is None else base_environment
+    )
+    for name in tuple(environment):
+        normalized = name.upper()
+        if (
+            normalized.endswith(
+                (
+                    "_API_KEY",
+                    "_ACCESS_TOKEN",
+                    "_AUTH_TOKEN",
+                    "_BEARER_TOKEN",
+                    "_CLIENT_SECRET",
+                )
+            )
+            or normalized in {"API_KEY", "ACCESS_TOKEN", "AUTH_TOKEN"}
+        ):
+            environment.pop(name, None)
+
+    return build_provider_environment(
+        *settings,
+        base_environment=environment,
+        reasoning_intents=reasoning_intents,
     )
 
 
@@ -397,6 +499,112 @@ def get_runtime_profile_credential(binding, *, slot=None, environment=None):
     )
 
 
+def get_runtime_reasoning_intent(role, *, environment=None):
+    """Read one safe role intent from the exact active API profile snapshot."""
+    if role not in _ROLE_ENVIRONMENT_KEYS:
+        return None
+    source = os.environ if environment is None else environment
+    raw = source.get(_REASONING_INTENTS_ENV, "{}")
+    try:
+        intents = json.loads(raw, object_pairs_hook=_reject_duplicate_json_keys)
+    except (TypeError, ValueError, json.JSONDecodeError) as exc:
+        raise ValueError("API reasoning intent configuration is invalid.") from exc
+    if not isinstance(intents, dict) or any(
+        name not in _ROLE_ENVIRONMENT_KEYS
+        or not isinstance(intent, str)
+        or intent not in _REASONING_INTENTS
+        for name, intent in intents.items()
+    ):
+        raise ValueError("API reasoning intent configuration is invalid.")
+
+    profile_path = source.get(_PROFILE_PATH_ENV)
+    profile_sha256 = source.get(_PROFILE_SHA256_ENV)
+    if (profile_path is None) != (profile_sha256 is None):
+        raise ValueError("API reasoning intent profile binding is incomplete.")
+    if profile_path is not None and get_profile_digest(path=profile_path) != profile_sha256:
+        raise ValueError("API 配置在本次运行期间已更改；请重新启动操作。")
+    return intents.get(role)
+
+
+def resolve_runtime_reasoning_effort(
+    *,
+    role,
+    provider_id,
+    request_model,
+    endpoint,
+    protocol,
+    environment=None,
+):
+    """Return a native value only for an exact, evidenced route declaration."""
+    intent = get_runtime_reasoning_intent(role, environment=environment)
+    if intent is None:
+        return None
+    if not isinstance(provider_id, str) or not provider_id.startswith("pool-"):
+        return None
+
+    from model_capability_store import (
+        ModelCapabilityError,
+        capability_registry_path,
+        endpoint_fingerprint,
+        find_capability,
+        load_registry,
+        native_reasoning_field,
+    )
+
+    source = os.environ if environment is None else environment
+    registry_path = capability_registry_path(
+        source.get(_PROFILE_PATH_ENV) or None
+    )
+    try:
+        records = load_registry(registry_path)
+        record = find_capability(
+            records,
+            provider_id,
+            request_model,
+            endpoint_fingerprint(endpoint),
+            protocol,
+        )
+    except (ModelCapabilityError, OSError, TypeError, ValueError):
+        return None
+    if record is None:
+        return None
+    reasoning = record.get("reasoning")
+    if (
+        not isinstance(reasoning, dict)
+        or reasoning.get("status") != "supported"
+        or reasoning.get("native_field") != native_reasoning_field(protocol)
+        or reasoning.get("evidence_level")
+        not in _REASONING_EVIDENCE_REQUIRED_FOR_RUNTIME
+    ):
+        return None
+    return reasoning.get("intent_values", {}).get(intent)
+
+
+def build_runtime_reasoning_request_options(
+    *,
+    role,
+    provider_id,
+    request_model,
+    endpoint,
+    protocol,
+    environment=None,
+):
+    """Return adapter-specific kwargs only for an exact evidenced route."""
+    effort = resolve_runtime_reasoning_effort(
+        role=role,
+        provider_id=provider_id,
+        request_model=request_model,
+        endpoint=endpoint,
+        protocol=protocol,
+        environment=environment,
+    )
+    if effort is None:
+        return {}
+    if protocol == DEFAULT_GENERATION_PROTOCOL:
+        return {"extra_body": {"reasoning_effort": effort}}
+    return {"native_reasoning_effort": effort}
+
+
 def get_runtime_pool_api_key(environment_name, *, environment=None):
     if not isinstance(environment_name, str) or not environment_name.startswith(
         _POOL_KEY_PREFIX
@@ -418,6 +626,9 @@ def activate_provider_environment(
     keys,
     embedding=None,
     decision=None,
+    reasoning_intents=None,
+    credential_profile_path=None,
+    credential_profile_sha256=None,
 ):
     """Apply profile settings to the current process for the wizard session."""
     environment = build_provider_environment(
@@ -429,6 +640,9 @@ def activate_provider_environment(
         embedding,
         decision,
         base_environment={},
+        reasoning_intents=reasoning_intents,
+        credential_profile_path=credential_profile_path,
+        credential_profile_sha256=credential_profile_sha256,
     )
     for name in _managed_environment_keys(os.environ):
         os.environ.pop(name, None)

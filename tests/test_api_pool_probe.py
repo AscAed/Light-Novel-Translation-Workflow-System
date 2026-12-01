@@ -69,6 +69,33 @@ class _ProbeHandler(BaseHTTPRequestHandler):
         return
 
 
+def _valid_decision_probe_answers():
+    return {
+        "synthetic_noul": {
+            "type": "noul",
+            "noul": 0.95,
+            "confidence": 0.95,
+        },
+        "synthetic_choice": {
+            "type": "choice",
+            "choice": "correct",
+            "probabilities": {"correct": 0.95, "incorrect": 0.05},
+            "confidence": 0.95,
+        },
+        "synthetic_score": {
+            "type": "score",
+            "legend": {
+                "0": "The arithmetic statement is incorrect.",
+                "1": "The arithmetic statement is uncertain.",
+                "2": "The arithmetic statement is correct.",
+            },
+            "probabilities": {"0": 0.01, "1": 0.04, "2": 0.95},
+            "score": 1.94,
+            "confidence": 0.95,
+        },
+    }
+
+
 class ApiPoolProbeTests(unittest.TestCase):
     def setUp(self):
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), _ProbeHandler)
@@ -147,6 +174,52 @@ class ApiPoolProbeTests(unittest.TestCase):
         self.assertEqual(len(catalog.model_ids), 200)
         self.assertTrue(catalog.truncated)
 
+    def test_model_catalog_retains_only_explicit_exact_model_limits(self):
+        self._respond_json(
+            "GET",
+            "/v1/models",
+            {
+                "data": [
+                    {
+                        "id": "model-a",
+                        "context_window_tokens": 128000,
+                        "max_output_tokens": 8192,
+                    },
+                    {
+                        "id": "model-b",
+                        "context_window_tokens": True,
+                        "max_output_tokens": "4096",
+                    },
+                    {
+                        "id": "model-c",
+                        "context_window_tokens": 64000,
+                        "context_length": 32000,
+                        "max_completion_tokens": 2048,
+                    },
+                    {
+                        "id": "model-d",
+                        "context_window_tokens": 64000,
+                        "context_length": "unknown",
+                    },
+                ]
+            },
+        )
+
+        catalog = list_models(self.base_url, "synthetic-key")
+
+        self.assertEqual(
+            catalog.metadata_for("model-a").context_window_tokens,
+            128000,
+        )
+        self.assertEqual(catalog.metadata_for("model-a").max_output_tokens, 8192)
+        self.assertIsNone(catalog.metadata_for("model-b").context_window_tokens)
+        self.assertIsNone(catalog.metadata_for("model-b").max_output_tokens)
+        self.assertIsNone(catalog.metadata_for("model-c").context_window_tokens)
+        self.assertIsNone(catalog.metadata_for("model-c").max_input_tokens)
+        self.assertEqual(catalog.metadata_for("model-c").max_output_tokens, 2048)
+        self.assertIsNone(catalog.metadata_for("model-d").context_window_tokens)
+        self.assertIsNone(catalog.metadata_for("not-listed"))
+
     def test_chat_probe_sends_fixed_synthetic_prompt_once(self):
         self._respond_json(
             "POST",
@@ -198,13 +271,11 @@ class ApiPoolProbeTests(unittest.TestCase):
         client = MagicMock()
         client.decisions.create.return_value = SimpleNamespace(
             model="gemini-decision-1",
-            answers={
-                "synthetic_probe": SimpleNamespace(
-                    type="noul",
-                    noul=0.95,
-                    confidence=0.95,
-                )
-            },
+            answers=_valid_decision_probe_answers(),
+            usage=SimpleNamespace(
+                total_input_tokens=42,
+                total_cached_tokens=9,
+            ),
         )
 
         with patch("google.genai.Client", return_value=client) as genai_client:
@@ -218,8 +289,15 @@ class ApiPoolProbeTests(unittest.TestCase):
             "TranslatorAI synthetic API probe. Statement: 2 + 2 = 4.",
         )
         self.assertEqual(
-            request["questions"]["synthetic_probe"]["type"],
-            "noul",
+            {
+                name: question["type"]
+                for name, question in request["questions"].items()
+            },
+            {
+                "synthetic_noul": "noul",
+                "synthetic_choice": "choice",
+                "synthetic_score": "score",
+            },
         )
         self.assertEqual(genai_client.call_args.kwargs["api_key"], "synthetic-key")
         self.assertEqual(
@@ -231,8 +309,29 @@ class ApiPoolProbeTests(unittest.TestCase):
             1,
         )
         self.assertEqual(result.response_model, "gemini-decision-1")
+        self.assertEqual(result.prompt_tokens, 42)
+        self.assertIsNone(result.completion_tokens)
+        self.assertEqual(result.capabilities, ("noul", "choice", "score"))
+        self.assertEqual(result.cached_input_tokens, 9)
         self.assertGreaterEqual(result.latency_ms, 0)
         client.close.assert_called_once()
+
+    def test_gemini_decision_probe_ignores_invalid_cached_usage_token_count(self):
+        client = MagicMock()
+        client.decisions.create.return_value = SimpleNamespace(
+            answers=_valid_decision_probe_answers(),
+            usage={
+                "total_input_tokens": 42,
+                "total_cached_tokens": True,
+            },
+        )
+
+        with patch("google.genai.Client", return_value=client):
+            result = probe_gemini_decision("synthetic-key")
+
+        self.assertEqual(result.prompt_tokens, 42)
+        self.assertIsNone(result.completion_tokens)
+        self.assertIsNone(result.cached_input_tokens)
 
     def test_gemini_decision_probe_uses_sdk_loopback_and_accepts_one_response(self):
         self.server.responses[("POST", "/v1beta/decisions")] = (
@@ -240,12 +339,12 @@ class ApiPoolProbeTests(unittest.TestCase):
             {"Content-Type": "application/json"},
             json.dumps(
                 {
+                    "usage": {
+                        "total_input_tokens": 37,
+                        "total_cached_tokens": 7,
+                    },
                     "answers": {
-                        "synthetic_probe": {
-                            "type": "noul",
-                            "noul": 0.95,
-                            "confidence": 0.95,
-                        }
+                        **_valid_decision_probe_answers()
                     }
                 }
             ).encode("utf-8"),
@@ -278,13 +377,23 @@ class ApiPoolProbeTests(unittest.TestCase):
         request = json.loads(body)
         self.assertEqual((method, path), ("POST", "/v1beta/decisions"))
         self.assertEqual(request["model"], "gemini-decision-1")
+        self.assertEqual(result.prompt_tokens, 37)
+        self.assertIsNone(result.completion_tokens)
+        self.assertEqual(result.cached_input_tokens, 7)
         self.assertEqual(
             request["input"],
             "TranslatorAI synthetic API probe. Statement: 2 + 2 = 4.",
         )
         self.assertEqual(
-            request["questions"]["synthetic_probe"]["type"],
-            "noul",
+            {
+                name: question["type"]
+                for name, question in request["questions"].items()
+            },
+            {
+                "synthetic_noul": "noul",
+                "synthetic_choice": "choice",
+                "synthetic_score": "score",
+            },
         )
         self.assertEqual(result.response_model, "gemini-decision-1")
 
@@ -338,13 +447,7 @@ class ApiPoolProbeTests(unittest.TestCase):
     def test_gemini_decision_probe_result_survives_client_close_error(self):
         client = MagicMock()
         client.decisions.create.return_value = SimpleNamespace(
-            answers={
-                "synthetic_probe": SimpleNamespace(
-                    type="noul",
-                    noul=0.95,
-                    confidence=0.95,
-                )
-            }
+            answers=_valid_decision_probe_answers()
         )
         client.close.side_effect = OSError("synthetic close failure")
 
@@ -354,30 +457,61 @@ class ApiPoolProbeTests(unittest.TestCase):
         self.assertEqual(result.response_model, "gemini-decision-1")
         client.close.assert_called_once()
 
+    def test_gemini_decision_probe_rejects_invalid_typed_answer(self):
+        client = MagicMock()
+        answers = _valid_decision_probe_answers()
+        answers["synthetic_score"]["probabilities"] = {
+            "0": 0.2,
+            "1": 0.2,
+            "2": 0.2,
+        }
+        client.decisions.create.return_value = SimpleNamespace(answers=answers)
+
+        with patch("google.genai.Client", return_value=client):
+            with self.assertRaisesRegex(ApiProbeError, "Noul、Choice 与 Score"):
+                probe_gemini_decision("synthetic-key")
+
+        client.close.assert_called_once()
+
     def test_gemini_embedding_probe_validates_one_synthetic_vector(self):
         client = MagicMock()
+        client.models.count_tokens.return_value = SimpleNamespace(
+            total_tokens=8
+        )
         client.models.embed_content.return_value = SimpleNamespace(
-            embeddings=[SimpleNamespace(values=[0.25, 0.75])]
+            embeddings=[SimpleNamespace(values=[0.25] * 1024)]
         )
 
         with patch("google.genai.Client", return_value=client) as genai_client:
             result = probe_gemini_embedding(
                 "synthetic-key",
-                output_dimensionality=None,
+                output_dimensionality=1024,
             )
 
         self.assertEqual(client.models.embed_content.call_count, 1)
+        self.assertEqual(client.models.count_tokens.call_count, 1)
+        token_request = client.models.count_tokens.call_args.kwargs
         request = client.models.embed_content.call_args.kwargs
+        self.assertEqual(token_request["model"], "gemini-embedding-2")
+        self.assertEqual(token_request["contents"], request["contents"])
         self.assertEqual(request["model"], "gemini-embedding-2")
         self.assertEqual(
             request["contents"][0]["parts"][0]["text"],
             "title: none | text: TranslatorAI synthetic embedding probe.",
         )
+        self.assertEqual(request["config"].output_dimensionality, 1024)
         self.assertEqual(genai_client.call_args.kwargs["api_key"], "synthetic-key")
-        self.assertEqual(result.vector_dimensions, 2)
+        self.assertEqual(result.vector_dimensions, 1024)
+        self.assertEqual(result.prompt_tokens, 8)
+        self.assertIsNone(result.completion_tokens)
         client.close.assert_called_once()
 
     def test_gemini_embedding_probe_sdk_loopback_rate_limit_is_not_retried(self):
+        self._respond_json(
+            "POST",
+            "/v1beta/models/gemini-embedding-2:countTokens",
+            {"totalTokens": 8},
+        )
         self.server.responses[
             ("POST", "/v1beta/models/gemini-embedding-2:batchEmbedContents")
         ] = (
@@ -413,9 +547,22 @@ class ApiPoolProbeTests(unittest.TestCase):
                 )
 
         self.assertEqual(caught.exception.category, "rate_limited")
-        self.assertEqual(len(self.server.requests), 1)
-        method, path, _, body = self.server.requests[0]
+        self.assertEqual(len(self.server.requests), 2)
+        count_method, count_path, _, count_body = self.server.requests[0]
+        self.assertEqual(
+            (count_method, count_path),
+            (
+                "POST",
+                "/v1beta/models/gemini-embedding-2:countTokens",
+            ),
+        )
+        count_request = json.loads(count_body)
+        method, path, _, body = self.server.requests[1]
         request = json.loads(body)
+        self.assertEqual(
+            count_request["contents"][0],
+            request["requests"][0]["content"],
+        )
         self.assertEqual(
             (method, path),
             (
@@ -425,18 +572,87 @@ class ApiPoolProbeTests(unittest.TestCase):
         )
         self.assertEqual(len(request["requests"]), 1)
 
-    def test_gemini_embedding_probe_rejects_non_integer_dimensions_before_client(self):
-        with patch("google.genai.Client") as genai_client:
-            with self.assertRaisesRegex(ApiProbeError, "输出维度无效"):
-                probe_gemini_embedding(
-                    "synthetic-key",
-                    output_dimensionality=768.0,
-                )
+    def test_gemini_embedding_count_tokens_rate_limit_fails_closed_without_retry(self):
+        self.server.responses[
+            ("POST", "/v1beta/models/gemini-embedding-2:countTokens")
+        ] = (
+            429,
+            {"Content-Type": "application/json"},
+            b'{"error":{"code":429,"message":"synthetic rate limit"}}',
+        )
 
-        genai_client.assert_not_called()
+        from google import genai
+        from google.genai import types
+
+        real_client = genai.Client
+        endpoint = self.base_url.removesuffix("/v1")
+
+        def create_loopback_client(api_key, http_options):
+            return real_client(
+                api_key=api_key,
+                http_options=types.HttpOptions(
+                    base_url=endpoint,
+                    api_version=http_options.api_version,
+                    timeout=http_options.timeout,
+                    retry_options=http_options.retry_options,
+                ),
+            )
+
+        with patch(
+            "google.genai.Client",
+            side_effect=create_loopback_client,
+        ):
+            with self.assertRaises(ApiProbeError) as caught:
+                probe_gemini_embedding("synthetic-key")
+
+        self.assertEqual(caught.exception.category, "rate_limited")
+        self.assertEqual(caught.exception.status_code, 429)
+        self.assertIn("HTTP 429", str(caught.exception))
+        self.assertIn("no embedding request was sent", str(caught.exception))
+        self.assertNotIn("synthetic rate limit", str(caught.exception))
+        self.assertNotIn("synthetic-key", str(caught.exception))
+        self.assertEqual(len(self.server.requests), 1)
+        method, path, _, _ = self.server.requests[0]
+        self.assertEqual(
+            (method, path),
+            (
+                "POST",
+                "/v1beta/models/gemini-embedding-2:countTokens",
+            ),
+        )
+
+    def test_gemini_embedding_probe_stops_when_token_preflight_fails(self):
+        client = MagicMock()
+        client.models.count_tokens.side_effect = RuntimeError(
+            "synthetic countTokens failure"
+        )
+
+        with patch("google.genai.Client", return_value=client):
+            with self.assertRaises(ApiProbeError) as caught:
+                probe_gemini_embedding("synthetic-key")
+
+        self.assertEqual(caught.exception.category, "token_preflight")
+        self.assertIn("no embedding request was sent", str(caught.exception))
+        client.models.count_tokens.assert_called_once()
+        client.models.embed_content.assert_not_called()
+        client.close.assert_called_once()
+
+    def test_gemini_embedding_probe_rejects_non_integer_dimensions_before_client(self):
+        for dimensions in (True, 127, 3073, 768.0):
+            with self.subTest(dimensions=dimensions):
+                with patch("google.genai.Client") as genai_client:
+                    with self.assertRaisesRegex(ApiProbeError, "输出维度无效"):
+                        probe_gemini_embedding(
+                            "synthetic-key",
+                            output_dimensionality=dimensions,
+                        )
+                genai_client.assert_not_called()
 
     def test_gemini_embedding_probe_rejects_truncation_and_bad_dimensions(self):
         truncated_client = MagicMock()
+        truncated_client.models.count_tokens.return_value = SimpleNamespace(
+            total_tokens=8
+        )
         truncated_client.models.embed_content.return_value = SimpleNamespace(
             truncated=True,
             embeddings=[SimpleNamespace(values=[0.25, 0.75])],
@@ -448,6 +664,9 @@ class ApiPoolProbeTests(unittest.TestCase):
         truncated_client.close.assert_called_once()
 
         dimension_client = MagicMock()
+        dimension_client.models.count_tokens.return_value = SimpleNamespace(
+            total_tokens=8
+        )
         dimension_client.models.embed_content.return_value = SimpleNamespace(
             embeddings=[SimpleNamespace(values=[0.25, 0.75])]
         )
@@ -469,13 +688,29 @@ class ApiPoolProbeTests(unittest.TestCase):
             ),
             (
                 "anthropic-messages",
-                {"data": [{"id": "claude-model"}]},
+                {
+                    "data": [
+                        {
+                            "id": "claude-model",
+                            "max_input_tokens": 200000,
+                            "max_tokens": 8192,
+                        }
+                    ]
+                },
                 "x-api-key",
                 "synthetic-key",
             ),
             (
                 "google-interactions",
-                {"models": [{"name": "models/gemini-model"}]},
+                {
+                    "models": [
+                        {
+                            "name": "models/gemini-model",
+                            "inputTokenLimit": 1000000,
+                            "outputTokenLimit": 65536,
+                        }
+                    ]
+                },
                 "x-goog-api-key",
                 "synthetic-key",
             ),
@@ -497,6 +732,19 @@ class ApiPoolProbeTests(unittest.TestCase):
                 )
 
                 self.assertEqual(len(catalog.model_ids), 1)
+                metadata = catalog.metadata_for(catalog.model_ids[0])
+                if protocol == "anthropic-messages":
+                    self.assertIsNone(metadata.context_window_tokens)
+                    self.assertEqual(metadata.max_input_tokens, 200000)
+                    self.assertEqual(metadata.max_output_tokens, 8192)
+                elif protocol == "google-interactions":
+                    self.assertIsNone(metadata.context_window_tokens)
+                    self.assertEqual(metadata.max_input_tokens, 1000000)
+                    self.assertEqual(metadata.max_output_tokens, 65536)
+                else:
+                    self.assertIsNone(metadata.context_window_tokens)
+                    self.assertIsNone(metadata.max_input_tokens)
+                    self.assertIsNone(metadata.max_output_tokens)
                 self.assertEqual(
                     self.server.request_headers[-1].get(header),
                     expected_value,
@@ -729,6 +977,54 @@ class ApiPoolProbeTests(unittest.TestCase):
 
         self.assertIs(unchanged, settings)
         fetch_models.assert_not_called()
+
+    def test_model_picker_reports_endpoint_declared_limits_without_claiming_tokenizer(self):
+        settings = (
+            {
+                "main": {
+                    "base_url": self.base_url,
+                    "model": "model-a",
+                    "protocol": "openai-compatible-chat",
+                }
+            },
+            {},
+            "",
+            {},
+            {"main": "synthetic-key"},
+            None,
+        )
+        self._respond_json(
+            "GET",
+            "/v1/models",
+            {
+                "data": [
+                    {
+                        "id": "model-a",
+                        "context_window_tokens": 64000,
+                        "max_input_tokens": 60000,
+                        "max_output_tokens": 4096,
+                    }
+                ]
+            },
+        )
+        output = StringIO()
+        with (
+            patch("scripts.configure_api_pool._select_api", return_value="main"),
+            patch(
+                "scripts.configure_api_pool.select_option",
+                return_value=("model", "model-a"),
+            ),
+            patch("builtins.input", side_effect=("yes", "yes")),
+            redirect_stdout(output),
+        ):
+            result = _refresh_api_models(None, settings)
+
+        self.assertEqual(result[0]["main"]["model"], "model-a")
+        self.assertIn("context window=64000", output.getvalue())
+        self.assertIn("max input=60000", output.getvalue())
+        self.assertIn("max_output=4096", output.getvalue())
+        self.assertIn("不会推断 tokenizer", output.getvalue())
+        self.assertIn("不会自动写入知识 route 能力登记", output.getvalue())
 
     def test_catalog_failure_can_fall_back_to_manual_model_id(self):
         settings = (

@@ -1910,6 +1910,104 @@ class TranslationReviewTests(unittest.TestCase):
         get_key.assert_not_called()
         load_context.assert_not_called()
 
+    def test_ai_review_rejects_unknown_origin_before_key_or_context_access(self):
+        import pipeline
+
+        reviewer_route = MagicMock(
+            provider_id="reviewer",
+            api_key_env="REVIEWER_API_KEY",
+            request_model="reviewer-model",
+        )
+        translator_route = MagicMock(
+            provider_id="translator",
+            api_key_env="TRANSLATOR_API_KEY",
+            request_model="translator-model",
+        )
+        reviewer_identity = (
+            "https",
+            "reviewer.example",
+            443,
+            "/v1",
+            "reviewer-model",
+        )
+        translator_identity = (
+            "https",
+            "translator.example",
+            443,
+            "/v1",
+            "translator-model",
+        )
+        with (
+            patch.object(
+                ai_translation_review.Config,
+                "WORKSPACE_DIR",
+                str(self.root),
+            ),
+            patch.object(
+                ai_translation_review.Config,
+                "INITIAL_MODEL",
+                "pool:translator",
+            ),
+            patch.object(ai_translation_review.Config, "PROOFREAD_MODEL", None),
+            patch.object(ai_translation_review.Config, "REWORK_MODEL", None),
+            patch.object(
+                ai_translation_review.Config,
+                "COMPLEX_PROOFREAD_MODEL",
+                None,
+            ),
+            patch.object(
+                ai_translation_review.Config,
+                "PROVIDER_DATA_POLICY",
+                {
+                    "reviewer": frozenset(
+                        {"source_text", "translation_text", "book_knowledge"}
+                    )
+                },
+            ),
+            patch(
+                "pipeline._resolve_provider_route_identity",
+                side_effect=[
+                    (
+                        reviewer_route,
+                        "https://reviewer.example/v1",
+                        reviewer_identity,
+                    ),
+                    (
+                        translator_route,
+                        "https://translator.example/v1",
+                        translator_identity,
+                    ),
+                ],
+            ),
+            patch(
+                "api_pool.model_origin_class_for_provider",
+                return_value="unknown",
+            ),
+            patch("pipeline._is_loopback_url", return_value=False),
+            patch("pipeline.get_api_key") as get_key,
+            patch("pipeline.get_openai_client") as client_factory,
+            patch.object(
+                ai_translation_review,
+                "_load_review_context",
+            ) as load_context,
+        ):
+            with self.assertRaisesRegex(
+                PermissionError,
+                "origin is unknown",
+            ):
+                asyncio.run(
+                    ai_translation_review.review_translation_candidate(
+                        self.run_root,
+                        self.episode_id,
+                        review_policy_file=self._ai_review_policy(),
+                        reviewer_model="pool:reviewer",
+                    )
+                )
+
+        get_key.assert_not_called()
+        client_factory.assert_not_called()
+        load_context.assert_not_called()
+
     def test_auto_review_rework_and_publish_is_hash_bound(self):
         policy_path = self._ai_review_policy()
         finding = [

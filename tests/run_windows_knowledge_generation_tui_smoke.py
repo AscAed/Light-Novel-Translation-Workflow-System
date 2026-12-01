@@ -27,6 +27,7 @@ from model_capability_store import (  # noqa: E402
     endpoint_fingerprint,
     save_registry,
     tokenizer_metadata,
+    unknown_reasoning_capability,
 )
 from pipeline import validate_provider_base_url  # noqa: E402
 from scripts.configure_api_pool import ROLES, _minimum_grants  # noqa: E402
@@ -39,7 +40,9 @@ from source_ingestion import (  # noqa: E402
     materialize_episode_markdown,
 )
 
-MODEL_ID = "synthetic-knowledge-model"
+MODEL_ID = "gemini-3.6-flash"
+TOKENIZER_SOURCE_MODEL_ID = "gemini-3.5-flash"
+TOKENIZER_ARTIFACT_ID = "synthetic-test/gemma-4-tokenizer.json"
 API_KEY = "synthetic-knowledge-key"
 RUN_ID = f"windows-knowledge-generation-{uuid.uuid4().hex}"
 SOURCE_TEXT = (
@@ -259,16 +262,29 @@ def _create_bundle(root: Path) -> dict[str, object]:
         human_root=str(human_root),
         ai_root=str(ai_root),
     )
+    edition_manifest = json.loads(
+        (source_root / "source_editions_manifest.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    edition_artifacts = {
+        artifact["version_id"]: artifact
+        for artifact in edition_manifest["artifacts"]
+    }
     chapter_map = [
         {
-            "raw_file": item["source_file"],
+            "raw_file": edition_artifacts[
+                item["source_edition_version_id"]
+            ]["relative_path"],
             "translation_file": f"episode-{item['episode_id']}.md",
             "tm_key": item["episode_id"],
-            "source_version_id": item["source_version_id"],
+            "source_version_id": item["source_edition_version_id"],
             "chapter_position": item["position"],
             "source_input_file": source_input_file,
             "raw_source_sha256": item["raw_source_sha256"],
             "source_edition_sha256": item["source_edition_sha256"],
+            "normalized_source_version_id": item["source_version_id"],
+            "raw_source_version_id": item["raw_source_version_id"],
         }
         for source_input_file, item in verified[
             "episodes_by_source_input_file"
@@ -282,7 +298,7 @@ def _create_bundle(root: Path) -> dict[str, object]:
                 "RAW_DIR": str(source_root),
                 "OUTPUT_DIR": str(translation_root),
                 "AI_EDITION_ROOT": str(ai_root),
-                "SOURCE_MANIFEST_PATH": "source_manifest.json",
+                "SOURCE_MANIFEST_PATH": "source_editions_manifest.json",
                 "CHAPTER_MAP": chapter_map,
             },
             ensure_ascii=True,
@@ -392,6 +408,11 @@ def _create_temporary_api(
                 path=profile_path,
                 profile_version=6,
             )
+        capability_source = {
+            "kind": "user_supplied",
+            "reference": "Synthetic TTY fixture; not model evidence.",
+            "checked_at": "2026-11-30",
+        }
         save_registry(
             [
                 {
@@ -401,13 +422,25 @@ def _create_temporary_api(
                     "protocol": "openai-compatible-chat",
                     "tokenizer_path": str(tokenizer_path),
                     "tokenizer_sha256": tokenizer_sha256,
+                    "tokenizer_source_model_id": TOKENIZER_SOURCE_MODEL_ID,
+                    "tokenizer_compatibility": "approximate",
+                    "tokenizer_artifact_id": TOKENIZER_ARTIFACT_ID,
                     "context_window_tokens": 32768,
+                    "max_input_tokens": 32768,
                     "max_output_tokens": 512,
                     "source_kind": "user_supplied",
                     "source_reference": (
                         "Synthetic Windows TTY loopback fixture."
                     ),
-                    "source_checked_at": "2026-11-24",
+                    "source_checked_at": "2026-11-30",
+                    "reasoning": unknown_reasoning_capability(),
+                    "official_model_id": MODEL_ID,
+                    "field_sources": {
+                        "tokenizer": capability_source,
+                        "context_window_tokens": capability_source,
+                        "max_output_tokens": capability_source,
+                        "max_input_tokens": capability_source,
+                    },
                 }
             ],
             capability_registry_path(profile_path),
@@ -468,18 +501,25 @@ def _run_cli(
     assert isinstance(bundle_report, dict)
     if keyboard_tui:
         print(
-            "\nTTY steps: type `knowledge-generate` at the keyboard menu and "
-            "press Enter. Use the synthetic paths and values below, press "
-            "Enter for the two default manifest paths, leave the project "
-            "name empty, enter yes at both confirmations, then type `quit` "
-            "at the keyboard menu and press Enter."
+            "\nTTY steps: at the main menu, first type `knowledge-generate`. "
+            "When prompted, enter `yes` to accept the synthetic "
+            "gemini-3.5-flash tokenizer as approximate for the "
+            "gemini-3.6-flash route. Use the synthetic paths and values "
+            "below, press Enter for the two default manifest paths and "
+            "default call limit, leave the project name empty, and enter "
+            "`yes` at the two remaining confirmations. Finally type `quit` "
+            "in the keyboard menu filter and press Enter to exit."
         )
     else:
         print(
-            "\nTTY steps: enter /knowledge-generate, then use these synthetic "
-            "paths and values. Press Enter for the two default manifest paths, "
-            "leave the project name empty, enter yes at both confirmations, "
-            "and enter /quit after the action returns to the menu."
+            "\nTTY steps: at the main menu, first enter /knowledge-generate. "
+            "When prompted, enter `yes` to accept the synthetic "
+            "gemini-3.5-flash tokenizer as approximate for the "
+            "gemini-3.6-flash route. Use the synthetic paths and values "
+            "below, press Enter for the two default manifest paths and "
+            "default call limit, leave the project name empty, and enter "
+            "`yes` at the two remaining confirmations. Enter /quit after "
+            "the action returns to the menu."
         )
     print(f"Source root: {fixture['source_root']}")
     print("Catalog: catalog.json")
@@ -493,6 +533,10 @@ def _run_cli(
     print("Safety margin tokens: 256")
     print("Message overhead tokens: 64")
     print("Max Provider calls: press Enter for the default")
+    print("Synthetic input price per million tokens: 1")
+    print("Synthetic output price per million tokens: 1")
+    print("Synthetic cost unit: TEST")
+    print("Synthetic local estimated-cost cap: 1000 TEST")
     print(f"Candidate run ID: {RUN_ID}")
     command = [sys.executable, str(ROOT / "run_translator.py")]
     if not keyboard_tui:
@@ -552,6 +596,7 @@ def _verify_run(
     glossary = json.loads(glossary_path.read_text(encoding="utf-8"))
     summary = summary_path.read_text(encoding="utf-8")
     provenance = json.loads(provenance_path.read_text(encoding="utf-8"))
+    token_budget = provenance.get("token_budget", {})
     run_record = json.loads(run_path.read_text(encoding="utf-8"))
     complete = json.loads(complete_path.read_text(encoding="utf-8"))
     verified_bundle = fixture["verified_bundle"]
@@ -569,6 +614,13 @@ def _verify_run(
         != verified_bundle.get("ai_bundle_sha256")
         or provenance.get("producer", {}).get("provider_id") != "pool-main"
         or provenance.get("producer", {}).get("model") != MODEL_ID
+        or token_budget.get("tokenizer_compatibility") != "approximate"
+        or token_budget.get("tokenizer_source_model_id")
+        != TOKENIZER_SOURCE_MODEL_ID
+        or token_budget.get("tokenizer_artifact_id") != TOKENIZER_ARTIFACT_ID
+        or token_budget.get("tokenizer_approximation_opt_in") is not True
+        or token_budget.get("tokenizer_sha256")
+        != fixture.get("tokenizer_sha256")
         or provenance["source_files"][0].get("raw_source_sha256")
         != verified_episode.get("raw_source_sha256")
         or provenance["source_files"][0].get("source_edition_sha256")
@@ -619,6 +671,7 @@ def main() -> int:
     try:
         fixture = _create_bundle(root)
         tokenizer_path, tokenizer_sha256 = _create_tokenizer(root)
+        fixture["tokenizer_sha256"] = tokenizer_sha256
         local_app_data = root / "local-app-data"
         server, thread = _loopback_server()
         endpoint = f"http://127.0.0.1:{server.server_port}/v1"
@@ -638,8 +691,10 @@ def main() -> int:
             raise RuntimeError("Unified CLI exited before completing the flow.")
         _verify_run(fixture, profile_path, server)
     except BaseException as exc:
+        request_count = len(server.requests) if server is not None else 0
         print(
             f"Windows knowledge-generation TTY smoke failed ({type(exc).__name__}). "
+            f"Loopback Provider requests observed: {request_count}. "
             f"Synthetic workspace retained at: {root}"
         )
         return 1

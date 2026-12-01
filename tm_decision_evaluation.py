@@ -21,11 +21,22 @@ from tm_evaluation_statistics import (
 
 
 DATASET_SCHEMA = "translatorai.tm-decision-gold.v5"
+DATASET_SCHEMA_WITH_CACHED_USAGE = "translatorai.tm-decision-gold.v6"
 REPORT_SCHEMA = "translatorai.tm-decision-report.v3"
 REPORT_SCHEMA_WITH_HUMAN_SCORE_LABELS = "translatorai.tm-decision-report.v4"
 REPORT_SCHEMA_WITH_QUERY_GROUPS = "translatorai.tm-decision-report.v5"
 REPORT_SCHEMA_WITH_HUMAN_LABELS_AND_QUERY_GROUPS = (
     "translatorai.tm-decision-report.v6"
+)
+REPORT_SCHEMA_WITH_CACHED_USAGE = "translatorai.tm-decision-report.v7"
+REPORT_SCHEMA_WITH_CACHED_USAGE_AND_HUMAN_LABELS = (
+    "translatorai.tm-decision-report.v8"
+)
+REPORT_SCHEMA_WITH_CACHED_USAGE_AND_QUERY_GROUPS = (
+    "translatorai.tm-decision-report.v9"
+)
+REPORT_SCHEMA_WITH_CACHED_USAGE_AND_HUMAN_LABELS_AND_QUERY_GROUPS = (
+    "translatorai.tm-decision-report.v10"
 )
 LABEL_AGREEMENT_REPORT_SCHEMA = "translatorai.tm-decision-label-agreement.v1"
 LABEL_REVIEW_RECEIPT_SCHEMA = "translatorai.tm-decision-label-review.v1"
@@ -87,7 +98,8 @@ def validate_dataset(dataset):
         {"schema", "experiment", "records"},
         "dataset",
     )
-    if dataset["schema"] != DATASET_SCHEMA:
+    schema = dataset["schema"]
+    if schema not in {DATASET_SCHEMA, DATASET_SCHEMA_WITH_CACHED_USAGE}:
         raise ValueError("Evaluation dataset schema is unsupported.")
     experiment = dataset["experiment"]
     _require_fields(
@@ -129,32 +141,31 @@ def validate_dataset(dataset):
     seen_queries = set()
     for index, record in enumerate(dataset["records"], start=1):
         label = f"record {index}"
-        _require_fields(
-            record,
-            {
-                "split",
-                "query_id",
-                "candidate_ids",
-                "cosine_order",
-                "decision_order",
-                "decision_status",
-                "decision_scores",
-                "choice_status",
-                "choice_order",
-                "choice_probabilities",
-                "choice_none_probability",
-                "choice_confidence",
-                "score_status",
-                "score_order",
-                "score_values",
-                "judgments",
-                "request_count",
-                "latency_ms",
-                "provider_input_tokens",
-                "reported_cost",
-            },
-            label,
-        )
+        record_fields = {
+            "split",
+            "query_id",
+            "candidate_ids",
+            "cosine_order",
+            "decision_order",
+            "decision_status",
+            "decision_scores",
+            "choice_status",
+            "choice_order",
+            "choice_probabilities",
+            "choice_none_probability",
+            "choice_confidence",
+            "score_status",
+            "score_order",
+            "score_values",
+            "judgments",
+            "request_count",
+            "latency_ms",
+            "provider_input_tokens",
+            "reported_cost",
+        }
+        if schema == DATASET_SCHEMA_WITH_CACHED_USAGE:
+            record_fields.add("provider_cached_input_tokens")
+        _require_fields(record, record_fields, label)
         split = record["split"]
         if not isinstance(split, str) or split not in _SPLITS:
             raise ValueError(f"{label} has an unsupported split.")
@@ -354,6 +365,24 @@ def validate_dataset(dataset):
             raise ValueError(
                 f"{label} provider_input_tokens must be a non-negative integer."
             )
+        provider_cached_input_tokens = (
+            record.get("provider_cached_input_tokens")
+            if schema == DATASET_SCHEMA_WITH_CACHED_USAGE
+            else None
+        )
+        if provider_cached_input_tokens is not None and (
+            isinstance(provider_cached_input_tokens, bool)
+            or not isinstance(provider_cached_input_tokens, int)
+            or not 0 <= provider_cached_input_tokens <= 2**63 - 1
+            or (
+                provider_input_tokens is not None
+                and provider_cached_input_tokens > provider_input_tokens
+            )
+        ):
+            raise ValueError(
+                f"{label} provider_cached_input_tokens must be a non-negative "
+                "integer no greater than provider_input_tokens when reported."
+            )
         reported_cost = record["reported_cost"]
         if reported_cost is not None:
             _require_fields(
@@ -387,6 +416,7 @@ def validate_dataset(dataset):
                 or score_values is not None
             or latency_ms is not None
             or provider_input_tokens is not None
+            or provider_cached_input_tokens is not None
             or reported_cost is not None
         ):
             raise ValueError(
@@ -446,6 +476,7 @@ def validate_dataset(dataset):
                 "request_count": request_count,
                 "latency_ms": latency_ms,
                 "provider_input_tokens": provider_input_tokens,
+                "provider_cached_input_tokens": provider_cached_input_tokens,
                 "reported_cost": reported_cost,
             }
         )
@@ -465,6 +496,7 @@ def evaluate_dataset(
     if split not in _SPLITS:
         raise ValueError("Evaluation split must be development or held_out.")
     records = validate_dataset(dataset)
+    has_cached_usage = dataset["schema"] == DATASET_SCHEMA_WITH_CACHED_USAGE
     query_to_group = None
     if query_groups is not None:
         query_to_group = validate_query_groups(
@@ -491,6 +523,7 @@ def evaluate_dataset(
         summary = _summarize_split(
             split_records,
             human_score_labels_by_query=score_labels_by_query,
+            include_cached_usage=has_cached_usage,
         )
         if query_to_group is not None:
             summary["cluster_bootstrap"] = _decision_cluster_bootstrap(
@@ -505,6 +538,7 @@ def evaluate_dataset(
         "schema": _report_schema(
             has_human_labels=score_labels_by_query is not None,
             has_query_groups=query_to_group is not None,
+            has_cached_usage=has_cached_usage,
         ),
         "experiment": dict(dataset["experiment"]),
         "evaluation_scope": f"{split}_only",
@@ -523,6 +557,7 @@ def evaluate_development_policy_sweep(
 ):
     """Compare caller-selected thresholds on development data only."""
     records = validate_dataset(dataset)
+    has_cached_usage = dataset["schema"] == DATASET_SCHEMA_WITH_CACHED_USAGE
     query_to_group = None
     if query_groups is not None:
         query_to_group = validate_query_groups(
@@ -602,6 +637,7 @@ def evaluate_development_policy_sweep(
         metrics = _summarize_split(
             policy_records,
             human_score_labels_by_query=score_labels_by_query,
+            include_cached_usage=has_cached_usage,
         )
         if query_to_group is not None:
             metrics["cluster_bootstrap"] = _decision_cluster_bootstrap(
@@ -615,6 +651,7 @@ def evaluate_development_policy_sweep(
         "schema": _report_schema(
             has_human_labels=score_labels_by_query is not None,
             has_query_groups=query_to_group is not None,
+            has_cached_usage=has_cached_usage,
         ),
         "experiment": dict(dataset["experiment"]),
         "evaluation_scope": "development_only",
@@ -623,7 +660,15 @@ def evaluate_development_policy_sweep(
     }
 
 
-def _report_schema(*, has_human_labels, has_query_groups):
+def _report_schema(*, has_human_labels, has_query_groups, has_cached_usage=False):
+    if has_cached_usage and has_human_labels and has_query_groups:
+        return REPORT_SCHEMA_WITH_CACHED_USAGE_AND_HUMAN_LABELS_AND_QUERY_GROUPS
+    if has_cached_usage and has_query_groups:
+        return REPORT_SCHEMA_WITH_CACHED_USAGE_AND_QUERY_GROUPS
+    if has_cached_usage and has_human_labels:
+        return REPORT_SCHEMA_WITH_CACHED_USAGE_AND_HUMAN_LABELS
+    if has_cached_usage:
+        return REPORT_SCHEMA_WITH_CACHED_USAGE
     if has_human_labels and has_query_groups:
         return REPORT_SCHEMA_WITH_HUMAN_LABELS_AND_QUERY_GROUPS
     if has_query_groups:
@@ -683,7 +728,12 @@ def _decision_cluster_bootstrap(records, query_to_group, *, resamples, seed):
     )
 
 
-def _summarize_split(records, *, human_score_labels_by_query=None):
+def _summarize_split(
+    records,
+    *,
+    human_score_labels_by_query=None,
+    include_cached_usage=False,
+):
     query_count = len(records)
     cosine_orders = [record["cosine_order"] for record in records]
     decision_orders = [
@@ -818,6 +868,11 @@ def _summarize_split(records, *, human_score_labels_by_query=None):
         for record in attempted
         if record["provider_input_tokens"] is not None
     ]
+    cached_input_token_samples = [
+        record["provider_cached_input_tokens"]
+        for record in attempted
+        if record["provider_cached_input_tokens"] is not None
+    ]
     costs_complete = bool(attempted) and len(cost_samples) == len(attempted)
     input_tokens_complete = (
         bool(attempted) and len(input_token_samples) == len(attempted)
@@ -836,6 +891,87 @@ def _summarize_split(records, *, human_score_labels_by_query=None):
             score_probability_errors.append(
                 (usable_probability - usable_label) ** 2
             )
+    request_summary = {
+        "query_count": len(attempted),
+        "total_count": sum(record["request_count"] for record in records),
+        "fallback_query_count": sum(
+            record["decision_status"]
+            in {
+                "promoted",
+                "unchanged",
+                "uncertain",
+                "prompt_blocked",
+                "invalid_response",
+                "request_error",
+            }
+            and record["decision_order"] is None
+            for record in records
+        ),
+        "status_counts": {
+            status: sum(
+                record["decision_status"] == status for record in records
+            )
+            for status in sorted(_REQUEST_STATUSES)
+        },
+        "choice_fallback_query_count": sum(
+            record["choice_order"] is None
+            and record["choice_status"]
+            in {
+                "promoted",
+                "unchanged",
+                "uncertain",
+                "prompt_blocked",
+                "invalid_response",
+                "request_error",
+            }
+            for record in records
+        ),
+        "choice_no_usable_candidate_count": sum(
+            record["choice_status"] == "no_usable_candidate"
+            for record in records
+        ),
+        "choice_status_counts": {
+            status: sum(record["choice_status"] == status for record in records)
+            for status in sorted(_CHOICE_STATUSES)
+        },
+        "score_fallback_query_count": sum(
+            record["score_order"] is None
+            for record in records
+            if record["request_count"] == 1
+        ),
+        "score_status_counts": {
+            status: sum(record["score_status"] == status for record in records)
+            for status in sorted(_SCORE_STATUSES)
+        },
+        "mean_latency_ms": _mean(latency_samples),
+        "p50_latency_ms": _percentile(latency_samples, 0.5),
+        "p95_latency_ms": _percentile(latency_samples, 0.95),
+        "latency_observation_count": len(latency_samples),
+        "provider_input_tokens_complete": input_tokens_complete,
+        "provider_input_token_total": sum(input_token_samples),
+        "provider_input_token_observation_count": len(input_token_samples),
+        "reported_cost_complete": costs_complete,
+        "reported_cost_totals": {
+            currency: round(amount, 8)
+            for currency, amount in sorted(cost_totals.items())
+        },
+        "cost_observation_count": len(cost_samples),
+    }
+    if include_cached_usage:
+        request_summary.update(
+            {
+                "provider_cached_input_tokens_complete": (
+                    bool(attempted)
+                    and len(cached_input_token_samples) == len(attempted)
+                ),
+                "provider_cached_input_token_total": sum(
+                    cached_input_token_samples
+                ),
+                "provider_cached_input_token_observation_count": len(
+                    cached_input_token_samples
+                ),
+            }
+        )
     summary = {
         "query_count": query_count,
         "rankings": rankings,
@@ -889,72 +1025,7 @@ def _summarize_split(records, *, human_score_labels_by_query=None):
                 score_changed_top1,
             ),
         },
-        "requests": {
-            "query_count": len(attempted),
-            "total_count": sum(record["request_count"] for record in records),
-            "fallback_query_count": sum(
-                record["decision_status"]
-                in {
-                    "promoted",
-                    "unchanged",
-                    "uncertain",
-                    "prompt_blocked",
-                    "invalid_response",
-                    "request_error",
-                }
-                and record["decision_order"] is None
-                for record in records
-            ),
-            "status_counts": {
-                status: sum(
-                    record["decision_status"] == status for record in records
-                )
-                for status in sorted(_REQUEST_STATUSES)
-            },
-            "choice_fallback_query_count": sum(
-                record["choice_order"] is None
-                and record["choice_status"]
-                in {
-                    "promoted",
-                    "unchanged",
-                    "uncertain",
-                    "prompt_blocked",
-                    "invalid_response",
-                    "request_error",
-                }
-                for record in records
-            ),
-            "choice_no_usable_candidate_count": sum(
-                record["choice_status"] == "no_usable_candidate"
-                for record in records
-            ),
-            "choice_status_counts": {
-                status: sum(record["choice_status"] == status for record in records)
-                for status in sorted(_CHOICE_STATUSES)
-            },
-            "score_fallback_query_count": sum(
-                record["score_order"] is None
-                for record in records
-                if record["request_count"] == 1
-            ),
-            "score_status_counts": {
-                status: sum(record["score_status"] == status for record in records)
-                for status in sorted(_SCORE_STATUSES)
-            },
-            "mean_latency_ms": _mean(latency_samples),
-            "p50_latency_ms": _percentile(latency_samples, 0.5),
-            "p95_latency_ms": _percentile(latency_samples, 0.95),
-            "latency_observation_count": len(latency_samples),
-            "provider_input_tokens_complete": input_tokens_complete,
-            "provider_input_token_total": sum(input_token_samples),
-            "provider_input_token_observation_count": len(input_token_samples),
-            "reported_cost_complete": costs_complete,
-            "reported_cost_totals": {
-                currency: round(amount, 8)
-                for currency, amount in sorted(cost_totals.items())
-            },
-            "cost_observation_count": len(cost_samples),
-        },
+        "requests": request_summary,
     }
     if human_score_labels_by_query is not None:
         summary["human_reusability"] = _human_reusability_metrics(

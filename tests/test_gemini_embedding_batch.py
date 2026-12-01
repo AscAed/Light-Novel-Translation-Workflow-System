@@ -211,7 +211,7 @@ class GeminiEmbeddingBatchTests(unittest.TestCase):
                     "provider": "gemini",
                     "protocol": "google-genai",
                     "model": "gemini-embedding-2",
-                    "output_dimensionality": 768,
+                    "output_dimensionality": 1024,
                     "google_data_tier": "paid",
                     "model_origin_class": "overseas",
                     "model_producer": "Synthetic Provider",
@@ -272,7 +272,7 @@ class GeminiEmbeddingBatchTests(unittest.TestCase):
                 item["request"]["outputDimensionality"]
                 for item in sdk_requests
             ],
-            [768, 768],
+            [1024, 1024],
         )
         self.assertTrue(
             all("autoTruncate" not in item["request"] for item in sdk_requests)

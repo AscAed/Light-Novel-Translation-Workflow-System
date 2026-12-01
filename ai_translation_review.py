@@ -919,6 +919,11 @@ async def _review_translation_candidate_locked(
                 top_p=0.1,
                 data_categories=list(FULL_TRANSLATION_CATEGORIES),
                 allow_fallback=False,
+                reasoning_role=(
+                    "FINAL_REVIEW_MODEL"
+                    if model == Config.FINAL_REVIEW_MODEL
+                    else None
+                ),
             )
 
             async def assessor(prompt, _assessment_number):

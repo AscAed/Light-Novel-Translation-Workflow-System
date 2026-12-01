@@ -122,7 +122,8 @@ def _query_binding(environment, index, *, label):
         config = validate_embedding_request(
             input_role="query",
             provider_data_policy=policy,
-            require_api_key=True,
+            require_api_key=False,
+            resolve_api_key=False,
         )
         try:
             identity = embedding_identity_for_vector(
@@ -133,10 +134,15 @@ def _query_binding(environment, index, *, label):
             raise EmbeddingTrialInputError(
                 f"{label.capitalize()} Embedding profile is incompatible."
             ) from exc
-    if identity != index["identity"]:
-        raise EmbeddingTrialInputError(
-            f"{label.capitalize()} Embedding profile identity does not match "
-            "its reviewed index."
+        if identity != index["identity"]:
+            raise EmbeddingTrialInputError(
+                f"{label.capitalize()} Embedding profile identity does not match "
+                "its reviewed index."
+            )
+        validate_embedding_request(
+            input_role="query",
+            provider_data_policy=policy,
+            require_api_key=True,
         )
 
     def generate_query(

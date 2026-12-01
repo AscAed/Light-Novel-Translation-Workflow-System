@@ -14,6 +14,11 @@ from source_manifest import (
     verify_current_normalized_source_metadata,
 )
 from source_editions import read_verified_ai_edition_bytes
+from knowledge_cost_budget import estimate_knowledge_cost_budget
+from knowledge_contracts import (
+    GLOSSARY_EVIDENCE_REJECTION_CODE,
+    MAX_KNOWLEDGE_EVIDENCE_PER_ITEM,
+)
 from utils import (
     open_regular_file,
     resolve_child_path,
@@ -163,7 +168,11 @@ def _validate_claim_evidence_records(
         if category == "summary":
             summary_claim_count += 1
         evidence = item.get("evidence")
-        if not isinstance(evidence, list) or not evidence or len(evidence) > 50:
+        if (
+            not isinstance(evidence, list)
+            or not evidence
+            or len(evidence) > MAX_KNOWLEDGE_EVIDENCE_PER_ITEM
+        ):
             raise ValueError("Summary provenance has invalid claim locations.")
         normalized_evidence = []
         seen_evidence = set()
@@ -209,6 +218,98 @@ def _validate_claim_evidence_records(
     if summary_claim_count < 1:
         raise ValueError("Summary provenance has no evidenced summary claim.")
     return normalized_claims
+
+
+def _validate_batch_excluded_candidates(
+    records,
+    *,
+    paragraph_locations,
+    source_ids_by_batch,
+):
+    if not isinstance(records, list) or len(records) > 50000:
+        raise ValueError("Summary provenance has malformed excluded candidates.")
+    normalized = []
+    seen_candidate_ids = set()
+    for item in records:
+        if not isinstance(item, dict) or set(item) != {
+            "candidate_id",
+            "batch_id",
+            "kind",
+            "rejection_code",
+            "src",
+            "dst",
+            "info",
+            "evidence",
+        }:
+            raise ValueError("Summary provenance has malformed excluded candidates.")
+        candidate_id = item.get("candidate_id")
+        batch_id = item.get("batch_id")
+        if (
+            not isinstance(candidate_id, str)
+            or not re.fullmatch(
+                r"B[0-9]{4}-glossary-rejected-[0-9]{4}",
+                candidate_id,
+            )
+            or candidate_id in seen_candidate_ids
+            or not isinstance(batch_id, str)
+            or batch_id not in source_ids_by_batch
+            or item.get("kind") != "glossary"
+            or item.get("rejection_code")
+            != GLOSSARY_EVIDENCE_REJECTION_CODE
+        ):
+            raise ValueError("Summary provenance has invalid excluded candidate identity.")
+        seen_candidate_ids.add(candidate_id)
+        src = _require_text(item.get("src"), "excluded glossary src", maximum=1000)
+        dst = _require_text(item.get("dst"), "excluded glossary dst", maximum=1000)
+        info = _require_text(item.get("info"), "excluded glossary info", maximum=4000)
+        evidence = item.get("evidence")
+        if (
+            not isinstance(evidence, list)
+            or not evidence
+            or len(evidence) > MAX_KNOWLEDGE_EVIDENCE_PER_ITEM
+        ):
+            raise ValueError("Summary provenance has invalid excluded candidate evidence.")
+        normalized_evidence = []
+        seen_source_ids = set()
+        for reference in evidence:
+            if not isinstance(reference, dict) or set(reference) != {
+                "source_id",
+                "filename",
+                "paragraph_index",
+            }:
+                raise ValueError("Summary provenance has invalid excluded candidate evidence.")
+            source_id = reference.get("source_id")
+            expected_location = paragraph_locations.get(source_id)
+            if (
+                not isinstance(source_id, str)
+                or source_id not in source_ids_by_batch[batch_id]
+                or expected_location is None
+                or expected_location[0] != reference.get("filename")
+                or expected_location[1] != reference.get("paragraph_index")
+                or source_id in seen_source_ids
+            ):
+                raise ValueError("Summary provenance has invalid excluded candidate evidence.")
+            seen_source_ids.add(source_id)
+            normalized_evidence.append(
+                {
+                    "source_id": source_id,
+                    "filename": reference["filename"],
+                    "paragraph_index": reference["paragraph_index"],
+                }
+            )
+        normalized.append(
+            {
+                "candidate_id": candidate_id,
+                "batch_id": batch_id,
+                "kind": "glossary",
+                "rejection_code": GLOSSARY_EVIDENCE_REJECTION_CODE,
+                "src": src,
+                "dst": dst,
+                "info": info,
+                "evidence": normalized_evidence,
+            }
+        )
+    return normalized
 
 
 def _validate_summary_provenance(provenance: dict) -> dict:
@@ -261,6 +362,17 @@ def _validate_summary_provenance(provenance: dict) -> dict:
             digest = item.get(field)
             if digest is not None:
                 normalized_sources[-1][field] = _require_sha256(digest, field)
+        for field in (
+            "normalized_source_version_id",
+            "raw_source_version_id",
+        ):
+            version_id = item.get(field)
+            if version_id is not None:
+                normalized_sources[-1][field] = _require_text(
+                    version_id,
+                    field,
+                    maximum=256,
+                )
         source_input_file = item.get("source_input_file")
         if source_input_file is not None:
             source_input_file = _require_text(
@@ -388,10 +500,15 @@ def _validate_summary_provenance(provenance: dict) -> dict:
             "source_sha256",
         }
         optional_hash_fields = {"raw_source_sha256", "source_edition_sha256"}
+        optional_version_fields = {
+            "normalized_source_version_id",
+            "raw_source_version_id",
+        }
         if (
             not isinstance(chapter_local, dict)
             or not expected_fields <= set(chapter_local)
-            or not set(chapter_local) <= expected_fields | optional_hash_fields
+            or not set(chapter_local)
+            <= expected_fields | optional_hash_fields | optional_version_fields
         ):
             raise ValueError("Summary provenance has malformed chapter-local identity.")
         episode_id = _require_text(
@@ -431,6 +548,15 @@ def _validate_summary_provenance(provenance: dict) -> dict:
             for field in optional_hash_fields
             if field in chapter_local
         }
+        chapter_local_versions = {
+            field: _require_text(
+                chapter_local[field],
+                f"chapter-local {field}",
+                maximum=256,
+            )
+            for field in optional_version_fields
+            if field in chapter_local
+        }
         if (
             normalized.get("input_coverage", {}).get("scope")
             != "selected_chapter"
@@ -442,6 +568,10 @@ def _validate_summary_provenance(provenance: dict) -> dict:
             or any(
                 normalized_sources[0].get(field) != digest
                 for field, digest in chapter_local_hashes.items()
+            )
+            or any(
+                normalized_sources[0].get(field) != version_id
+                for field, version_id in chapter_local_versions.items()
             )
         ):
             raise ValueError(
@@ -455,6 +585,7 @@ def _validate_summary_provenance(provenance: dict) -> dict:
             "source_input_file": source_input_file,
             "source_sha256": source_sha256,
             **chapter_local_hashes,
+            **chapter_local_versions,
         }
     elif normalized.get("input_coverage", {}).get("scope") == "selected_chapter":
         raise ValueError("Summary chapter-local coverage has no bound episode identity.")
@@ -484,21 +615,127 @@ def _validate_summary_provenance(provenance: dict) -> dict:
             "synthesis_estimated_input_tokens",
             "synthesis_status",
             "synthesis_rounds",
+            "provider_attempt_count",
+        }
+        input_limit_token_fields = legacy_token_fields | {
+            "model_max_input_tokens",
+        }
+        input_limit_synthesis_token_fields = synthesis_token_fields | {
+            "model_max_input_tokens",
+        }
+        base_token_field_sets = {
+            frozenset(legacy_token_fields),
+            frozenset(synthesis_token_fields),
+            frozenset(input_limit_token_fields),
+            frozenset(input_limit_synthesis_token_fields),
+        }
+        tokenizer_relation_fields = {
+            "tokenizer_compatibility",
+            "tokenizer_source_model_id",
+            "tokenizer_artifact_id",
+            "tokenizer_approximation_opt_in",
+        }
+        tokenizer_relation_field_sets = {
+            frozenset(set(fields) | tokenizer_relation_fields)
+            for fields in base_token_field_sets
+        }
+        recognized_token_field_sets = (
+            base_token_field_sets | tokenizer_relation_field_sets
+        )
+        cost_token_field_sets = {
+            frozenset(set(fields) | {"provider_cost_estimate"})
+            for fields in recognized_token_field_sets
         }
         if not isinstance(token_budget, dict):
             raise ValueError("Summary provenance has malformed token budget data.")
         token_budget_fields = frozenset(token_budget)
-        if token_budget_fields not in {
-            frozenset(legacy_token_fields),
-            frozenset(synthesis_token_fields),
-        }:
+        if token_budget_fields not in (
+            recognized_token_field_sets | cost_token_field_sets
+        ):
             raise ValueError("Summary provenance has malformed token budget data.")
+        has_provider_cost_estimate = token_budget_fields in cost_token_field_sets
+        token_budget_schema_fields = frozenset(
+            set(token_budget_fields) - {"provider_cost_estimate"}
+            if has_provider_cost_estimate
+            else token_budget_fields
+        )
         has_synthesis_provenance = (
-            token_budget_fields == frozenset(synthesis_token_fields)
+            token_budget_schema_fields in {
+                frozenset(synthesis_token_fields),
+                frozenset(input_limit_synthesis_token_fields),
+                frozenset(synthesis_token_fields | tokenizer_relation_fields),
+                frozenset(
+                    input_limit_synthesis_token_fields
+                    | tokenizer_relation_fields
+                ),
+            }
+        )
+        has_model_input_limit = (
+            token_budget_schema_fields
+            in {
+                frozenset(input_limit_token_fields),
+                frozenset(input_limit_synthesis_token_fields),
+                frozenset(input_limit_token_fields | tokenizer_relation_fields),
+                frozenset(
+                    input_limit_synthesis_token_fields
+                    | tokenizer_relation_fields
+                ),
+            }
         )
         _require_sha256(token_budget.get("tokenizer_sha256"), "tokenizer_sha256")
+        has_tokenizer_relation = (
+            token_budget_schema_fields in tokenizer_relation_field_sets
+        )
+        if has_tokenizer_relation:
+            tokenizer_compatibility = token_budget.get(
+                "tokenizer_compatibility"
+            )
+            tokenizer_source_model_id = token_budget.get(
+                "tokenizer_source_model_id"
+            )
+            tokenizer_artifact_id = token_budget.get("tokenizer_artifact_id")
+            tokenizer_approximation_opt_in = token_budget.get(
+                "tokenizer_approximation_opt_in"
+            )
+            producer_model = normalized.get("producer", {}).get("model")
+            if (
+                tokenizer_compatibility
+                not in {"unknown", "exact", "approximate", "legacy_unverified"}
+                or not isinstance(tokenizer_source_model_id, str)
+                or not isinstance(tokenizer_artifact_id, str)
+                or not isinstance(tokenizer_approximation_opt_in, bool)
+            ):
+                raise ValueError(
+                    "Summary provenance has malformed tokenizer compatibility data."
+                )
+            if tokenizer_compatibility == "approximate":
+                if (
+                    not tokenizer_approximation_opt_in
+                    or not tokenizer_source_model_id
+                    or tokenizer_source_model_id == producer_model
+                    or not tokenizer_artifact_id
+                ):
+                    raise ValueError(
+                        "Approximate tokenizer provenance is incomplete."
+                    )
+            elif tokenizer_compatibility == "exact":
+                if (
+                    tokenizer_approximation_opt_in
+                    or not isinstance(producer_model, str)
+                    or tokenizer_source_model_id != producer_model
+                ):
+                    raise ValueError(
+                        "Exact tokenizer provenance does not match its producer."
+                    )
+            elif (
+                tokenizer_source_model_id
+                or tokenizer_artifact_id
+                or tokenizer_approximation_opt_in
+            ):
+                raise ValueError(
+                    "Unknown tokenizer provenance cannot claim an artifact."
+                )
         integer_fields = (
-            "context_window_tokens",
             "max_output_tokens_per_request",
             "safety_margin_tokens",
             "message_overhead_tokens",
@@ -507,12 +744,40 @@ def _validate_summary_provenance(provenance: dict) -> dict:
             "provider_call_count",
             "total_estimated_input_tokens",
         )
+        if "provider_attempt_count" in token_budget:
+            integer_fields = (*integer_fields, "provider_attempt_count")
         for field_name in integer_fields:
             value = token_budget.get(field_name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                 raise ValueError(
                     f"Summary provenance has an invalid {field_name}."
                 )
+        context_window_tokens = token_budget.get("context_window_tokens")
+        model_max_input_tokens = (
+            token_budget.get("model_max_input_tokens")
+            if has_model_input_limit
+            else None
+        )
+        for field_name, value in (
+            ("context_window_tokens", context_window_tokens),
+            ("model_max_input_tokens", model_max_input_tokens),
+        ):
+            if value is None and (
+                field_name == "model_max_input_tokens"
+                or has_model_input_limit
+            ):
+                continue
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(
+                    f"Summary provenance has an invalid {field_name}."
+                )
+        if (
+            context_window_tokens is None
+            and model_max_input_tokens is None
+        ):
+            raise ValueError(
+                "Summary provenance has no verified model input limit."
+            )
         extraction_call_count = (
             token_budget["extraction_provider_call_count"]
             if has_synthesis_provenance
@@ -543,18 +808,71 @@ def _validate_summary_provenance(provenance: dict) -> dict:
                 raise ValueError(
                     f"Summary provenance has an invalid {field_name}."
                 )
+        input_limits = []
+        if context_window_tokens is not None:
+            input_limits.append(
+                context_window_tokens
+                - token_budget["max_output_tokens_per_request"]
+                - token_budget["safety_margin_tokens"]
+            )
+        if model_max_input_tokens is not None:
+            input_limits.append(
+                model_max_input_tokens
+                - token_budget["safety_margin_tokens"]
+            )
         if (
-            token_budget["max_input_tokens_per_request"]
-            != token_budget["context_window_tokens"]
-            - token_budget["max_output_tokens_per_request"]
-            - token_budget["safety_margin_tokens"]
+            not input_limits
+            or min(input_limits) < 1
+            or token_budget["max_input_tokens_per_request"]
+            != min(input_limits)
             or token_budget["max_provider_calls"] > 100
-            or token_budget["provider_call_count"] > token_budget["max_provider_calls"]
+            or token_budget.get(
+                "provider_attempt_count",
+                token_budget["provider_call_count"],
+            )
+            > token_budget["max_provider_calls"]
+            or token_budget.get(
+                "provider_attempt_count",
+                token_budget["provider_call_count"],
+            )
+            < token_budget["provider_call_count"]
             or token_budget["provider_call_count"]
             != extraction_call_count + synthesis_call_count
             or source_indexes != list(range(1, len(source_files) + 1))
         ):
             raise ValueError("Summary provenance has inconsistent token budget data.")
+        if has_provider_cost_estimate:
+            cost_estimate = token_budget.get("provider_cost_estimate")
+            if not isinstance(cost_estimate, dict):
+                raise ValueError(
+                    "Summary provenance has malformed provider cost data."
+                )
+            try:
+                expected_cost_estimate = estimate_knowledge_cost_budget(
+                    cost_unit=cost_estimate.get("cost_unit"),
+                    input_price_per_million_tokens=cost_estimate.get(
+                        "input_price_per_million_tokens"
+                    ),
+                    output_price_per_million_tokens=cost_estimate.get(
+                        "output_price_per_million_tokens"
+                    ),
+                    max_estimated_cost=cost_estimate.get("max_estimated_cost"),
+                    max_input_tokens_per_request=token_budget[
+                        "max_input_tokens_per_request"
+                    ],
+                    max_output_tokens_per_request=token_budget[
+                        "max_output_tokens_per_request"
+                    ],
+                    max_provider_calls=token_budget["max_provider_calls"],
+                )
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    "Summary provenance has malformed provider cost data."
+                ) from exc
+            if cost_estimate != expected_cost_estimate:
+                raise ValueError(
+                    "Summary provenance has inconsistent provider cost data."
+                )
 
         expected_source_ids = []
         for source in normalized_sources:
@@ -670,7 +988,7 @@ def _validate_summary_provenance(provenance: dict) -> dict:
                     candidate_id in candidate_evidence
                     or not isinstance(evidence_ids, list)
                     or not evidence_ids
-                    or len(evidence_ids) > 50
+                    or len(evidence_ids) > MAX_KNOWLEDGE_EVIDENCE_PER_ITEM
                     or any(not isinstance(value, str) for value in evidence_ids)
                     or len(set(evidence_ids)) != len(evidence_ids)
                 ):
@@ -759,9 +1077,7 @@ def _validate_summary_provenance(provenance: dict) -> dict:
                     expected_batch_id = (
                         f"R{round_index:03d}B{batch_index:04d}"
                     )
-                    if not isinstance(synthesis_batch, dict) or set(
-                        synthesis_batch
-                    ) != {
+                    legacy_synthesis_fields = {
                         "batch_id",
                         "input_candidate_ids",
                         "output_candidate_ids",
@@ -770,12 +1086,83 @@ def _validate_summary_provenance(provenance: dict) -> dict:
                         "user_message_characters",
                         "user_message_sha256",
                         "response_sha256",
-                    }:
+                    }
+                    synthesis_batch_field_sets = {
+                        frozenset(legacy_synthesis_fields),
+                        frozenset(legacy_synthesis_fields | {"request_id"}),
+                        frozenset(
+                            legacy_synthesis_fields
+                            | {"request_id", "supersedes_request_id"}
+                        ),
+                        frozenset(
+                            legacy_synthesis_fields
+                            | {"restored_glossary_candidate_ids"}
+                        ),
+                        frozenset(
+                            legacy_synthesis_fields
+                            | {"request_id", "restored_glossary_candidate_ids"}
+                        ),
+                        frozenset(
+                            legacy_synthesis_fields
+                            | {
+                                "request_id",
+                                "supersedes_request_id",
+                                "restored_glossary_candidate_ids",
+                            }
+                        ),
+                    }
+                    if (
+                        not isinstance(synthesis_batch, dict)
+                        or frozenset(synthesis_batch)
+                        not in synthesis_batch_field_sets
+                    ):
                         raise ValueError(
                             "Summary provenance has a malformed synthesis batch."
                         )
+                    if "request_id" in synthesis_batch:
+                        request_id = synthesis_batch.get("request_id")
+                        request_match = re.fullmatch(
+                            r"(synthesis-R[0-9]{3}B[0-9]{4})"
+                            r"(?:-retry-([0-9]{4}))?",
+                            request_id if isinstance(request_id, str) else "",
+                        )
+                        attempt = (
+                            int(request_match.group(2) or "0")
+                            if request_match is not None
+                            else -1
+                        )
+                        expected_parent = (
+                            None
+                            if attempt == 0
+                            else (
+                                f"synthesis-{expected_batch_id}"
+                                if attempt == 1
+                                else (
+                                    f"synthesis-{expected_batch_id}"
+                                    f"-retry-{attempt - 1:04d}"
+                                )
+                            )
+                        )
+                        if (
+                            request_match is None
+                            or request_match.group(1)
+                            != f"synthesis-{expected_batch_id}"
+                            or synthesis_batch.get("supersedes_request_id")
+                            != expected_parent
+                            or (
+                                attempt == 0
+                                and "supersedes_request_id" in synthesis_batch
+                            )
+                            or (attempt > 0 and expected_parent is None)
+                        ):
+                            raise ValueError(
+                                "Summary provenance has invalid synthesis retry lineage."
+                            )
                     input_ids = synthesis_batch.get("input_candidate_ids")
                     output_ids = synthesis_batch.get("output_candidate_ids")
+                    restored_glossary_candidate_ids = synthesis_batch.get(
+                        "restored_glossary_candidate_ids"
+                    )
                     estimated_tokens = synthesis_batch.get(
                         "estimated_input_tokens"
                     )
@@ -793,6 +1180,36 @@ def _validate_summary_provenance(provenance: dict) -> dict:
                         or any(not isinstance(value, str) for value in input_ids)
                         or len(set(input_ids)) != len(input_ids)
                         or any(value not in candidate_evidence for value in input_ids)
+                        or (
+                            "restored_glossary_candidate_ids"
+                            in synthesis_batch
+                            and (
+                                not isinstance(
+                                    restored_glossary_candidate_ids, list
+                                )
+                                or not restored_glossary_candidate_ids
+                                or len(
+                                    restored_glossary_candidate_ids
+                                )
+                                > len(input_ids)
+                                or any(
+                                    not isinstance(value, str)
+                                    or not re.fullmatch(
+                                        r"(?:B[0-9]{4}|R[0-9]{3}B[0-9]{4})"
+                                        r"-glossary-[0-9]{4}",
+                                        value,
+                                    )
+                                    or value not in input_ids
+                                    for value in restored_glossary_candidate_ids
+                                )
+                                or len(
+                                    set(
+                                        restored_glossary_candidate_ids
+                                    )
+                                )
+                                != len(restored_glossary_candidate_ids)
+                            )
+                        )
                         or not isinstance(output_ids, list)
                         or not output_ids
                         or len(output_ids) > 500
@@ -891,6 +1308,19 @@ def _validate_summary_provenance(provenance: dict) -> dict:
             paragraph_locations=paragraph_locations,
             source_ids_by_batch=source_ids_by_batch,
             allowed_batch_ids=batch_ids,
+        )
+    batch_excluded_candidates = provenance.get("batch_excluded_candidates")
+    if batch_excluded_candidates is not None:
+        if not token_budget:
+            raise ValueError(
+                "Excluded batch candidates require token-batch provenance."
+            )
+        normalized["batch_excluded_candidates"] = (
+            _validate_batch_excluded_candidates(
+                batch_excluded_candidates,
+                paragraph_locations=paragraph_locations,
+                source_ids_by_batch=source_ids_by_batch,
+            )
         )
     book_bundle = provenance.get("book_bundle")
     if book_bundle is not None:
@@ -1002,48 +1432,106 @@ def verify_summary_sources(
     latest = latest_artifacts_by_kind(manifest, "normalized_source")
 
     total_source_bytes = 0
+    paragraph_text_by_id = {}
     for source in normalized["source_files"]:
         filename = source["filename"]
-        version_id = source["source_version_id"]
-        artifact = verify_current_normalized_source_metadata(
-            manifest, version_id
+        source_input_file = source.get("source_input_file")
+        version_id = source.get("source_version_id")
+        manifest_version_id = (
+            source.get("normalized_source_version_id") or version_id
+            if source_input_file is not None
+            else version_id
         )
-        if artifact["kind"] != "normalized_source" or artifact["relative_path"] != filename:
-            raise ValueError("Summary source version does not match its path.")
+        artifact = verify_current_normalized_source_metadata(
+            manifest, manifest_version_id
+        )
         if (
-            source.get("raw_source_sha256") is not None
-            and source["raw_source_sha256"] != artifact["content_sha256"]
+            artifact["kind"] != "normalized_source"
+            or (
+                source_input_file is None
+                and artifact["relative_path"] != filename
+            )
         ):
-            raise ValueError("Summary raw source hash does not match its archive version.")
+            raise ValueError("Summary source version does not match its path.")
         current = latest.get(artifact["artifact_id"])
-        if current is None or current["version_id"] != version_id:
+        if current is None or current["version_id"] != manifest_version_id:
             raise ValueError("Summary source versions are not current.")
         latest_raw = latest_raw_parent_for_normalized(manifest, current)
         if latest_raw["version_id"] not in current["parent_version_ids"]:
             raise ValueError("Summary source versions are not current.")
+        if source_input_file is not None:
+            if (
+                source.get("normalized_source_version_id") is not None
+                and source["normalized_source_version_id"]
+                != artifact["version_id"]
+            ):
+                raise ValueError(
+                    "Summary normalized source identity is not current."
+                )
+            if (
+                source.get("raw_source_version_id") is not None
+                and source["raw_source_version_id"]
+                != latest_raw["version_id"]
+            ):
+                raise ValueError(
+                    "Summary raw source version does not match its normalized source."
+                )
+            if (
+                source.get("raw_source_sha256") is not None
+                and source["raw_source_sha256"]
+                != latest_raw["content_sha256"]
+            ):
+                raise ValueError(
+                    "Summary raw source hash does not match its archive version."
+                )
+        elif (
+            source.get("raw_source_sha256") is not None
+            and source["raw_source_sha256"] != artifact["content_sha256"]
+        ):
+            raise ValueError(
+                "Summary raw source hash does not match its archive version."
+            )
 
-        source_input_file = source.get("source_input_file")
         source_input = None
         if source_input_file is not None:
             if source_input_root is None:
                 raise ValueError(
                     "AI edition summary sources require an AI input root."
                 )
-            source_input = (source_input_map or {}).get(filename)
+            source_input = (source_input_map or {}).get(source_input_file)
+            if source_input is None:
+                source_input = (source_input_map or {}).get(filename)
             if source_input_map is None:
                 source_input = {
                     "source_version_id": version_id,
+                    "normalized_source_version_id": manifest_version_id,
+                    "source_file": artifact["relative_path"],
                     "source_input_file": source_input_file,
                     "source_sha256": source.get(
                         "source_edition_sha256",
                         source["source_sha256"],
                     ),
-                    "raw_source_sha256": artifact["content_sha256"],
+                    "raw_source_version_id": latest_raw["version_id"],
+                    "raw_source_sha256": latest_raw["content_sha256"],
                 }
             if (
                 not isinstance(source_input, dict)
                 or source_input.get("source_version_id") != version_id
+                or (
+                    source.get("normalized_source_version_id") is not None
+                    and source_input.get("normalized_source_version_id")
+                    != source.get("normalized_source_version_id")
+                )
+                or (
+                    source.get("raw_source_version_id") is not None
+                    and source_input.get("raw_source_version_id")
+                    != source.get("raw_source_version_id")
+                )
                 or source_input.get("source_input_file") != source_input_file
+                or source_input.get(
+                    "source_file", artifact["relative_path"]
+                )
+                != artifact["relative_path"]
                 or (
                     source.get("source_edition_sha256") is not None
                     and source.get("source_edition_sha256")
@@ -1066,7 +1554,7 @@ def verify_summary_sources(
                 expected_raw_digest = source_input.get("raw_source_sha256")
             if (
                 expected_raw_digest is not None
-                and expected_raw_digest != artifact["content_sha256"]
+                and expected_raw_digest != latest_raw["content_sha256"]
             ):
                 raise ValueError(
                     "Summary raw source hash does not match its archive version."
@@ -1079,7 +1567,10 @@ def verify_summary_sources(
                 max_bytes=_MAX_SOURCE_BYTES,
             )
         else:
-            if source_input_map is not None and filename in source_input_map:
+            if source_input_map is not None and (
+                filename in source_input_map
+                or source_input_file in source_input_map
+            ):
                 raise ValueError(
                     "Summary source does not match the current AI edition map."
                 )
@@ -1107,6 +1598,15 @@ def verify_summary_sources(
             "source_sha256"
         ]:
             raise ValueError("Summary source text does not match its provenance.")
+        source_index = source.get("source_index")
+        if source_index is not None:
+            for paragraph_index, paragraph_text in enumerate(
+                split_paragraphs(normalized_text),
+                start=1,
+            ):
+                paragraph_text_by_id[
+                    f"C{source_index:04d}P{paragraph_index:05d}"
+                ] = paragraph_text
         coverage = normalized.get("input_coverage")
         paragraph_count = source.get("included_paragraph_count")
         if (
@@ -1118,6 +1618,17 @@ def verify_summary_sources(
             raise ValueError(
                 "Full-book summary paragraph coverage does not match its source."
             )
+
+    for candidate in normalized.get("batch_excluded_candidates", []):
+        for reference in candidate["evidence"]:
+            paragraph_text = paragraph_text_by_id.get(reference["source_id"])
+            if (
+                paragraph_text is None
+                or candidate["src"] in paragraph_text
+            ):
+                raise ValueError(
+                    "Excluded glossary source term is present in its cited evidence."
+                )
 
 
 def _candidate_inputs(knowledge_root: str) -> tuple[bytes, str, bytes, dict, dict]:

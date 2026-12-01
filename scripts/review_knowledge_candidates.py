@@ -29,6 +29,7 @@ from knowledge_batching import (  # noqa: E402
     plan_paragraph_batches,
     validate_batch_budget,
 )
+from knowledge_cost_budget import estimate_knowledge_cost_budget  # noqa: E402
 from knowledge_extraction_execution import lock_knowledge_review  # noqa: E402
 from scripts.apply_knowledge_review import (  # noqa: E402
     _MAX_INPUT_BYTES,
@@ -269,8 +270,11 @@ def _load_current_review_inputs(
             source_input_file,
             episode,
         )
-        source_input_map[episode["source_file"]] = {
-            "source_version_id": episode.get("source_version_id"),
+        source_input_map[source_input_file] = {
+            "source_file": episode.get("source_file"),
+            "source_version_id": episode.get("source_edition_version_id"),
+            "normalized_source_version_id": episode.get("source_version_id"),
+            "raw_source_version_id": episode.get("raw_source_version_id"),
             "source_input_file": source_input_file,
             "source_sha256": episode.get("source_sha256"),
             "source_edition_sha256": episode.get(
@@ -294,12 +298,24 @@ def _load_current_review_inputs(
         ):
             raise ValueError("Knowledge provenance has an invalid full-book order.")
         source_input_file, episode = episodes_by_position[source_index]
+        bundle_input = source_input_map.get(source_input_file)
         if (
-            source.get("filename") != episode["source_file"]
-            or source.get("source_input_file") != source_input_file
-            or source.get("source_version_id") != episode.get("source_version_id")
+            source.get("source_input_file") != source_input_file
+            or not isinstance(bundle_input, dict)
+            or source.get("source_version_id")
+            != episode.get("source_edition_version_id")
+            or source.get("normalized_source_version_id")
+            != episode.get("source_version_id")
+            or source.get("raw_source_version_id")
+            != episode.get("raw_source_version_id")
+            or source.get("raw_source_sha256")
+            != episode.get("raw_source_sha256")
+            or source.get("source_sha256") != episode.get("source_sha256")
+            or source.get("source_edition_sha256")
+            != episode.get("source_edition_sha256")
         ):
             raise ValueError("Knowledge provenance does not match the current chapter map.")
+        source_input_map[source["filename"]] = bundle_input
         source_bytes = read_verified_ai_edition_bytes(
             ai_root,
             source_input_file,
@@ -400,14 +416,20 @@ def _review_plan(
     model_id: str,
     tokenizer,
     tokenizer_sha256: str,
+    tokenizer_compatibility: str = "unknown",
+    tokenizer_source_model_id: str | None = None,
+    tokenizer_artifact_id: str | None = None,
+    tokenizer_approximation_opt_in: bool = False,
     context_window_tokens: int,
     max_output_tokens: int,
     safety_margin_tokens: int,
     message_overhead_tokens: int,
     max_provider_calls: int,
+    max_input_tokens: int | None = None,
 ) -> dict:
     input_token_limit = validate_batch_budget(
         context_window_tokens=context_window_tokens,
+        max_input_tokens=max_input_tokens,
         max_output_tokens=max_output_tokens,
         safety_margin_tokens=safety_margin_tokens,
         message_overhead_tokens=message_overhead_tokens,
@@ -431,7 +453,7 @@ def _review_plan(
         + message_overhead_tokens
         for batch in batches
     ]
-    return {
+    plan = {
         "model_id": model_id,
         "tokenizer_sha256": tokenizer_sha256,
         "context_window_tokens": context_window_tokens,
@@ -447,6 +469,30 @@ def _review_plan(
         "max_provider_calls": max_provider_calls,
         "batches": batches,
     }
+    if tokenizer_compatibility == "approximate":
+        if (
+            not tokenizer_approximation_opt_in
+            or not isinstance(tokenizer_source_model_id, str)
+            or not tokenizer_source_model_id.strip()
+            or not isinstance(tokenizer_artifact_id, str)
+            or not tokenizer_artifact_id.strip()
+        ):
+            raise ValueError(
+                "Approximate review tokenization requires explicit registered opt-in."
+            )
+        plan.update(
+            {
+                "tokenizer_compatibility": "approximate",
+                "tokenizer_source_model_id": tokenizer_source_model_id,
+                "tokenizer_artifact_id": tokenizer_artifact_id,
+                "tokenizer_approximation_opt_in": True,
+            }
+        )
+    elif tokenizer_approximation_opt_in:
+        raise ValueError(
+            "Approximate tokenizer opt-in requires an approximate capability."
+        )
+    return plan
 
 
 def _run_identity(
@@ -472,11 +518,27 @@ def _run_identity(
             KNOWLEDGE_REVIEW_SYSTEM_PROMPT.encode("utf-8")
         ).hexdigest(),
         "context_window_tokens": plan["context_window_tokens"],
+        "max_input_tokens_per_request": plan[
+            "max_input_tokens_per_request"
+        ],
         "max_output_tokens_per_request": plan["max_output_tokens_per_request"],
         "safety_margin_tokens": plan["safety_margin_tokens"],
         "message_overhead_tokens": plan["message_overhead_tokens"],
         "max_provider_calls": plan["max_provider_calls"],
     }
+    if plan.get("provider_cost_estimate") is not None:
+        identity["provider_cost_estimate"] = plan["provider_cost_estimate"]
+    if plan.get("tokenizer_compatibility") == "approximate":
+        identity.update(
+            {
+                "tokenizer_compatibility": "approximate",
+                "tokenizer_source_model_id": plan[
+                    "tokenizer_source_model_id"
+                ],
+                "tokenizer_artifact_id": plan["tokenizer_artifact_id"],
+                "tokenizer_approximation_opt_in": True,
+            }
+        )
     return hashlib.sha256(_canonical_json(identity)).hexdigest()
 
 
@@ -496,6 +558,7 @@ def _request_sha256(
     provider_id: str,
     model_id: str,
     plan: dict,
+    generation_options: dict | None = None,
 ) -> str:
     return hashlib.sha256(
         _canonical_json(
@@ -512,17 +575,19 @@ def _request_sha256(
                 "max_output_tokens_per_request": plan[
                     "max_output_tokens_per_request"
                 ],
+                "provider_cost_estimate": plan.get("provider_cost_estimate"),
                 "system_prompt_sha256": hashlib.sha256(
                     KNOWLEDGE_REVIEW_SYSTEM_PROMPT.encode("utf-8")
                 ).hexdigest(),
                 "response_format": {"type": "json_object"},
+                "generation_options": generation_options or {},
             }
         )
     ).hexdigest()
 
 
 def _review_budget(plan: dict) -> dict:
-    return {
+    budget = {
         key: plan[key]
         for key in (
             "tokenizer_sha256",
@@ -536,6 +601,20 @@ def _review_budget(plan: dict) -> dict:
             "largest_estimated_batch_input_tokens",
         )
     }
+    if plan.get("provider_cost_estimate") is not None:
+        budget["provider_cost_estimate"] = plan["provider_cost_estimate"]
+    if plan.get("tokenizer_compatibility") == "approximate":
+        budget.update(
+            {
+                "tokenizer_compatibility": "approximate",
+                "tokenizer_source_model_id": plan[
+                    "tokenizer_source_model_id"
+                ],
+                "tokenizer_artifact_id": plan["tokenizer_artifact_id"],
+                "tokenizer_approximation_opt_in": True,
+            }
+        )
+    return budget
 
 
 def _load_intent(
@@ -723,6 +802,7 @@ def _validate_existing_report(
     provenance_bytes: bytes,
     provider_id: str,
     provider_fingerprint: str,
+    generation_options: dict,
 ) -> dict:
     expected_fields = {
         "schema_version",
@@ -771,6 +851,7 @@ def _validate_existing_report(
             provider_id=provider_id,
             model_id=plan["model_id"],
             plan=plan,
+            generation_options=generation_options,
         )
         checkpoint = _load_checkpoint(
             knowledge_root,
@@ -903,6 +984,7 @@ def _validate_existing_report(
         "output": filename,
         "candidate_count": len(candidates),
         "decision_counts": decision_counts,
+        "budget": _review_budget(plan),
         "provider_calls_made": 0,
         "provider_calls_reused": batch_count,
     }
@@ -920,7 +1002,16 @@ async def _execute_review(
     provider_id: str,
     provider_fingerprint: str,
     client,
+    generation_options: dict | None = None,
+    generation_options_factory=None,
 ) -> dict:
+    generation_options = generation_options or {}
+    if generation_options_factory is not None:
+        current_options = generation_options_factory()
+        if current_options != generation_options:
+            raise ValueError(
+                "API reasoning configuration changed before knowledge review."
+            )
     run_id = _run_identity(
         glossary_bytes=glossary_bytes,
         summary_bytes=summary_bytes,
@@ -941,6 +1032,8 @@ async def _execute_review(
             provenance_bytes=provenance_bytes,
             provider_id=provider_id,
             provider_fingerprint=provider_fingerprint,
+            generation_options=generation_options,
+            generation_options_factory=generation_options_factory,
             client=client,
             run_id=run_id,
         )
@@ -957,6 +1050,8 @@ async def _execute_review_locked(
     provenance_bytes: bytes,
     provider_id: str,
     provider_fingerprint: str,
+    generation_options: dict,
+    generation_options_factory,
     client,
     run_id: str,
 ) -> dict:
@@ -990,6 +1085,7 @@ async def _execute_review_locked(
             provenance_bytes=provenance_bytes,
             provider_id=provider_id,
             provider_fingerprint=provider_fingerprint,
+            generation_options=generation_options or {},
         )
 
     all_decisions = []
@@ -997,6 +1093,15 @@ async def _execute_review_locked(
     calls_made = 0
     calls_reused = 0
     for batch_index, batch in enumerate(plan["batches"], start=1):
+        current_options = (
+            generation_options_factory()
+            if generation_options_factory is not None
+            else generation_options
+        )
+        if current_options != generation_options:
+            raise ValueError(
+                "API reasoning configuration changed during knowledge review."
+            )
         batch_candidates = [
             json.loads(paragraph.text) for paragraph in batch["paragraphs"]
         ]
@@ -1010,6 +1115,7 @@ async def _execute_review_locked(
             provider_id=provider_id,
             model_id=plan["model_id"],
             plan=plan,
+            generation_options=generation_options,
         )
         checkpoint_filename = _checkpoint_filename(run_id, batch_index)
         checkpoint = _load_checkpoint(
@@ -1073,6 +1179,15 @@ async def _execute_review_locked(
                     "created_at_utc": datetime.now(timezone.utc).isoformat(),
                 },
             )
+            latest_options = (
+                generation_options_factory()
+                if generation_options_factory is not None
+                else generation_options
+            )
+            if latest_options != generation_options:
+                raise ValueError(
+                    "API reasoning configuration changed during knowledge review."
+                )
             response = await client.chat.completions.create(
                 model=plan["model_id"],
                 messages=[
@@ -1084,6 +1199,7 @@ async def _execute_review_locked(
                 ],
                 response_format={"type": "json_object"},
                 max_tokens=plan["max_output_tokens_per_request"],
+                **latest_options,
             )
             choices = getattr(response, "choices", None)
             if not isinstance(choices, (list, tuple)) or len(choices) != 1:
@@ -1243,6 +1359,7 @@ async def _execute_review_locked(
         "output": output_filename,
         "candidate_count": len(candidates),
         "decision_counts": counts,
+        "budget": _review_budget(plan),
         "provider_calls_made": calls_made,
         "provider_calls_reused": calls_reused,
     }
@@ -1274,14 +1391,33 @@ def _make_parser() -> argparse.ArgumentParser:
     parser.add_argument("--expected-endpoint-sha256")
     parser.add_argument("--expected-protocol")
     parser.add_argument("--expected-capability-sha256")
+    parser.add_argument(
+        "--allow-approximate-tokenizer",
+        action="store_true",
+        help=(
+            "Explicitly allow an approximate tokenizer from another model; "
+            "the review budget and artifact remain marked approximate."
+        ),
+    )
     config_group = parser.add_mutually_exclusive_group()
     config_group.add_argument("--project")
     config_group.add_argument("--config")
     parser.add_argument("--context-window-tokens", type=int, required=True)
+    parser.add_argument("--max-input-tokens", type=int)
     parser.add_argument("--max-output-tokens", type=int, required=True)
     parser.add_argument("--safety-margin-tokens", type=int, required=True)
     parser.add_argument("--message-overhead-tokens", type=int, required=True)
     parser.add_argument("--max-provider-calls", type=int, default=_MAX_PROVIDER_CALLS)
+    parser.add_argument("--cost-unit")
+    parser.add_argument(
+        "--input-price-per-million-tokens",
+        type=float,
+    )
+    parser.add_argument(
+        "--output-price-per-million-tokens",
+        type=float,
+    )
+    parser.add_argument("--max-estimated-cost", type=float)
     parser.add_argument(
         "--execute",
         action="store_true",
@@ -1299,6 +1435,10 @@ def _expected_registered_capability(args) -> dict | None:
     )
     values = [getattr(args, name) for name in names]
     if not any(value is not None for value in values):
+        if args.allow_approximate_tokenizer:
+            raise ValueError(
+                "Approximate tokenizer opt-in requires a registered capability."
+            )
         return None
     if any(not isinstance(value, str) or not value for value in values):
         raise ValueError("Incomplete expected API capability binding.")
@@ -1307,7 +1447,15 @@ def _expected_registered_capability(args) -> dict | None:
 
     capability = load_api_profile_role_capability(
         role="KNOWLEDGE_REVIEW_MODEL",
+        allow_approximate_tokenizer=args.allow_approximate_tokenizer,
     )
+    if (
+        args.allow_approximate_tokenizer
+        and capability.get("tokenizer_compatibility") != "approximate"
+    ):
+        raise ValueError(
+            "Approximate tokenizer opt-in requires an approximate capability."
+        )
     expected = {
         "provider_id": args.expected_provider_id,
         "endpoint_sha256": args.expected_endpoint_sha256,
@@ -1319,6 +1467,7 @@ def _expected_registered_capability(args) -> dict | None:
         or capability["model_id"] != args.model_id
         or capability["tokenizer_path"] != str(Path(args.tokenizer_json))
         or capability["context_window_tokens"] != args.context_window_tokens
+        or capability.get("max_input_tokens") != args.max_input_tokens
         or capability["max_output_tokens"] != args.max_output_tokens
     ):
         raise ValueError("API capability differs from the review preflight.")
@@ -1351,10 +1500,49 @@ def main(argv: list[str] | None = None) -> int:
             and tokenizer_sha256 != registered_capability["tokenizer_sha256"]
         ):
             raise ValueError("Registered review tokenizer changed after validation.")
+        input_token_limit = validate_batch_budget(
+            context_window_tokens=args.context_window_tokens,
+            max_input_tokens=args.max_input_tokens,
+            max_output_tokens=args.max_output_tokens,
+            safety_margin_tokens=args.safety_margin_tokens,
+            message_overhead_tokens=args.message_overhead_tokens,
+        )
+        rate_values = (
+            args.cost_unit,
+            args.input_price_per_million_tokens,
+            args.output_price_per_million_tokens,
+        )
+        if any(value is not None for value in rate_values):
+            if any(value is None for value in rate_values):
+                raise ValueError(
+                    "Knowledge review cost estimation requires a unit and "
+                    "both rates."
+                )
+            provider_cost_estimate = estimate_knowledge_cost_budget(
+                cost_unit=args.cost_unit,
+                input_price_per_million_tokens=(
+                    args.input_price_per_million_tokens
+                ),
+                output_price_per_million_tokens=(
+                    args.output_price_per_million_tokens
+                ),
+                max_estimated_cost=args.max_estimated_cost,
+                max_input_tokens_per_request=input_token_limit,
+                max_output_tokens_per_request=args.max_output_tokens,
+                max_provider_calls=args.max_provider_calls,
+            )
+        elif args.max_estimated_cost is not None:
+            raise ValueError(
+                "A local knowledge review cost cap requires a unit and both rates."
+            )
+        else:
+            provider_cost_estimate = None
         model_id = args.model_id
         provider_id = "caller-declared"
         provider_fingerprint = "not-resolved"
         client = None
+        generation_options = {}
+        generation_options_factory = None
         if args.execute:
             from pipeline import (
                 Config,
@@ -1432,6 +1620,23 @@ def main(argv: list[str] | None = None) -> int:
                 allow_insecure_http=route.allow_insecure_http,
                 protocol=route.protocol,
             )
+            from api_pool_runtime import build_runtime_reasoning_request_options
+
+            reasoning_role = (
+                "KNOWLEDGE_REVIEW_MODEL"
+                if Config.KNOWLEDGE_REVIEW_MODEL
+                else "PROOFREAD_MODEL"
+            )
+            generation_options_factory = lambda: (
+                build_runtime_reasoning_request_options(
+                    role=reasoning_role,
+                    provider_id=route.provider_id,
+                    request_model=actual_model_id,
+                    endpoint=route.base_url,
+                    protocol=route.protocol,
+                )
+            )
+            generation_options = generation_options_factory()
             from ai_translation_review import _provider_fingerprint
 
             provider_id = route.provider_id
@@ -1464,12 +1669,35 @@ def main(argv: list[str] | None = None) -> int:
             model_id=model_id,
             tokenizer=tokenizer,
             tokenizer_sha256=tokenizer_sha256,
+            tokenizer_compatibility=(
+                registered_capability.get(
+                    "tokenizer_compatibility",
+                    "unknown",
+                )
+                if registered_capability is not None
+                else "unknown"
+            ),
+            tokenizer_source_model_id=(
+                registered_capability.get("tokenizer_source_model_id")
+                if registered_capability is not None
+                else None
+            ),
+            tokenizer_artifact_id=(
+                registered_capability.get("tokenizer_artifact_id")
+                if registered_capability is not None
+                else None
+            ),
+            tokenizer_approximation_opt_in=args.allow_approximate_tokenizer,
             context_window_tokens=args.context_window_tokens,
+            max_input_tokens=args.max_input_tokens,
             max_output_tokens=args.max_output_tokens,
             safety_margin_tokens=args.safety_margin_tokens,
             message_overhead_tokens=args.message_overhead_tokens,
             max_provider_calls=args.max_provider_calls,
         )
+        if plan["max_input_tokens_per_request"] != input_token_limit:
+            raise ValueError("Knowledge review input budget changed during planning.")
+        plan["provider_cost_estimate"] = provider_cost_estimate
         if not args.execute:
             output = {
                 "status": "plan_ready",
@@ -1502,6 +1730,35 @@ def main(argv: list[str] | None = None) -> int:
                 "largest_estimated_batch_input_tokens": plan[
                     "largest_estimated_batch_input_tokens"
                 ],
+                "max_input_tokens_per_request": plan[
+                    "max_input_tokens_per_request"
+                ],
+                "max_output_tokens_per_request": plan[
+                    "max_output_tokens_per_request"
+                ],
+                "max_provider_calls": plan["max_provider_calls"],
+                "provider_cost_estimate": plan["provider_cost_estimate"],
+                "tokenizer_compatibility": (
+                    registered_capability.get(
+                        "tokenizer_compatibility",
+                        "unknown",
+                    )
+                    if registered_capability is not None
+                    else "unknown"
+                ),
+                "tokenizer_source_model_id": (
+                    registered_capability.get("tokenizer_source_model_id")
+                    if registered_capability is not None
+                    else None
+                ),
+                "tokenizer_artifact_id": (
+                    registered_capability.get("tokenizer_artifact_id")
+                    if registered_capability is not None
+                    else None
+                ),
+                "tokenizer_approximation_opt_in": (
+                    args.allow_approximate_tokenizer
+                ),
                 "provider_calls_made": 0,
                 "files_written": 0,
                 "source_passages_included": False,
@@ -1518,6 +1775,8 @@ def main(argv: list[str] | None = None) -> int:
                     provenance_bytes=provenance_bytes,
                     provider_id=provider_id,
                     provider_fingerprint=provider_fingerprint,
+                    generation_options=generation_options,
+                    generation_options_factory=generation_options_factory,
                     client=client,
                 )
             )
@@ -1525,6 +1784,17 @@ def main(argv: list[str] | None = None) -> int:
                 **result,
                 "book_bundle": bundle_identity,
                 "automatic_publication": "not_performed",
+                "tokenizer_compatibility": plan.get(
+                    "tokenizer_compatibility",
+                    "unknown",
+                ),
+                "tokenizer_source_model_id": plan.get(
+                    "tokenizer_source_model_id"
+                ),
+                "tokenizer_artifact_id": plan.get("tokenizer_artifact_id"),
+                "tokenizer_approximation_opt_in": (
+                    args.allow_approximate_tokenizer
+                ),
             }
         print(json.dumps(output, ensure_ascii=False, sort_keys=True))
         return 0

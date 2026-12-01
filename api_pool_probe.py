@@ -21,6 +21,7 @@ from api_protocols import (
     parse_generation_response,
     protocol_headers,
 )
+from embedding_provider import is_valid_gemini_embedding_dimensionality
 from pipeline import validate_provider_base_url
 
 
@@ -39,10 +40,25 @@ class ApiProbeError(RuntimeError):
 
 
 @dataclass(frozen=True)
+class ModelCatalogMetadata:
+    model_id: str
+    context_window_tokens: int | None
+    max_input_tokens: int | None
+    max_output_tokens: int | None
+
+
+@dataclass(frozen=True)
 class ModelCatalog:
     model_ids: tuple[str, ...]
     truncated: bool
     fetched_at_utc: str
+    metadata: tuple[ModelCatalogMetadata, ...] = ()
+
+    def metadata_for(self, model_id):
+        return next(
+            (item for item in self.metadata if item.model_id == model_id),
+            None,
+        )
 
 
 @dataclass(frozen=True)
@@ -53,6 +69,8 @@ class ApiProbeResult:
     completion_tokens: int | None
     latency_ms: int
     vector_dimensions: int | None = None
+    capabilities: tuple[str, ...] = ()
+    cached_input_tokens: int | None = None
 
 
 class _NoRedirectHandler(HTTPRedirectHandler):
@@ -178,11 +196,96 @@ def list_models(
             "模型目录不包含所选协议对应的模型列表。",
         )
     model_ids = parsed_model_ids[:_MAX_MODEL_IDS]
+    metadata = tuple(
+        ModelCatalogMetadata(
+            model_id=model_id,
+            context_window_tokens=_catalog_limit(
+                protocol,
+                decoded,
+                model_id,
+                "context_window",
+            ),
+            max_input_tokens=_catalog_limit(
+                protocol,
+                decoded,
+                model_id,
+                "input",
+            ),
+            max_output_tokens=_catalog_limit(
+                protocol,
+                decoded,
+                model_id,
+                "output",
+            ),
+        )
+        for model_id in model_ids
+    )
     return ModelCatalog(
         tuple(model_ids),
         truncated=len(parsed_model_ids) > _MAX_MODEL_IDS or has_more,
         fetched_at_utc=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        metadata=metadata,
     )
+
+
+def _catalog_limit(protocol, decoded, model_id, kind):
+    """Return an explicitly reported limit for one exact catalog model ID."""
+    if protocol == "google-interactions":
+        data = decoded.get("models")
+        id_field = "name"
+        prefix = "models/"
+        fields = {
+            "context_window": ("contextWindowTokens", "context_window_tokens"),
+            "input": ("inputTokenLimit", "input_token_limit"),
+            "output": ("outputTokenLimit", "output_token_limit"),
+        }[kind]
+    elif protocol == "anthropic-messages":
+        data = decoded.get("data")
+        id_field = "id"
+        prefix = ""
+        fields = {
+            "context_window": ("context_window_tokens", "context_length"),
+            "input": ("max_input_tokens",),
+            "output": ("max_tokens",),
+        }[kind]
+    else:
+        data = decoded.get("data")
+        id_field = "id"
+        prefix = ""
+        fields = {
+            "context_window": ("context_window_tokens", "context_window", "context_length"),
+            "input": ("max_input_tokens",),
+            "output": ("max_output_tokens", "max_completion_tokens"),
+        }[kind]
+
+    if not isinstance(data, list):
+        return None
+    matching = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        candidate_id = item.get(id_field)
+        if not isinstance(candidate_id, str):
+            continue
+        if prefix and candidate_id.startswith(prefix):
+            candidate_id = candidate_id[len(prefix):]
+        if candidate_id != model_id:
+            continue
+        reported = [item[field] for field in fields if field in item]
+        if any(
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or not 1 <= value <= 1_000_000_000
+            for value in reported
+        ):
+            return None
+        values = set(reported)
+        if len(values) > 1:
+            return None
+        if values:
+            matching.extend(values)
+    unique_values = set(matching)
+    return next(iter(unique_values)) if len(unique_values) == 1 else None
 
 
 def test_generation(
@@ -355,8 +458,121 @@ def _close_google_probe_client(client):
             pass
 
 
+def _decision_answer_field(answer, name):
+    if isinstance(answer, dict):
+        return answer.get(name)
+    return getattr(answer, name, None)
+
+
+def _finite_probability(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        value = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return value if math.isfinite(value) and 0 <= value <= 1 else None
+
+
+def _valid_decision_probability_distribution(probabilities, expected_labels):
+    if not isinstance(probabilities, dict) or set(probabilities) != set(
+        expected_labels
+    ):
+        return False
+    values = []
+    for probability in probabilities.values():
+        normalized = _finite_probability(probability)
+        if normalized is None:
+            return False
+        values.append(normalized)
+    return abs(math.fsum(values) - 1.0) <= 0.01
+
+
+def _validate_gemini_decision_probe_answers(answers):
+    if not isinstance(answers, dict) or set(answers) != {
+        "synthetic_noul",
+        "synthetic_choice",
+        "synthetic_score",
+    }:
+        return False
+
+    noul = answers["synthetic_noul"]
+    probability = _decision_answer_field(noul, "noul")
+    confidence = _finite_probability(_decision_answer_field(noul, "confidence"))
+    if (
+        _decision_answer_field(noul, "type") != "noul"
+        or _finite_probability(probability) is None
+        or not 0.01 <= float(probability) <= 0.99
+        or confidence is None
+        or abs(confidence - max(float(probability), 1 - float(probability))) > 0.01
+    ):
+        return False
+
+    choice = answers["synthetic_choice"]
+    selected = _decision_answer_field(choice, "choice")
+    choice_probabilities = _decision_answer_field(choice, "probabilities")
+    choice_confidence = _finite_probability(
+        _decision_answer_field(choice, "confidence")
+    )
+    choice_labels = {"correct", "incorrect"}
+    if (
+        _decision_answer_field(choice, "type") != "choice"
+        or not isinstance(selected, str)
+        or selected not in choice_labels
+        or not _valid_decision_probability_distribution(
+            choice_probabilities,
+            choice_labels,
+        )
+        or choice_confidence is None
+        or abs(choice_confidence - choice_probabilities[selected]) > 0.01
+    ):
+        return False
+
+    score = answers["synthetic_score"]
+    score_labels = {"0", "1", "2"}
+    score_probabilities = _decision_answer_field(score, "probabilities")
+    score_value = _decision_answer_field(score, "score")
+    score_confidence = _finite_probability(
+        _decision_answer_field(score, "confidence")
+    )
+    normalized_score = None
+    if not isinstance(score_value, bool) and isinstance(score_value, (int, float)):
+        try:
+            normalized_score = float(score_value)
+        except (OverflowError, ValueError):
+            pass
+    expected_legend = {
+        "0": "The arithmetic statement is incorrect.",
+        "1": "The arithmetic statement is uncertain.",
+        "2": "The arithmetic statement is correct.",
+    }
+    if (
+        _decision_answer_field(score, "type") != "score"
+        or _decision_answer_field(score, "legend") != expected_legend
+        or not _valid_decision_probability_distribution(
+            score_probabilities,
+            score_labels,
+        )
+        or normalized_score is None
+        or not math.isfinite(normalized_score)
+        or not 0 <= normalized_score <= 2
+        or abs(
+            normalized_score
+            - math.fsum(
+                int(label) * score_probabilities[label]
+                for label in score_labels
+            )
+        )
+        > 0.01
+        or score_confidence is None
+    ):
+        return False
+
+    return True
+
+
 def probe_gemini_decision(api_key, *, model_id="gemini-decision-1"):
-    """Check one Decisions API binding with fixed synthetic input."""
+    """Check Noul, Choice, and Score with fixed synthetic input."""
     if model_id != "gemini-decision-1":
         raise ApiProbeError("invalid_model", "Gemini Decision 模型 ID 无效。")
 
@@ -371,7 +587,7 @@ def probe_gemini_decision(api_key, *, model_id="gemini-decision-1"):
                     "Statement: 2 + 2 = 4."
                 ),
                 questions={
-                    "synthetic_probe": {
+                    "synthetic_noul": {
                         "type": "noul",
                         "criteria": {
                             "true_description": "The arithmetic statement is correct.",
@@ -381,7 +597,30 @@ def probe_gemini_decision(api_key, *, model_id="gemini-decision-1"):
                             "Evaluate only whether the fixed arithmetic "
                             "statement is correct."
                         ),
-                    }
+                    },
+                    "synthetic_choice": {
+                        "type": "choice",
+                        "criteria": {
+                            "correct": "The arithmetic statement is correct.",
+                            "incorrect": "The arithmetic statement is incorrect.",
+                        },
+                        "instructions": (
+                            "Choose the description that best matches the fixed "
+                            "arithmetic statement."
+                        ),
+                    },
+                    "synthetic_score": {
+                        "type": "score",
+                        "criteria": [
+                            "The arithmetic statement is incorrect.",
+                            "The arithmetic statement is uncertain.",
+                            "The arithmetic statement is correct.",
+                        ],
+                        "instructions": (
+                            "Score only the correctness of the fixed arithmetic "
+                            "statement using the ordered criteria."
+                        ),
+                    },
                 },
             )
         except Exception as exc:
@@ -390,32 +629,25 @@ def probe_gemini_decision(api_key, *, model_id="gemini-decision-1"):
         _close_google_probe_client(client)
 
     answers = getattr(response, "answers", None)
-    answer = answers.get("synthetic_probe") if isinstance(answers, dict) else None
-    probability = getattr(answer, "noul", None)
-    confidence = getattr(answer, "confidence", None)
-    if (
-        getattr(answer, "type", None) != "noul"
-        or isinstance(probability, bool)
-        or not isinstance(probability, (int, float))
-        or not math.isfinite(probability)
-        or not 0.01 <= probability <= 0.99
-        or isinstance(confidence, bool)
-        or not isinstance(confidence, (int, float))
-        or not math.isfinite(confidence)
-        or not 0 <= confidence <= 1
-        or abs(confidence - max(probability, 1 - probability)) > 0.01
-    ):
+    if not _validate_gemini_decision_probe_answers(answers):
         raise ApiProbeError(
             "invalid_response",
-            "Gemini Decision API 未返回有效的 Noul probe 结果。",
+            "Gemini Decision API 未返回有效的 Noul、Choice 与 Score 结果。",
         )
+
+    from gemini_decision import (
+        _reported_cached_input_tokens,
+        _reported_input_tokens,
+    )
 
     return ApiProbeResult(
         request_id=None,
         response_model=model_id,
-        prompt_tokens=None,
+        prompt_tokens=_reported_input_tokens(response),
         completion_tokens=None,
         latency_ms=max(0, int((time.monotonic() - started) * 1000)),
+        capabilities=("noul", "choice", "score"),
+        cached_input_tokens=_reported_cached_input_tokens(response),
     )
 
 
@@ -428,10 +660,8 @@ def probe_gemini_embedding(
     """Check one Embedding 2 binding with fixed synthetic input."""
     if model_id != "gemini-embedding-2":
         raise ApiProbeError("invalid_model", "Gemini Embedding 模型 ID 无效。")
-    if output_dimensionality is not None and (
-        isinstance(output_dimensionality, bool)
-        or not isinstance(output_dimensionality, int)
-        or output_dimensionality not in {768, 1536, 3072}
+    if output_dimensionality is not None and not is_valid_gemini_embedding_dimensionality(
+        output_dimensionality
     ):
         raise ApiProbeError("invalid_model", "Gemini Embedding 输出维度无效。")
 
@@ -443,6 +673,7 @@ def probe_gemini_embedding(
             _gemini_embed_options,
             _gemini_embedding_content,
             _validated_vector,
+            validate_gemini_embedding_2_input_tokens,
         )
         from google.genai import types
 
@@ -452,15 +683,45 @@ def probe_gemini_embedding(
             "model": model_id,
             "output_dimensionality": output_dimensionality,
         }
+        contents = [
+            _gemini_embedding_content(
+                "TranslatorAI synthetic embedding probe.",
+                "document",
+            )
+        ]
+        try:
+            input_tokens = validate_gemini_embedding_2_input_tokens(
+                client,
+                contents,
+            )
+        except RuntimeError as exc:
+            status_code = getattr(exc, "status_code", None)
+            if isinstance(status_code, int) and not isinstance(status_code, bool):
+                provider_error = _google_probe_error(
+                    "Embedding countTokens",
+                    exc,
+                )
+                status_label = (
+                    f" (HTTP {provider_error.status_code})"
+                    if provider_error.status_code is not None
+                    else ""
+                )
+                raise ApiProbeError(
+                    provider_error.category,
+                    "Gemini Embedding 2 countTokens preflight failed"
+                    f"{status_label}; "
+                    "no embedding request was sent.",
+                    status_code=provider_error.status_code,
+                ) from None
+            raise ApiProbeError(
+                "token_preflight",
+                "Gemini Embedding 2 token preflight failed; "
+                "no embedding request was sent.",
+            ) from None
         try:
             response = client.models.embed_content(
                 model=model_id,
-                contents=[
-                    _gemini_embedding_content(
-                        "TranslatorAI synthetic embedding probe.",
-                        "document",
-                    )
-                ],
+                contents=contents,
                 **_gemini_embed_options(config, types),
             )
         except Exception as exc:
@@ -498,7 +759,7 @@ def probe_gemini_embedding(
     return ApiProbeResult(
         request_id=None,
         response_model=model_id,
-        prompt_tokens=None,
+        prompt_tokens=input_tokens,
         completion_tokens=None,
         latency_ms=max(0, int((time.monotonic() - started) * 1000)),
         vector_dimensions=len(vector),

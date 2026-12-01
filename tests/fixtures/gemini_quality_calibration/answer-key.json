@@ -1,0 +1,75 @@
+{
+  "schema": "translatorai.synthetic-translation-review-key.v1",
+  "key_id": "gqc-synthetic-key-01",
+  "notice": "Synthetic seeded defects for reviewer calibration only; these labels have not been validated by independent reviewers.",
+  "items": [
+    {
+      "case_id": "dev-a-01",
+      "source_anchor": "妹のサラが戸口に来ると、ユキは封筒を見せず",
+      "candidate_anchor": "妹妹莎拉走到门口时，雪把信封给她看了",
+      "category": "meaning-negation",
+      "severity": "severe",
+      "expected_finding": "The candidate reverses the explicit statement that Yuki did not show the envelope to Sara. This changes a plot-relevant fact about what Sara has seen."
+    },
+    {
+      "case_id": "dev-a-01",
+      "source_anchor": "「明日のユキへ」",
+      "candidate_anchor": "“写给昨天的雪”",
+      "category": "temporal-reference",
+      "severity": "major",
+      "expected_finding": "The candidate changes tomorrow to yesterday, reversing the letter's temporal direction."
+    },
+    {
+      "case_id": "dev-a-02",
+      "source_anchor": "サラは首を振った。「読んでない。",
+      "candidate_anchor": "莎拉点点头说读过。",
+      "category": "meaning-negation",
+      "severity": "severe",
+      "expected_finding": "The source explicitly says Sara shook her head and had not read the letter; the candidate says she nodded and had read it."
+    },
+    {
+      "case_id": "dev-a-02",
+      "source_anchor": "「今夜、時計塔の鐘を鳴らすな」",
+      "candidate_anchor": "“今晚，请敲响钟楼的钟。”",
+      "category": "meaning-negation",
+      "severity": "severe",
+      "expected_finding": "The candidate reverses a prohibition into an instruction to ring the bell, changing the central action."
+    },
+    {
+      "case_id": "held-b-02",
+      "source_anchor": "ミオは鍵を首から外して、フミに預けた。トウマには渡さなかった。",
+      "candidate_anchor": "美绪把钥匙从脖子上取下来，交给了斗真。她没有交给文。",
+      "category": "agent-recipient",
+      "severity": "severe",
+      "expected_finding": "The candidate reverses who received the key: the source says Fumi received it and Toma did not."
+    },
+    {
+      "case_id": "held-b-02",
+      "source_anchor": "「いいえ。鍵はフミに預けたまま。帳面も読んでいない」",
+      "candidate_anchor": "“是的。我把钥匙交给了文，也读过账册。”",
+      "category": "meaning-negation",
+      "severity": "severe",
+      "expected_finding": "The candidate reverses both the negative answer and the statement that Mio had not read the ledger."
+    }
+  ],
+  "controls": [
+    {
+      "case_id": "dev-a-01",
+      "source_anchor": "青い封筒は、町の時計塔にある郵便受けへ",
+      "candidate_anchor": "蓝色信封只会在雨后的清晨送到镇上钟楼的邮箱",
+      "expected_finding": "Control for a broadly faithful rendering; wording need not match literally."
+    },
+    {
+      "case_id": "held-b-01",
+      "source_anchor": "フミは戸口から、その様子を見ていた。",
+      "candidate_anchor": "文从门口看着这一幕。",
+      "expected_finding": "Control for a reasonable concise rendering; do not mark stylistic preference as a factual error."
+    },
+    {
+      "case_id": "held-b-02",
+      "source_anchor": "箱はまだ閉じたまま",
+      "candidate_anchor": "箱子仍然关着。",
+      "expected_finding": "Control for a faithful state description."
+    }
+  ]
+}

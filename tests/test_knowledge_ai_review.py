@@ -18,7 +18,9 @@ from knowledge_ai_review import (
 from knowledge_batching import SourceParagraph
 from scripts.review_knowledge_candidates import (
     _execute_review,
+    _review_budget,
     _review_plan,
+    _run_identity,
     _validate_execution_bindings,
     main as review_main,
 )
@@ -159,6 +161,51 @@ class KnowledgeAIReviewTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid"):
             validate_knowledge_review_decisions(invalid, self.candidates)
 
+    def test_review_decisions_accept_evidence_up_to_shared_limit(self):
+        candidate = {
+            "candidate_id": "R001-summary-0001",
+            "kind": "claim",
+            "category": "summary",
+            "text": "Synthetic claim.",
+            "evidence": [
+                {
+                    "source_id": f"C0001P{index:05d}",
+                    "filename": "chapter.md",
+                    "paragraph_index": index,
+                    "text": f"Synthetic evidence {index}.",
+                }
+                for index in range(1, 101)
+            ],
+        }
+        decision = {
+            "candidate_id": candidate["candidate_id"],
+            "decision": "escalated",
+            "evidence_ids": [
+                evidence["source_id"] for evidence in candidate["evidence"]
+            ],
+            "rationale": "The cited passages require human review.",
+        }
+
+        validated = validate_knowledge_review_decisions(
+            {"decisions": [decision]},
+            [candidate],
+        )
+        self.assertEqual(len(validated[0]["evidence_ids"]), 100)
+        decision["evidence_ids"].append("C0001P00101")
+        candidate["evidence"].append(
+            {
+                "source_id": "C0001P00101",
+                "filename": "chapter.md",
+                "paragraph_index": 101,
+                "text": "Synthetic evidence 101.",
+            }
+        )
+        with self.assertRaisesRegex(ValueError, "invalid"):
+            validate_knowledge_review_decisions(
+                {"decisions": [decision]},
+                [candidate],
+            )
+
     def test_review_decisions_reject_missing_duplicate_and_unjustified_approval(self):
         decisions = [
             {
@@ -236,6 +283,79 @@ class KnowledgeAIReviewTests(unittest.TestCase):
         self.assertEqual(plan["minimum_provider_calls"], 1)
         self.assertEqual(plan["max_provider_calls"], 10)
         self.assertEqual(len(plan["batches"]), 1)
+
+    def test_approximate_review_plan_requires_opt_in_and_binds_identity(self):
+        options = {
+            "model_id": "gemini-3.6-flash",
+            "tokenizer": CharacterTokenizer(),
+            "tokenizer_sha256": "a" * 64,
+            "tokenizer_compatibility": "approximate",
+            "tokenizer_source_model_id": "gemini-3.5-flash",
+            "tokenizer_artifact_id": "google/gemma-4-E4B-it@revision",
+            "context_window_tokens": 10000,
+            "max_output_tokens": 1000,
+            "safety_margin_tokens": 100,
+            "message_overhead_tokens": 20,
+            "max_provider_calls": 10,
+        }
+        with self.assertRaisesRegex(ValueError, "explicit registered opt-in"):
+            _review_plan(self.candidates, **options)
+
+        approximate = _review_plan(
+            self.candidates,
+            **options,
+            tokenizer_approximation_opt_in=True,
+        )
+        exact = _review_plan(
+            self.candidates,
+            **{
+                **options,
+                "tokenizer_compatibility": "exact",
+                "tokenizer_source_model_id": None,
+                "tokenizer_artifact_id": None,
+            },
+        )
+        self.assertEqual(_review_budget(approximate)["tokenizer_compatibility"], "approximate")
+        self.assertEqual(
+            _review_budget(approximate)["tokenizer_source_model_id"],
+            "gemini-3.5-flash",
+        )
+        self.assertTrue(_review_budget(approximate)["tokenizer_approximation_opt_in"])
+        common_identity = {
+            "glossary_bytes": b"glossary",
+            "summary_bytes": b"summary",
+            "provenance_bytes": b"provenance",
+            "bundle_identity": {"ai_bundle_id": "bundle-v1"},
+            "provider_id": "provider",
+            "provider_fingerprint": "f" * 64,
+        }
+        self.assertNotEqual(
+            _run_identity(plan=approximate, **common_identity),
+            _run_identity(plan=exact, **common_identity),
+        )
+        cost_bounded = {
+            **exact,
+            "provider_cost_estimate": {
+                "cost_unit": "USD",
+                "estimated_cost_at_request_limits": 0.5,
+                "max_estimated_cost": 1.0,
+            },
+        }
+        changed_cost = {
+            **cost_bounded,
+            "provider_cost_estimate": {
+                **cost_bounded["provider_cost_estimate"],
+                "max_estimated_cost": 2.0,
+            },
+        }
+        self.assertNotEqual(
+            _run_identity(plan=cost_bounded, **common_identity),
+            _run_identity(plan=changed_cost, **common_identity),
+        )
+        self.assertEqual(
+            _review_budget(cost_bounded)["provider_cost_estimate"],
+            cost_bounded["provider_cost_estimate"],
+        )
 
     def test_execution_bindings_require_matching_project_sources_model_and_candidate_root(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -337,12 +457,19 @@ class KnowledgeAIReviewTests(unittest.TestCase):
                 "provenance_bytes": b'{"schema_version":1}',
                 "provider_id": "synthetic-provider",
                 "provider_fingerprint": "f" * 64,
+                "generation_options": {
+                    "extra_body": {"reasoning_effort": "high"}
+                },
                 "client": client,
             }
             first = asyncio.run(_execute_review(**arguments))
             self.assertEqual(first["status"], "all_candidates_approved")
             self.assertEqual(first["provider_calls_made"], 1)
             self.assertEqual(create.await_count, 1)
+            self.assertEqual(
+                create.call_args.kwargs["extra_body"],
+                {"reasoning_effort": "high"},
+            )
             report_path = root / first["output"]
             report = json.loads(report_path.read_text(encoding="utf-8"))
             self.assertEqual(
@@ -367,6 +494,20 @@ class KnowledgeAIReviewTests(unittest.TestCase):
             self.assertEqual(intent["request_sha256"], checkpoint["request_sha256"])
 
             original_report = report_path.read_bytes()
+            create.reset_mock()
+            changed_options = {
+                **arguments,
+                "generation_options": {
+                    "extra_body": {"reasoning_effort": "medium"}
+                },
+            }
+            with self.assertRaisesRegex(
+                ValueError,
+                "checkpoint identity does not match",
+            ):
+                asyncio.run(_execute_review(**changed_options))
+            create.assert_not_awaited()
+
             tampered_report = json.loads(original_report.decode("utf-8"))
             tampered_report["decisions"][0]["rationale"] = (
                 "This rationale was not present in the batch checkpoint."
@@ -576,6 +717,74 @@ class KnowledgeAIReviewTests(unittest.TestCase):
         )
         run.assert_not_called()
 
+    def test_execute_cost_overrun_stops_before_config_or_provider_access(self):
+        from pipeline import Config
+
+        with (
+            patch(
+                "scripts.review_knowledge_candidates.load_tokenizer_json",
+                return_value=(CharacterTokenizer(), "a" * 64),
+            ),
+            patch.object(Config, "load_config") as load_config,
+            patch("pipeline.get_api_key") as get_key,
+            patch(
+                "scripts.review_knowledge_candidates._load_current_review_inputs"
+            ) as load_inputs,
+            patch("scripts.review_knowledge_candidates.asyncio.run") as run,
+        ):
+            output = io.StringIO()
+            with redirect_stdout(output), redirect_stderr(output):
+                exit_code = review_main(
+                    [
+                        "--knowledge-root",
+                        "knowledge",
+                        "--source-root",
+                        "source",
+                        "--catalog",
+                        "catalog.json",
+                        "--checkpoint",
+                        "checkpoint.json",
+                        "--bundle-set",
+                        "bundle-set.json",
+                        "--human-root",
+                        "human",
+                        "--ai-root",
+                        "ai",
+                        "--tokenizer-json",
+                        "tokenizer.json",
+                        "--model-id",
+                        "synthetic-model",
+                        "--expected-model-id",
+                        "synthetic-model",
+                        "--project",
+                        "sample-project",
+                        "--context-window-tokens",
+                        "10000",
+                        "--max-output-tokens",
+                        "1000",
+                        "--safety-margin-tokens",
+                        "100",
+                        "--message-overhead-tokens",
+                        "20",
+                        "--cost-unit",
+                        "USD",
+                        "--input-price-per-million-tokens",
+                        "0",
+                        "--output-price-per-million-tokens",
+                        "100",
+                        "--max-estimated-cost",
+                        "1",
+                        "--execute",
+                    ]
+                )
+
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(json.loads(output.getvalue())["status"], "failed")
+        load_config.assert_not_called()
+        get_key.assert_not_called()
+        load_inputs.assert_not_called()
+        run.assert_not_called()
+
     def test_execute_mode_binds_configured_route_and_disables_sdk_retries(self):
         from pipeline import Config
         from model_capability_store import endpoint_fingerprint
@@ -602,9 +811,13 @@ class KnowledgeAIReviewTests(unittest.TestCase):
                 },
                 "provider_calls_made": 1,
                 "provider_calls_reused": 0,
+                "budget": {"provider_cost_estimate": None},
             }
 
+            execute_review_arguments = {}
+
             def run_stub(coroutine):
+                execute_review_arguments.update(coroutine.cr_frame.f_locals)
                 coroutine.close()
                 return result
 
@@ -660,6 +873,7 @@ class KnowledgeAIReviewTests(unittest.TestCase):
                 patch.object(Config, "RAW_DIR", str(source_root)),
                 patch.object(Config, "AI_EDITION_ROOT", str(ai_root)),
                 patch.object(Config, "SOURCE_MANIFEST_PATH", "source_manifest.json"),
+                patch.object(Config, "KNOWLEDGE_REVIEW_MODEL", None),
                 patch.object(Config, "PROOFREAD_MODEL", "configured-review-route"),
                 patch.object(
                     Config,
@@ -688,6 +902,10 @@ class KnowledgeAIReviewTests(unittest.TestCase):
                     "pipeline.get_openai_client",
                     return_value=SimpleNamespace(),
                 ) as get_client,
+                patch(
+                    "api_pool_runtime.build_runtime_reasoning_request_options",
+                    return_value={"extra_body": {"reasoning_effort": "high"}},
+                ) as build_reasoning_options,
                 patch(
                     "ai_translation_review._provider_fingerprint",
                     return_value="d" * 64,
@@ -762,12 +980,26 @@ class KnowledgeAIReviewTests(unittest.TestCase):
                 "actual-request-model",
             )
             self.assertEqual(get_client.call_args.kwargs["max_retries"], 0)
+            build_reasoning_options.assert_called_once_with(
+                role="PROOFREAD_MODEL",
+                provider_id="synthetic-provider",
+                request_model="actual-request-model",
+                endpoint="https://provider.invalid/v1",
+                protocol="openai-compatible-chat",
+            )
+            self.assertEqual(
+                execute_review_arguments["generation_options"],
+                {"extra_body": {"reasoning_effort": "high"}},
+            )
             report = json.loads(output.getvalue())
             self.assertEqual(exit_code, 0)
             self.assertEqual(report["status"], "all_candidates_approved")
             self.assertEqual(
                 report["automatic_publication"],
                 "not_performed",
+            )
+            self.assertIsNone(
+                report["budget"]["provider_cost_estimate"]
             )
 
     def test_registered_route_mismatch_fails_before_key_access(self):
@@ -853,6 +1085,14 @@ class KnowledgeAIReviewTests(unittest.TestCase):
                         "100",
                         "--message-overhead-tokens",
                         "20",
+                        "--cost-unit",
+                        "USD",
+                        "--input-price-per-million-tokens",
+                        "0.5",
+                        "--output-price-per-million-tokens",
+                        "2",
+                        "--max-estimated-cost",
+                        "100",
                         "--execute",
                     ]
                 )
@@ -934,6 +1174,14 @@ class KnowledgeAIReviewTests(unittest.TestCase):
                         "100",
                         "--message-overhead-tokens",
                         "20",
+                        "--cost-unit",
+                        "USD",
+                        "--input-price-per-million-tokens",
+                        "0.5",
+                        "--output-price-per-million-tokens",
+                        "2",
+                        "--max-estimated-cost",
+                        "100",
                         "--execute",
                     ]
                 )
@@ -1018,6 +1266,14 @@ class KnowledgeAIReviewTests(unittest.TestCase):
                         "100",
                         "--message-overhead-tokens",
                         "20",
+                        "--cost-unit",
+                        "USD",
+                        "--input-price-per-million-tokens",
+                        "0.5",
+                        "--output-price-per-million-tokens",
+                        "2",
+                        "--max-estimated-cost",
+                        "100",
                         "--execute",
                     ]
                 )

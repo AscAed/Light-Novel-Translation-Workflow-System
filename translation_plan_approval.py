@@ -52,10 +52,13 @@ _RECEIPT_FIELDS = frozenset(
     }
 )
 _RECEIPT_FIELDS_V2 = _RECEIPT_FIELDS | {"review_sha256"}
+_RECEIPT_FIELDS_V3 = _RECEIPT_FIELDS | {"review_sha256", "review_scope"}
 _REVIEW_DECISIONS = frozenset({"pending", "pass", "fail"})
+_REVIEW_SCOPES = frozenset({"full_content_review", "machine_structural"})
 _REVIEW_FIELDS = frozenset(
     {
         "schema_version",
+        "review_scope",
         "plan_sha256",
         "work_id",
         "episode_count",
@@ -486,7 +489,8 @@ def create_plan_review_template(
             }
         )
     return {
-        "schema_version": 1,
+        "schema_version": 2,
+        "review_scope": "full_content_review",
         "plan_sha256": digest,
         "work_id": plan["work_id"],
         "episode_count": len(review_episodes),
@@ -500,19 +504,25 @@ def verify_plan_review_template(
     path: str | Path,
     plan: dict,
     human_index_path: str | Path,
+    *,
+    required_scope: str = "full_content_review",
 ) -> tuple[dict, str]:
-    """Verify a completed plan review and return its bytes digest."""
+    """Verify a scoped plan review and return its bytes digest."""
+    if required_scope not in _REVIEW_SCOPES:
+        raise ValueError("Translation plan review scope is unsupported.")
     review, review_bytes = _read_json_file_with_bytes(
         path,
         _MAX_PLAN_BYTES,
         "Translation plan review",
     )
     if set(review) != _REVIEW_FIELDS:
-        raise ValueError("Translation plan review fields do not match schema v1.")
+        raise ValueError("Translation plan review fields do not match schema v2.")
     expected_template = create_plan_review_template(plan, human_index_path)
     review_version = review.get("schema_version")
-    if isinstance(review_version, bool) or review_version != 1:
+    if isinstance(review_version, bool) or review_version != 2:
         raise ValueError("Translation plan review schema version is unsupported.")
+    if review.get("review_scope") != required_scope:
+        raise ValueError("Translation plan review scope is not authorized here.")
     for field in (
         "plan_sha256",
         "work_id",
@@ -575,12 +585,28 @@ def verify_plan_review_template(
         ):
             if item.get(field) not in _REVIEW_DECISIONS:
                 raise ValueError("Translation plan review decision is invalid.")
-        if (
-            item["mapping_decision"] != "pass"
-            or item["ai_edition_decision"] != "pass"
-            or item["human_edition_decision"] != "pass"
+        expected_decisions = (
+            {
+                "mapping_decision": "pass",
+                "ai_edition_decision": "pass",
+                "human_edition_decision": "pass",
+            }
+            if required_scope == "full_content_review"
+            else {
+                "mapping_decision": "pass",
+                "ai_edition_decision": "pending",
+                "human_edition_decision": "pending",
+            }
+        )
+        if any(
+            item[field] != decision
+            for field, decision in expected_decisions.items()
         ):
-            raise ValueError("Translation plan review is not fully approved.")
+            if required_scope == "full_content_review":
+                raise ValueError("Translation plan review is not fully approved.")
+            raise ValueError(
+                "Machine structural review cannot decide edition semantics."
+            )
         if item.get("issues") != []:
             raise ValueError("Translation plan review contains unresolved issues.")
         _require_review_notes(item.get("notes"))
@@ -632,18 +658,49 @@ def create_approval_receipt(
     plan: dict,
     approved_by: str,
     *,
-    review_sha256: str | None = None,
+    verified_review: tuple[dict, str] | None = None,
 ) -> dict:
     digest = _require_approvable_plan(plan)
     reviewer = _require_text(approved_by, "approved_by", maximum=200)
-    if plan.get("source_edition") is not None and review_sha256 is None:
+    if plan.get("source_edition") is not None and verified_review is None:
         raise ValueError(
-            "AI edition plans require a completed structured review."
+            "AI edition plans require a verified full content review."
         )
-    if review_sha256 is not None:
+    review_sha256 = None
+    if verified_review is not None:
+        if (
+            not isinstance(verified_review, tuple)
+            or len(verified_review) != 2
+        ):
+            raise ValueError("Approval requires a verified full content review.")
+        review, review_sha256 = verified_review
         _require_sha256(review_sha256, "review_sha256")
+        review_episodes = review.get("episodes") if isinstance(review, dict) else None
+        if (
+            not isinstance(review, dict)
+            or review.get("schema_version") != 2
+            or review.get("review_scope") != "full_content_review"
+            or review.get("plan_sha256") != digest
+            or review.get("work_id") != plan["work_id"]
+            or isinstance(review.get("episode_count"), bool)
+            or not isinstance(review.get("episode_count"), int)
+            or review.get("episode_count") != plan["episode_count"]
+            or not isinstance(review_episodes, list)
+            or len(review_episodes) != plan["episode_count"]
+            or any(
+                not isinstance(episode, dict)
+                or episode.get("mapping_decision") != "pass"
+                or episode.get("ai_edition_decision") != "pass"
+                or episode.get("human_edition_decision") != "pass"
+                or episode.get("issues") != []
+                for episode in review_episodes
+            )
+        ):
+            raise ValueError(
+                "Approval requires a verified full content review."
+            )
     receipt = {
-        "schema_version": 2 if review_sha256 is not None else 1,
+        "schema_version": 3 if review_sha256 is not None else 1,
         "plan_sha256": digest,
         "work_id": plan["work_id"],
         "episode_count": plan["episode_count"],
@@ -656,6 +713,7 @@ def create_approval_receipt(
     }
     if review_sha256 is not None:
         receipt["review_sha256"] = review_sha256
+        receipt["review_scope"] = "full_content_review"
     return receipt
 
 
@@ -702,19 +760,32 @@ def verify_approval_receipt(path: str | Path, plan: dict) -> dict:
 
     receipt = _read_json_file(path, _MAX_RECEIPT_BYTES, "Approval receipt")
     schema_version = receipt.get("schema_version")
-    expected_fields = (
-        _RECEIPT_FIELDS_V2 if schema_version == 2 else _RECEIPT_FIELDS
-    )
+    if (
+        isinstance(schema_version, bool)
+        or not isinstance(schema_version, int)
+        or schema_version not in {1, 2, 3}
+    ):
+        raise ValueError("Approval receipt schema version is unsupported.")
+    expected_fields = {
+        1: _RECEIPT_FIELDS,
+        2: _RECEIPT_FIELDS_V2,
+        3: _RECEIPT_FIELDS_V3,
+    }.get(schema_version)
+    if expected_fields is None:
+        raise ValueError("Approval receipt schema version is unsupported.")
     if set(receipt) != expected_fields:
         raise ValueError("Approval receipt fields do not match its schema.")
-    if isinstance(schema_version, bool) or schema_version not in {1, 2}:
-        raise ValueError("Approval receipt schema version is unsupported.")
-    if plan.get("source_edition") is not None and schema_version != 2:
+    if plan.get("source_edition") is not None and schema_version != 3:
         raise ValueError(
-            "AI edition plans require a structured review approval receipt."
+            "AI edition plans require a full content review approval receipt."
         )
-    if schema_version == 2:
+    if schema_version in {2, 3}:
         _require_sha256(receipt.get("review_sha256"), "review_sha256")
+    if (
+        schema_version == 3
+        and receipt.get("review_scope") != "full_content_review"
+    ):
+        raise ValueError("Approval receipt scope is invalid.")
     receipt_digest = _require_sha256(
         receipt.get("plan_sha256"), "plan_sha256"
     )

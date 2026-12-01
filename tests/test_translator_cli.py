@@ -1,16 +1,128 @@
+import asyncio
 import hashlib
 import io
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from api_pool_runtime import load_saved_provider_environment
 from api_pool_store import save_profile
+from knowledge_cost_budget import estimate_knowledge_cost_budget
+from knowledge_extraction_execution import KnowledgeExtractionLedger
 from pipeline import validate_provider_base_url
 import translator_cli
+
+
+def _knowledge_cost_report(input_limit, output_limit, calls):
+    return estimate_knowledge_cost_budget(
+        cost_unit="USD",
+        input_price_per_million_tokens=0.5,
+        output_price_per_million_tokens=2,
+        max_estimated_cost=100,
+        max_input_tokens_per_request=input_limit,
+        max_output_tokens_per_request=output_limit,
+        max_provider_calls=calls,
+    )
+
+
+def _knowledge_review_cost_report(
+    *,
+    context_window_tokens=128000,
+    max_input_tokens=None,
+    output_tokens=8192,
+    safety_margin_tokens=4096,
+    message_overhead_tokens=128,
+    calls=24,
+):
+    input_limit = translator_cli.validate_batch_budget(
+        context_window_tokens=context_window_tokens,
+        max_input_tokens=max_input_tokens,
+        max_output_tokens=output_tokens,
+        safety_margin_tokens=safety_margin_tokens,
+        message_overhead_tokens=message_overhead_tokens,
+    )
+    return _knowledge_cost_report(input_limit, output_tokens, calls)
+
+
+def _knowledge_generation_answers(run_id="k5-run-01"):
+    return iter(
+        (
+            "D:\\archive",
+            "catalog.json",
+            "checkpoint.json",
+            "bundle-set.json",
+            "source_manifest.json",
+            "source_editions_manifest.json",
+            "D:\\human",
+            "D:\\ai",
+            "D:\\project\\Knowledge",
+            "sample-project",
+            "",
+            "D:\\tokenizer.json",
+            "request-model",
+            "2000000",
+            "128000",
+            "8192",
+            "4096",
+            "128",
+            "40",
+            "0.5",
+            "2",
+            "USD",
+            "100",
+            run_id,
+            "yes",
+            "yes",
+        )
+    )
+
+
+def _create_unknown_synthesis_attempt(candidate_dir, *, checkpointed=False):
+    ledger = KnowledgeExtractionLedger(
+        candidate_dir,
+        {"synthetic_cli_retry": True},
+    )
+
+    if checkpointed:
+        async def invalid_response():
+            response = SimpleNamespace(
+                id="synthetic-checkpointed-response",
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(content='{"ok":true}'),
+                        finish_reason="stop",
+                    )
+                ],
+                usage=SimpleNamespace(prompt_tokens=1),
+            )
+            return response
+
+        def reject_response(text, finish_reason, prompt_tokens):
+            raise ValueError("synthetic validation failure")
+    else:
+        async def invalid_response():
+            raise TimeoutError("synthetic timeout")
+
+        reject_response = lambda text, finish_reason, prompt_tokens: text
+
+    try:
+        asyncio.run(
+            ledger.execute(
+                "synthesis-R001B0001",
+                phase="synthesis",
+                model_id="synthetic-model",
+                request_payload={"messages": [{"role": "user", "content": "test"}]},
+                provider_call=invalid_response,
+                validate_response=reject_response,
+            )
+        )
+    except (TimeoutError, ValueError):
+        pass
 
 
 class TranslatorCliTests(unittest.TestCase):
@@ -39,6 +151,10 @@ class TranslatorCliTests(unittest.TestCase):
         self.assertIn(("api", "配置 API 池"), translator_cli.MENU_OPTIONS)
         self.assertIn(("api-diagnose", "诊断本地 API 配置"), translator_cli.MENU_OPTIONS)
         self.assertIn(("api-capabilities", "管理模型能力登记"), translator_cli.MENU_OPTIONS)
+        self.assertIn(
+            ("api-catalog-sync", "同步官方模型资料"),
+            translator_cli.MENU_OPTIONS,
+        )
         self.assertIn(("project", "设置本次会话项目"), translator_cli.MENU_OPTIONS)
         self.assertIn(("project-clear", "清除会话项目"), translator_cli.MENU_OPTIONS)
         self.assertIn(("status", "查看本地配置状态"), translator_cli.MENU_OPTIONS)
@@ -170,6 +286,39 @@ class TranslatorCliTests(unittest.TestCase):
             translator_cli.MENU_OPTIONS,
         )
         self.assertIn(
+            (
+                "tm-model-ablation-evaluate",
+                "联合评估 Gemini Decision 与 Embedding",
+            ),
+            translator_cli.MENU_OPTIONS,
+        )
+        self.assertIn(
+            (
+                "gemini-quality-review-export",
+                "导出 Gemini development 盲评包",
+            ),
+            translator_cli.MENU_OPTIONS,
+        )
+        self.assertIn(
+            (
+                "gemini-quality-review-analyze",
+                "分析 Gemini development 盲评表",
+            ),
+            translator_cli.MENU_OPTIONS,
+        )
+        self.assertEqual(
+            translator_cli.parse_command("/gemini-quality-review-export"),
+            "gemini-quality-review-export",
+        )
+        self.assertEqual(
+            translator_cli.parse_command("/gemini-quality-review-analyze"),
+            "gemini-quality-review-analyze",
+        )
+        self.assertEqual(
+            translator_cli.parse_command("/tm-model-ablation-evaluate"),
+            "tm-model-ablation-evaluate",
+        )
+        self.assertIn(
             ("tm-embedding-candidate", "生成 TM 嵌入候选"),
             translator_cli.MENU_OPTIONS,
         )
@@ -256,6 +405,377 @@ class TranslatorCliTests(unittest.TestCase):
                 self.assertFalse(kwargs["shell"])
                 self.assertIn("不读取 API profile/凭据，不联网", output.getvalue())
                 translator_cli.load_saved_provider_environment.assert_not_called()
+
+    def test_tm_model_ablation_evaluator_uses_private_datasets_and_fixed_argv(self):
+        root = Path(self.profile_directory.name)
+        dataset_paths = [
+            root / "embedding-ranking.json",
+            root / "baseline-decision.json",
+            root / "candidate-decision.json",
+        ]
+        query_groups_path = root / "query-groups.json"
+        for path in [*dataset_paths, query_groups_path]:
+            path.write_text("{}", encoding="utf-8")
+
+        runner = Mock(return_value=Mock(returncode=0))
+        output = io.StringIO()
+        answers = iter(
+            (
+                *(str(path) for path in dataset_paths),
+                "1",
+                str(query_groups_path),
+                "yes",
+            )
+        )
+        translator_cli.dispatch(
+            "tm-model-ablation-evaluate",
+            process_runner=runner,
+            input_fn=lambda _: next(answers),
+            output=output,
+        )
+
+        argv, kwargs = runner.call_args
+        self.assertEqual(
+            argv[0],
+            [
+                translator_cli.sys.executable,
+                str(
+                    translator_cli.REPO_ROOT
+                    / "scripts"
+                    / "evaluate_tm_model_ablation.py"
+                ),
+                *(str(path.resolve()) for path in dataset_paths),
+                "--split",
+                "development",
+                "--query-groups",
+                str(query_groups_path.resolve()),
+            ],
+        )
+        self.assertFalse(kwargs["shell"])
+        self.assertIn("held-out", output.getvalue())
+        self.assertIn("不读取 API profile/凭据", output.getvalue())
+        translator_cli.load_saved_provider_environment.assert_not_called()
+
+    def test_tm_model_ablation_evaluator_rejects_repository_dataset(self):
+        root = Path(self.profile_directory.name)
+        embedding_path = root / "embedding-ranking.json"
+        embedding_path.write_text("{}", encoding="utf-8")
+        runner = Mock()
+        output = io.StringIO()
+        answers = iter(
+            (
+                str(embedding_path),
+                str(translator_cli.REPO_ROOT / "translator_cli.py"),
+            )
+        )
+
+        translator_cli.dispatch(
+            "tm-model-ablation-evaluate",
+            process_runner=runner,
+            input_fn=lambda _: next(answers),
+            output=output,
+        )
+
+        runner.assert_not_called()
+        self.assertIn("未启动工具", output.getvalue())
+
+    def test_tm_model_ablation_evaluator_requires_explicit_held_out_selection(self):
+        root = Path(self.profile_directory.name)
+        dataset_paths = [root / f"dataset-{index}.json" for index in range(3)]
+        for path in dataset_paths:
+            path.write_text("{}", encoding="utf-8")
+
+        runner = Mock(return_value=Mock(returncode=0))
+        output = io.StringIO()
+        answers = iter(
+            [
+                *(str(path) for path in dataset_paths),
+                "3",
+                str(root),
+                "",
+                "yes",
+            ]
+        )
+        translator_cli.dispatch(
+            "tm-model-ablation-evaluate",
+            process_runner=runner,
+            input_fn=lambda _: next(answers),
+            output=output,
+        )
+
+        argv, kwargs = runner.call_args
+        self.assertIn("--split", argv[0])
+        self.assertEqual(argv[0][argv[0].index("--split") + 1], "held_out")
+        self.assertIn("--state-directory", argv[0])
+        self.assertFalse(kwargs["shell"])
+        self.assertIn("held_out", output.getvalue())
+
+    def test_tm_model_ablation_evaluator_cancel_does_not_start_tool(self):
+        root = Path(self.profile_directory.name)
+        dataset_paths = [root / f"dataset-{index}.json" for index in range(3)]
+        for path in dataset_paths:
+            path.write_text("{}", encoding="utf-8")
+        runner = Mock()
+        output = io.StringIO()
+        answers = iter([*(str(path) for path in dataset_paths), "1", "", "no"])
+
+        translator_cli.dispatch(
+            "tm-model-ablation-evaluate",
+            process_runner=runner,
+            input_fn=lambda _: next(answers),
+            output=output,
+        )
+
+        runner.assert_not_called()
+        self.assertIn("已取消校验", output.getvalue())
+
+    def test_gemini_quality_review_export_uses_private_new_directory(self):
+        target = Path(self.profile_directory.name) / "reviewer-01"
+        runner = Mock(return_value=Mock(returncode=0))
+        output = io.StringIO()
+        answers = iter((str(target), "yes"))
+
+        translator_cli.dispatch(
+            "gemini-quality-review-export",
+            process_runner=runner,
+            input_fn=lambda _: next(answers),
+            output=output,
+        )
+
+        argv, kwargs = runner.call_args
+        self.assertEqual(
+            argv[0],
+            [
+                translator_cli.sys.executable,
+                str(
+                    translator_cli.REPO_ROOT
+                    / "scripts"
+                    / "export_gemini_quality_calibration_packet.py"
+                ),
+                "--output-dir",
+                str(target.resolve()),
+            ],
+        )
+        self.assertFalse(kwargs["shell"])
+        self.assertIn("不读取/导出答案键、held-out packet", output.getvalue())
+        translator_cli.load_saved_provider_environment.assert_not_called()
+
+    def test_gemini_quality_review_export_rejects_repository_path(self):
+        target = translator_cli.REPO_ROOT / "not-created-review-export"
+        runner = Mock()
+        output = io.StringIO()
+        answers = iter((str(target),))
+
+        translator_cli.dispatch(
+            "gemini-quality-review-export",
+            process_runner=runner,
+            input_fn=lambda _: next(answers),
+            output=output,
+        )
+
+        runner.assert_not_called()
+        self.assertIn("未启动工具", output.getvalue())
+        self.assertFalse(target.exists())
+
+    def test_gemini_quality_review_export_cancel_does_not_start_tool(self):
+        target = Path(self.profile_directory.name) / "reviewer-01"
+        runner = Mock()
+        output = io.StringIO()
+        answers = iter((str(target), "no"))
+
+        translator_cli.dispatch(
+            "gemini-quality-review-export",
+            process_runner=runner,
+            input_fn=lambda _: next(answers),
+            output=output,
+        )
+
+        runner.assert_not_called()
+        self.assertIn("已取消；尚未启动导出", output.getvalue())
+
+    def test_gemini_quality_review_export_runs_through_session_menu(self):
+        target = Path(self.profile_directory.name) / "reviewer-01"
+        output = io.StringIO()
+        selected = iter(("gemini-quality-review-export", "quit"))
+        answers = iter((str(target), "yes"))
+
+        def capture_runner(arguments, **kwargs):
+            kwargs.update(
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            return subprocess.run(arguments, **kwargs)
+
+        result = translator_cli._run_session(
+            menu_selector=lambda: next(selected),
+            input_fn=lambda _: next(answers),
+            output=output,
+            process_runner=capture_runner,
+        )
+
+        self.assertEqual(0, result)
+        self.assertIn("development 评审包导出完成", output.getvalue())
+        self.assertEqual(
+            {
+                "review-packet.json",
+                "reviewer-form.csv",
+                "export-manifest.json",
+            },
+            {path.name for path in target.iterdir()},
+        )
+
+    def test_gemini_quality_review_analyze_uses_external_forms_and_new_report(self):
+        forms = [
+            Path(self.profile_directory.name) / "reviewer-01.csv",
+            Path(self.profile_directory.name) / "reviewer-02.csv",
+        ]
+        for path in forms:
+            path.write_text("case_id,reviewer_id\n", encoding="utf-8")
+        target = Path(self.profile_directory.name) / "calibration-report.json"
+        runner = Mock(return_value=Mock(returncode=0))
+        output = io.StringIO()
+        answers = iter(
+            (
+                "2",
+                str(forms[0]),
+                str(forms[1]),
+                str(target),
+                "yes",
+            )
+        )
+
+        translator_cli.dispatch(
+            "gemini-quality-review-analyze",
+            process_runner=runner,
+            input_fn=lambda _: next(answers),
+            output=output,
+        )
+
+        argv, kwargs = runner.call_args
+        self.assertEqual(
+            argv[0],
+            [
+                translator_cli.sys.executable,
+                str(
+                    translator_cli.REPO_ROOT
+                    / "scripts"
+                    / "evaluate_gemini_quality_calibration.py"
+                ),
+                "--review-form",
+                str(forms[0].resolve()),
+                "--review-form",
+                str(forms[1].resolve()),
+                "--output",
+                str(target),
+            ],
+        )
+        self.assertFalse(kwargs["shell"])
+        self.assertIn("不评价 Gemini", output.getvalue())
+        translator_cli.load_saved_provider_environment.assert_not_called()
+
+    def test_gemini_quality_review_analyze_rejects_repository_paths(self):
+        form = translator_cli.REPO_ROOT / "README.md"
+        target = translator_cli.REPO_ROOT / "not-created-calibration.json"
+        runner = Mock()
+        output = io.StringIO()
+        answers = iter(("2", str(form), str(form), str(target)))
+
+        translator_cli.dispatch(
+            "gemini-quality-review-analyze",
+            process_runner=runner,
+            input_fn=lambda _: next(answers),
+            output=output,
+        )
+
+        runner.assert_not_called()
+        self.assertIn("未启动工具", output.getvalue())
+        self.assertFalse(target.exists())
+
+    def test_gemini_quality_review_analyze_rejects_relative_form_paths(self):
+        target = Path(self.profile_directory.name) / "calibration-report.json"
+        runner = Mock()
+        output = io.StringIO()
+        answers = iter(("2", "reviewer-01.csv"))
+
+        translator_cli.dispatch(
+            "gemini-quality-review-analyze",
+            process_runner=runner,
+            input_fn=lambda _: next(answers),
+            output=output,
+        )
+
+        runner.assert_not_called()
+        self.assertIn("未启动工具", output.getvalue())
+        self.assertFalse(target.exists())
+
+    def test_gemini_quality_review_analyze_cancel_does_not_start_tool(self):
+        forms = [
+            Path(self.profile_directory.name) / "reviewer-01.csv",
+            Path(self.profile_directory.name) / "reviewer-02.csv",
+        ]
+        for path in forms:
+            path.write_text("case_id,reviewer_id\n", encoding="utf-8")
+        target = Path(self.profile_directory.name) / "calibration-report.json"
+        runner = Mock()
+        output = io.StringIO()
+        answers = iter(
+            ("2", str(forms[0]), str(forms[1]), str(target), "no")
+        )
+
+        translator_cli.dispatch(
+            "gemini-quality-review-analyze",
+            process_runner=runner,
+            input_fn=lambda _: next(answers),
+            output=output,
+        )
+
+        runner.assert_not_called()
+        self.assertIn("已取消；尚未启动分析", output.getvalue())
+
+    def test_gemini_quality_review_analyze_runs_through_session_menu(self):
+        from tests.test_gemini_quality_calibration import _review_form
+
+        forms = [
+            Path(self.profile_directory.name) / "reviewer-01.csv",
+            Path(self.profile_directory.name) / "reviewer-02.csv",
+        ]
+        forms[0].write_bytes(_review_form("reviewer-alpha"))
+        forms[1].write_bytes(_review_form("reviewer-beta"))
+        target = Path(self.profile_directory.name) / "calibration-report.json"
+        output = io.StringIO()
+        selected = iter(("gemini-quality-review-analyze", "quit"))
+        answers = iter(
+            (
+                "2",
+                str(forms[0]),
+                str(forms[1]),
+                str(target),
+                "yes",
+            )
+        )
+
+        def run_confirmed_analysis(arguments, **kwargs):
+            kwargs.pop("stdin", None)
+            kwargs.update(
+                input="ANALYZE DEVELOPMENT CALIBRATION\n",
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            return subprocess.run(arguments, **kwargs)
+
+        result = translator_cli._run_session(
+            menu_selector=lambda: next(selected),
+            input_fn=lambda _: next(answers),
+            output=output,
+            process_runner=run_confirmed_analysis,
+        )
+
+        self.assertEqual(0, result)
+        self.assertIn("development 评审汇总完成", output.getvalue())
+        report = json.loads(target.read_text(encoding="utf-8"))
+        self.assertEqual(2, report["reviewer_count"])
 
     def test_tm_decision_evaluator_can_skip_optional_human_score_labels(self):
         dataset_path = Path(self.profile_directory.name) / "evaluation.json"
@@ -985,7 +1505,7 @@ class TranslatorCliTests(unittest.TestCase):
                 line_mode=True,
             )
 
-        self.assertEqual(runner.call_count, 2, output.getvalue())
+        self.assertEqual(runner.call_count, 2)
         load_profile.assert_called_once()
         preflight_command = runner.call_args_list[0].args[0]
         execute_call = runner.call_args_list[1]
@@ -1826,6 +2346,113 @@ class TranslatorCliTests(unittest.TestCase):
             ["--manage-capabilities", "--line-mode"],
         )
         self.assertFalse(kwargs["shell"])
+
+    def test_api_catalog_sync_route_preview_uses_fixed_dry_run_argv(self):
+        runner = Mock(return_value=Mock(returncode=0))
+        output = io.StringIO()
+        answers = iter(("1",))
+
+        translator_cli.dispatch(
+            "api-catalog-sync",
+            process_runner=runner,
+            input_fn=lambda _: next(answers),
+            output=output,
+        )
+
+        args, kwargs = runner.call_args
+        self.assertEqual(
+            args[0],
+            [
+                translator_cli.sys.executable,
+                str(
+                    translator_cli.REPO_ROOT
+                    / "scripts"
+                    / "configure_api_pool.py"
+                ),
+                "--sync-public-model-catalog",
+                "--dry-run",
+            ],
+        )
+        self.assertFalse(kwargs["shell"])
+        self.assertFalse(kwargs["check"])
+        self.assertEqual(kwargs["cwd"], str(translator_cli.REPO_ROOT))
+        self.assertIn("预览当前 API 池模型", output.getvalue())
+
+    def test_api_catalog_sync_route_registration_requires_confirmation(self):
+        runner = Mock(return_value=Mock(returncode=0))
+        output = io.StringIO()
+        answers = iter(("2", "yes"))
+
+        translator_cli.dispatch(
+            "api-catalog-sync",
+            process_runner=runner,
+            input_fn=lambda _: next(answers),
+            output=output,
+        )
+
+        args, kwargs = runner.call_args
+        self.assertEqual(
+            args[0],
+            [
+                translator_cli.sys.executable,
+                str(
+                    translator_cli.REPO_ROOT
+                    / "scripts"
+                    / "configure_api_pool.py"
+                ),
+                "--sync-public-model-catalog",
+            ],
+        )
+        self.assertFalse(kwargs["shell"])
+        self.assertFalse(kwargs["check"])
+        self.assertIn("当前 API 池匹配 route", output.getvalue())
+        self.assertIn("不会读取 API Key", output.getvalue())
+
+    def test_api_catalog_sync_full_directory_requires_confirmation(self):
+        runner = Mock(return_value=Mock(returncode=0))
+        output = io.StringIO()
+        selections = iter(("api-catalog-sync", "quit"))
+        answers = iter(("4", "yes"))
+
+        result = translator_cli.run_session(
+            line_mode=True,
+            menu_selector=lambda: next(selections),
+            input_fn=lambda _: next(answers),
+            output=output,
+            process_runner=runner,
+        )
+
+        self.assertEqual(result, 0)
+        args, kwargs = runner.call_args
+        self.assertEqual(
+            args[0],
+            [
+                translator_cli.sys.executable,
+                str(
+                    translator_cli.REPO_ROOT
+                    / "scripts"
+                    / "configure_api_pool.py"
+                ),
+                "--sync-public-model-catalog",
+                "--all-model-details",
+            ],
+        )
+        self.assertFalse(kwargs["shell"])
+        self.assertIn("不会读取 API Key", output.getvalue())
+
+    def test_api_catalog_sync_rejected_confirmation_and_cancel_do_not_start(self):
+        runner = Mock()
+        for answers in (("0",), ("2", "no")):
+            output = io.StringIO()
+            with self.subTest(answers=answers):
+                translator_cli.dispatch(
+                    "api-catalog-sync",
+                    process_runner=runner,
+                    input_fn=lambda _, values=iter(answers): next(values),
+                    output=output,
+                )
+                self.assertIn("取消" if answers == ("0",) else "未确认", output.getvalue())
+        runner.assert_not_called()
 
     def test_source_check_uses_fixed_argv_and_confirms_read_only_scope(self):
         runner = Mock(return_value=Mock(returncode=0))
@@ -2882,6 +3509,7 @@ class TranslatorCliTests(unittest.TestCase):
                 "4096",
                 "128",
                 "40",
+                "",
                 "yes",
             )
         )
@@ -2938,6 +3566,8 @@ class TranslatorCliTests(unittest.TestCase):
         self.assertIn("bundles\\bundle-set.json", output.getvalue())
         self.assertIn("model tokenizer.json", output.getvalue())
         self.assertIn("calls=40", output.getvalue())
+        self.assertIn("本地费用上限=不设", output.getvalue())
+        self.assertIn("Provider 实际账单未知", output.getvalue())
 
     def test_knowledge_plan_rejects_invalid_budget_before_starting_process(self):
         runner = Mock()
@@ -2981,6 +3611,7 @@ class TranslatorCliTests(unittest.TestCase):
             "tokenizer_path": "D:\\private\\tokenizer.json",
             "tokenizer_sha256": "a" * 64,
             "context_window_tokens": 128000,
+            "max_input_tokens": None,
             "max_output_tokens": 8192,
             "source_kind": "channel_docs",
             "capability_sha256": "b" * 64,
@@ -3001,6 +3632,10 @@ class TranslatorCliTests(unittest.TestCase):
                 "4096",
                 "128",
                 "40",
+                "0.5",
+                "2",
+                "USD",
+                "100",
                 "yes",
             )
         )
@@ -3039,6 +3674,64 @@ class TranslatorCliTests(unittest.TestCase):
         self.assertIn("已绑定 API 能力登记", output.getvalue())
         self.assertIn("登记声明未经在线验证", output.getvalue())
 
+    def test_knowledge_plan_uses_registered_input_limit_without_total_context(self):
+        self.profile_path.write_text("{}", encoding="utf-8")
+        capability = {
+            "provider_id": "pool-main",
+            "model_id": "registered-model",
+            "endpoint_sha256": "d" * 64,
+            "protocol": "openai-compatible-chat",
+            "tokenizer_path": "D:\\private\\tokenizer.json",
+            "tokenizer_sha256": "a" * 64,
+            "context_window_tokens": None,
+            "max_input_tokens": 1048576,
+            "max_output_tokens": 65536,
+            "source_kind": "official_docs",
+            "capability_sha256": "b" * 64,
+        }
+        runner = Mock(return_value=Mock(returncode=0))
+        output = io.StringIO()
+        answers = iter(
+            (
+                "D:\\archive",
+                "catalog.json",
+                "checkpoint.json",
+                "bundles\\set.json",
+                "source_manifest.json",
+                "source_editions_manifest.json",
+                "D:\\human",
+                "D:\\ai",
+                "2000000",
+                "4096",
+                "128",
+                "40",
+                "0.5",
+                "2",
+                "USD",
+                "100",
+                "yes",
+            )
+        )
+
+        with patch.object(
+            translator_cli,
+            "load_api_profile_knowledge_capability",
+            return_value=capability,
+        ):
+            translator_cli.dispatch(
+                "knowledge-plan",
+                process_runner=runner,
+                input_fn=lambda _: next(answers),
+                output=output,
+            )
+
+        argv = runner.call_args.args[0]
+        self.assertIn("--max-input-tokens", argv)
+        self.assertEqual(argv[argv.index("--max-input-tokens") + 1], "1048576")
+        self.assertNotIn("--context-window-tokens", argv)
+        self.assertIn("--require-registered-capability", argv)
+        self.assertNotIn("D:\\private\\tokenizer.json", output.getvalue())
+
     def test_knowledge_plan_fails_closed_when_saved_profile_has_no_capability(self):
         self.profile_path.write_text("{}", encoding="utf-8")
         runner = Mock()
@@ -3057,6 +3750,109 @@ class TranslatorCliTests(unittest.TestCase):
 
         runner.assert_not_called()
         self.assertIn("API_DIAG_CAPABILITY_UNKNOWN", output.getvalue())
+        self.assertIn("未启动预检或 Provider", output.getvalue())
+        self.assertIn("/api-capabilities", output.getvalue())
+
+    def test_knowledge_plan_requires_explicit_approximate_confirmation(self):
+        self.profile_path.write_text("{}", encoding="utf-8")
+        capability = {
+            "provider_id": "pool-main",
+            "model_id": "gemini-3.6-flash",
+            "endpoint_sha256": "d" * 64,
+            "protocol": "openai-compatible-chat",
+            "tokenizer_path": "D:\\private\\tokenizer.json",
+            "tokenizer_sha256": "a" * 64,
+            "tokenizer_source_model_id": "gemini-3.5-flash",
+            "tokenizer_compatibility": "approximate",
+            "tokenizer_artifact_id": "google/gemma-4-E4B-it@revision",
+            "context_window_tokens": 1000000,
+            "max_input_tokens": 1048576,
+            "max_output_tokens": 65536,
+            "source_kind": "official_docs",
+            "capability_sha256": "b" * 64,
+        }
+        runner = Mock(return_value=Mock(returncode=0))
+        output = io.StringIO()
+        answers = iter(
+            (
+                "yes",
+                "D:\\archive",
+                "catalog.json",
+                "checkpoint.json",
+                "bundles\\set.json",
+                "source_manifest.json",
+                "source_editions_manifest.json",
+                "D:\\human",
+                "D:\\ai",
+                "2000000",
+                "65536",
+                "4096",
+                "100",
+                "0.5",
+                "2",
+                "USD",
+                "100",
+                "yes",
+            )
+        )
+        with patch.object(
+            translator_cli,
+            "load_api_profile_knowledge_capability",
+            side_effect=[
+                ValueError("API_DIAG_TOKENIZER_APPROXIMATE"),
+                capability,
+            ],
+        ) as load_capability:
+            translator_cli.dispatch(
+                "knowledge-plan",
+                process_runner=runner,
+                input_fn=lambda _: next(answers),
+                output=output,
+            )
+
+        argv = runner.call_args.args[0]
+        self.assertIn("--require-registered-capability", argv)
+        self.assertIn("--allow-approximate-tokenizer", argv)
+        self.assertTrue(load_capability.call_args.kwargs["allow_approximate_tokenizer"])
+        self.assertIn("本次按用户确认使用 approximate tokenizer", output.getvalue())
+
+    def test_knowledge_plan_declined_approximation_never_starts_preflight(self):
+        self.profile_path.write_text("{}", encoding="utf-8")
+        capability = {
+            "provider_id": "pool-main",
+            "model_id": "gemini-3.6-flash",
+            "endpoint_sha256": "d" * 64,
+            "protocol": "openai-compatible-chat",
+            "tokenizer_path": "D:\\private\\tokenizer.json",
+            "tokenizer_sha256": "a" * 64,
+            "tokenizer_source_model_id": "gemini-3.5-flash",
+            "tokenizer_compatibility": "approximate",
+            "tokenizer_artifact_id": "google/gemma-4-E4B-it@revision",
+            "context_window_tokens": 1000000,
+            "max_input_tokens": 1048576,
+            "max_output_tokens": 65536,
+            "source_kind": "official_docs",
+            "capability_sha256": "b" * 64,
+        }
+        runner = Mock()
+        output = io.StringIO()
+        answers = iter(("no",))
+        with patch.object(
+            translator_cli,
+            "load_api_profile_knowledge_capability",
+            side_effect=[
+                ValueError("API_DIAG_TOKENIZER_APPROXIMATE"),
+                capability,
+            ],
+        ):
+            translator_cli.dispatch(
+                "knowledge-plan",
+                process_runner=runner,
+                input_fn=lambda _: next(answers),
+                output=output,
+            )
+        runner.assert_not_called()
+        self.assertIn("未接受 approximate", output.getvalue())
 
     def test_knowledge_generation_uses_registered_capability_and_cancels_before_key_load(self):
         self.profile_path.write_text("{}", encoding="utf-8")
@@ -3068,6 +3864,7 @@ class TranslatorCliTests(unittest.TestCase):
             "tokenizer_path": "D:\\private\\tokenizer.json",
             "tokenizer_sha256": "a" * 64,
             "context_window_tokens": 128000,
+            "max_input_tokens": None,
             "max_output_tokens": 8192,
             "source_kind": "channel_docs",
             "capability_sha256": "b" * 64,
@@ -3087,6 +3884,9 @@ class TranslatorCliTests(unittest.TestCase):
             "extraction_batch_count": 1,
             "minimum_provider_calls": 1,
             "max_provider_calls": 40,
+            "max_input_tokens_per_request": 115712,
+            "max_output_tokens_per_request": 8192,
+            "provider_cost_estimate": _knowledge_cost_report(115712, 8192, 40),
             "tokenizer_sha256": "a" * 64,
             "book_bundle": {
                 "ai_bundle_relative_path": "collections/ai/book.json",
@@ -3113,6 +3913,10 @@ class TranslatorCliTests(unittest.TestCase):
                 "4096",
                 "128",
                 "40",
+                "0.5",
+                "2",
+                "USD",
+                "100",
                 "k5-run-01",
                 "yes",
                 "no",
@@ -3154,6 +3958,7 @@ class TranslatorCliTests(unittest.TestCase):
             "tokenizer_path": "D:\\private\\tokenizer.json",
             "tokenizer_sha256": "a" * 64,
             "context_window_tokens": 128000,
+            "max_input_tokens": None,
             "max_output_tokens": 8192,
             "source_kind": "channel_docs",
             "capability_sha256": "b" * 64,
@@ -3173,6 +3978,9 @@ class TranslatorCliTests(unittest.TestCase):
             "extraction_batch_count": 1,
             "minimum_provider_calls": 1,
             "max_provider_calls": 40,
+            "max_input_tokens_per_request": 115712,
+            "max_output_tokens_per_request": 8192,
+            "provider_cost_estimate": _knowledge_cost_report(115712, 8192, 40),
             "tokenizer_sha256": "a" * 64,
             "book_bundle": {
                 "ai_bundle_relative_path": "collections/ai/book.json",
@@ -3202,6 +4010,10 @@ class TranslatorCliTests(unittest.TestCase):
                 "4096",
                 "128",
                 "40",
+                "0.5",
+                "2",
+                "USD",
+                "100",
                 "k5-run-01",
                 "yes",
                 "yes",
@@ -3261,6 +4073,7 @@ class TranslatorCliTests(unittest.TestCase):
             "tokenizer_path": "D:\\private\\tokenizer.json",
             "tokenizer_sha256": "a" * 64,
             "context_window_tokens": 128000,
+            "max_input_tokens": None,
             "max_output_tokens": 8192,
             "source_kind": "channel_docs",
             "capability_sha256": "b" * 64,
@@ -3282,6 +4095,9 @@ class TranslatorCliTests(unittest.TestCase):
             "extraction_batch_count": 1,
             "minimum_provider_calls": 1,
             "max_provider_calls": 40,
+            "max_input_tokens_per_request": 115712,
+            "max_output_tokens_per_request": 8192,
+            "provider_cost_estimate": _knowledge_cost_report(115712, 8192, 40),
             "tokenizer_sha256": "a" * 64,
             "book_bundle": {
                 "ai_bundle_relative_path": "collections/ai/book.json",
@@ -3308,6 +4124,10 @@ class TranslatorCliTests(unittest.TestCase):
                 "4096",
                 "128",
                 "40",
+                "0.5",
+                "2",
+                "USD",
+                "100",
                 "k5-run-01",
                 "yes",
                 "yes",
@@ -3348,6 +4168,9 @@ class TranslatorCliTests(unittest.TestCase):
             "extraction_batch_count": 12,
             "minimum_provider_calls": 13,
             "max_provider_calls": 40,
+            "max_input_tokens_per_request": 115712,
+            "max_output_tokens_per_request": 8192,
+            "provider_cost_estimate": None,
             "tokenizer_sha256": "a" * 64,
             "book_bundle": {
                 "ai_bundle_relative_path": "collections/ai/book.json",
@@ -3382,6 +4205,7 @@ class TranslatorCliTests(unittest.TestCase):
                 "4096",
                 "128",
                 "40",
+                "",
                 "k5-run-01",
                 "yes",
                 "yes",
@@ -3396,7 +4220,7 @@ class TranslatorCliTests(unittest.TestCase):
             project_context=context,
         )
 
-        self.assertEqual(runner.call_count, 2)
+        self.assertEqual(runner.call_count, 2, output.getvalue())
         plan_call, execute_call = runner.call_args_list
         self.assertEqual(
             plan_call.args[0][1],
@@ -3422,14 +4246,199 @@ class TranslatorCliTests(unittest.TestCase):
         self.assertIn("--project", execute_argv)
         self.assertIn("sample-project", execute_argv)
         self.assertIn("a" * 64, execute_argv)
+        self.assertNotIn("--cost-unit", plan_call.args[0])
+        self.assertNotIn("--max-estimated-cost", execute_argv)
         self.assertFalse(execute_call.kwargs["shell"])
         self.assertIsNone(execute_call.kwargs["stdout"])
         self.assertIn("88 话，4100 段", output.getvalue())
         self.assertIn("source_text 和 book_knowledge", output.getvalue())
+        self.assertIn("本地费用上限不设", output.getvalue())
+        self.assertIn("Provider 实际账单未知", output.getvalue())
         self.assertEqual(
             context["knowledge_provenance"].replace("\\", "/").split("/")[-1],
             "KNOWLEDGE_PROVENANCE_draft.json",
         )
+
+    def test_knowledge_generation_requires_explicit_confirmation_for_linked_synthesis_retry(self):
+        report = {
+            "status": "ready_for_extraction",
+            "model_id": "request-model",
+            "model_id_source": "caller_declared_not_verified",
+            "api_capability": None,
+            "episode_count": 88,
+            "paragraph_count": 4100,
+            "extraction_batch_count": 12,
+            "minimum_provider_calls": 13,
+            "max_provider_calls": 40,
+            "max_input_tokens_per_request": 115712,
+            "max_output_tokens_per_request": 8192,
+            "provider_cost_estimate": _knowledge_cost_report(
+                115712,
+                8192,
+                40,
+            ),
+            "tokenizer_sha256": "a" * 64,
+            "book_bundle": {
+                "ai_bundle_relative_path": "collections/ai/book.json",
+            },
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            knowledge_root = Path(temporary) / "Knowledge"
+            candidate_dir = knowledge_root / "Candidates" / "k5-run-retry"
+            _create_unknown_synthesis_attempt(candidate_dir, checkpointed=True)
+            answers = list(_knowledge_generation_answers("k5-run-retry"))
+            answers[8] = str(knowledge_root)
+            answers[25:25] = ["retry yes"]
+            runner = Mock(
+                side_effect=[
+                    Mock(returncode=0, stdout=json.dumps(report)),
+                    Mock(returncode=0),
+                ]
+            )
+            output = io.StringIO()
+
+            translator_cli.dispatch(
+                "knowledge-generate",
+                process_runner=runner,
+                input_fn=lambda _: answers.pop(0),
+                output=output,
+            )
+
+        self.assertEqual(runner.call_count, 2, output.getvalue())
+        execution_argv = runner.call_args_list[1].args[0]
+        self.assertIn("--retry-unknown-synthesis", execution_argv)
+        self.assertIn("可能造成重复处理与额外费用", output.getvalue())
+        self.assertIn("response_checkpointed", output.getvalue())
+        self.assertIn("保留失败历史", output.getvalue())
+        self.assertIn("synthesis-R001B0001", output.getvalue())
+
+    def test_knowledge_generation_can_revalidate_checkpoint_without_loading_credentials(self):
+        report = {
+            "status": "ready_for_extraction",
+            "model_id": "request-model",
+            "model_id_source": "caller_declared_not_verified",
+            "api_capability": None,
+            "episode_count": 88,
+            "paragraph_count": 4100,
+            "extraction_batch_count": 12,
+            "minimum_provider_calls": 13,
+            "max_provider_calls": 40,
+            "max_input_tokens_per_request": 115712,
+            "max_output_tokens_per_request": 8192,
+            "provider_cost_estimate": _knowledge_cost_report(
+                115712,
+                8192,
+                40,
+            ),
+            "tokenizer_sha256": "a" * 64,
+            "book_bundle": {
+                "ai_bundle_relative_path": "collections/ai/book.json",
+            },
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            knowledge_root = Path(temporary) / "Knowledge"
+            candidate_dir = knowledge_root / "Candidates" / "k5-run-local"
+            _create_unknown_synthesis_attempt(candidate_dir, checkpointed=True)
+            answers = list(_knowledge_generation_answers("k5-run-local"))
+            answers[8] = str(knowledge_root)
+            answers[25] = "checkpoint yes"
+            runner = Mock(
+                side_effect=[
+                    Mock(returncode=0, stdout=json.dumps(report)),
+                    Mock(returncode=0),
+                ]
+            )
+            output = io.StringIO()
+            child_environment = {
+                "KNOWLEDGE_MODEL": "pool:main",
+                "TRANSLATORAI_POOL_CONFIG": "synthetic-route-only",
+            }
+
+            with (
+                patch.object(
+                    translator_cli,
+                    "load_saved_provider_environment",
+                ) as load_provider_environment,
+                patch.object(
+                    translator_cli,
+                    "load_saved_provider_configuration_environment",
+                    return_value=child_environment,
+                ) as load_provider_configuration,
+                patch.object(
+                    translator_cli,
+                    "_knowledge_capability_is_current",
+                    return_value=True,
+                ),
+            ):
+                translator_cli.dispatch(
+                    "knowledge-generate",
+                    process_runner=runner,
+                    input_fn=lambda _: answers.pop(0),
+                    output=output,
+                )
+
+        self.assertEqual(runner.call_count, 2, output.getvalue())
+        execution_argv = runner.call_args_list[1].args[0]
+        self.assertIn("--revalidate-synthesis-checkpoint", execution_argv)
+        self.assertNotIn("--retry-unknown-synthesis", execution_argv)
+        self.assertFalse(runner.call_args_list[1].kwargs["shell"])
+        self.assertEqual(
+            runner.call_args_list[1].kwargs["env"],
+            child_environment,
+        )
+        load_provider_configuration.assert_called_once_with()
+        load_provider_environment.assert_not_called()
+        self.assertIn("不加载凭据", output.getvalue())
+
+    def test_knowledge_generation_retry_decline_stops_before_profile_load(self):
+        report = {
+            "status": "ready_for_extraction",
+            "model_id": "request-model",
+            "model_id_source": "caller_declared_not_verified",
+            "api_capability": None,
+            "episode_count": 88,
+            "paragraph_count": 4100,
+            "extraction_batch_count": 12,
+            "minimum_provider_calls": 13,
+            "max_provider_calls": 40,
+            "max_input_tokens_per_request": 115712,
+            "max_output_tokens_per_request": 8192,
+            "provider_cost_estimate": _knowledge_cost_report(
+                115712,
+                8192,
+                40,
+            ),
+            "tokenizer_sha256": "a" * 64,
+            "book_bundle": {
+                "ai_bundle_relative_path": "collections/ai/book.json",
+            },
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            knowledge_root = Path(temporary) / "Knowledge"
+            candidate_dir = knowledge_root / "Candidates" / "k5-run-retry"
+            _create_unknown_synthesis_attempt(candidate_dir)
+            answers = list(_knowledge_generation_answers("k5-run-retry"))
+            answers[8] = str(knowledge_root)
+            answers[25] = "no"
+            runner = Mock(
+                return_value=Mock(returncode=0, stdout=json.dumps(report))
+            )
+            output = io.StringIO()
+
+            with patch.object(
+                translator_cli,
+                "load_saved_provider_environment",
+            ) as load_provider_environment:
+                translator_cli.dispatch(
+                    "knowledge-generate",
+                    process_runner=runner,
+                    input_fn=lambda _: answers.pop(0),
+                    output=output,
+                )
+
+        runner.assert_called_once()
+        load_provider_environment.assert_not_called()
+        self.assertIn("已取消综合重试", output.getvalue())
 
     def test_knowledge_generation_cancels_after_read_only_preflight(self):
         report = {
@@ -3442,6 +4451,9 @@ class TranslatorCliTests(unittest.TestCase):
             "extraction_batch_count": 1,
             "minimum_provider_calls": 1,
             "max_provider_calls": 5,
+            "max_input_tokens_per_request": 57856,
+            "max_output_tokens_per_request": 4096,
+            "provider_cost_estimate": _knowledge_cost_report(57856, 4096, 5),
             "tokenizer_sha256": "b" * 64,
             "book_bundle": {
                 "ai_bundle_relative_path": "collections/ai/book.json",
@@ -3470,6 +4482,10 @@ class TranslatorCliTests(unittest.TestCase):
                 "2048",
                 "64",
                 "5",
+                "0.5",
+                "2",
+                "USD",
+                "100",
                 "run-cancelled",
                 "yes",
                 "no",
@@ -3508,6 +4524,10 @@ class TranslatorCliTests(unittest.TestCase):
                 "2048",
                 "64",
                 "5",
+                "0.5",
+                "2",
+                "USD",
+                "100",
                 "run-failed",
                 "yes",
             )
@@ -3521,6 +4541,38 @@ class TranslatorCliTests(unittest.TestCase):
         runner.assert_called_once()
         self.assertIn("未启动 Provider 调用", output.getvalue())
         self.assertNotIn("private", output.getvalue())
+
+    def test_knowledge_generation_rejects_report_with_understated_input_limit(self):
+        report = {
+            "status": "ready_for_extraction",
+            "model_id": "request-model",
+            "model_id_source": "caller_declared_not_verified",
+            "api_capability": None,
+            "max_input_tokens_per_request": 105712,
+            "max_output_tokens_per_request": 8192,
+            "max_provider_calls": 40,
+            "provider_cost_estimate": _knowledge_cost_report(105712, 8192, 40),
+            "tokenizer_sha256": "a" * 64,
+            "book_bundle": {
+                "ai_bundle_relative_path": "collections/ai/book.json",
+            },
+        }
+        runner = Mock(
+            return_value=Mock(returncode=0, stdout=json.dumps(report), stderr="")
+        )
+        output = io.StringIO()
+        answers = _knowledge_generation_answers("k5-limit")
+
+        translator_cli.dispatch(
+            "knowledge-generate",
+            process_runner=runner,
+            input_fn=lambda _: next(answers),
+            output=output,
+        )
+
+        self.assertEqual(runner.call_count, 1, output.getvalue())
+        self.assertIn("未启动 Provider 调用", output.getvalue())
+        self.assertIn("未返回有效报告", output.getvalue())
 
     def test_knowledge_generation_normalizes_windows_relative_paths(self):
         runner = Mock(return_value=Mock(returncode=1, stdout="", stderr=""))
@@ -3546,6 +4598,10 @@ class TranslatorCliTests(unittest.TestCase):
                 "2048",
                 "64",
                 "5",
+                "0.5",
+                "2",
+                "USD",
+                "100",
                 "run-windows-paths",
                 "yes",
             )
@@ -3593,6 +4649,10 @@ class TranslatorCliTests(unittest.TestCase):
                 "4096",
                 "128",
                 "24",
+                "0.5",
+                "2",
+                "USD",
+                "100",
                 "yes",
             )
         )
@@ -3646,6 +4706,14 @@ class TranslatorCliTests(unittest.TestCase):
                 "128",
                 "--max-provider-calls",
                 "24",
+                "--cost-unit",
+                "USD",
+                "--input-price-per-million-tokens",
+                "0.5",
+                "--output-price-per-million-tokens",
+                "2.0",
+                "--max-estimated-cost",
+                "100.0",
             ],
         )
         self.assertFalse(kwargs["shell"])
@@ -3708,6 +4776,10 @@ class TranslatorCliTests(unittest.TestCase):
                 "4096",
                 "128",
                 "24",
+                "0.5",
+                "2",
+                "USD",
+                "100",
                 "yes",
             )
         )
@@ -3731,6 +4803,99 @@ class TranslatorCliTests(unittest.TestCase):
         self.assertIn("pool-review", argv)
         self.assertIn("--expected-capability-sha256", argv)
         self.assertIn("能力已登记", output.getvalue())
+
+    def test_knowledge_review_plan_requires_explicit_approximation_opt_in(self):
+        self.profile_path.write_text("{}", encoding="utf-8")
+        capability = {
+            "provider_id": "pool-review",
+            "model_id": "gemini-3.6-flash",
+            "endpoint_sha256": "a" * 64,
+            "protocol": "openai-compatible-chat",
+            "tokenizer_path": "D:\\tokenizers\\gemini-3.5.json",
+            "tokenizer_sha256": "b" * 64,
+            "tokenizer_source_model_id": "gemini-3.5-flash",
+            "tokenizer_compatibility": "approximate",
+            "tokenizer_artifact_id": "google/gemma-4-E4B-it@revision",
+            "context_window_tokens": 1000000,
+            "max_input_tokens": 1048576,
+            "max_output_tokens": 65536,
+            "source_kind": "official_docs",
+            "capability_sha256": "c" * 64,
+        }
+        report = {
+            "status": "plan_ready",
+            "model_id": "gemini-3.6-flash",
+            "model_id_source": "saved_api_profile_capability_registry",
+            "api_capability": {
+                key: capability[key]
+                for key in (
+                    "provider_id",
+                    "endpoint_sha256",
+                    "protocol",
+                    "capability_sha256",
+                )
+            },
+            "review_candidate_count": 2,
+            "review_batch_count": 1,
+            "minimum_provider_calls": 1,
+            "tokenizer_sha256": "b" * 64,
+            "tokenizer_compatibility": "approximate",
+            "tokenizer_source_model_id": "gemini-3.5-flash",
+            "tokenizer_artifact_id": "google/gemma-4-E4B-it@revision",
+            "tokenizer_approximation_opt_in": True,
+        }
+        runner = Mock(
+            return_value=Mock(
+                returncode=0,
+                stdout=json.dumps(report),
+                stderr="",
+            )
+        )
+        output = io.StringIO()
+        answers = iter(
+            (
+                "yes",
+                "D:\\archive",
+                "catalog.json",
+                "checkpoint.json",
+                "bundle-set.json",
+                "source_manifest.json",
+                "source_editions_manifest.json",
+                "D:\\human",
+                "D:\\ai",
+                "D:\\Knowledge",
+                "4096",
+                "128",
+                "24",
+                "0.5",
+                "2",
+                "USD",
+                "100",
+                "yes",
+            )
+        )
+        with patch.object(
+            translator_cli,
+            "load_api_profile_role_capability",
+            side_effect=[
+                ValueError("API_DIAG_TOKENIZER_APPROXIMATE"),
+                capability,
+            ],
+        ) as load_capability:
+            translator_cli.dispatch(
+                "knowledge-review-plan",
+                process_runner=runner,
+                input_fn=lambda _: next(answers),
+                output=output,
+            )
+
+        argv = runner.call_args.args[0]
+        self.assertIn("--allow-approximate-tokenizer", argv)
+        self.assertIn("--max-input-tokens", argv)
+        self.assertIn("1048576", argv)
+        self.assertTrue(load_capability.call_args.kwargs["allow_approximate_tokenizer"])
+        self.assertIn("gemini-3.5-flash", output.getvalue())
+        self.assertIn("本地读取并验证", output.getvalue())
 
     def test_knowledge_review_plan_cancels_before_start_when_paths_are_missing(self):
         runner = Mock()
@@ -3791,6 +4956,10 @@ class TranslatorCliTests(unittest.TestCase):
                 "2048",
                 "64",
                 "",
+                "0.5",
+                "2",
+                "USD",
+                "100",
                 "yes",
             )
         )
@@ -3861,6 +5030,10 @@ class TranslatorCliTests(unittest.TestCase):
             "review_batch_count": 3,
             "minimum_provider_calls": 3,
             "tokenizer_sha256": "a" * 64,
+            "max_input_tokens_per_request": 115712,
+            "max_output_tokens_per_request": 8192,
+            "max_provider_calls": 24,
+            "provider_cost_estimate": None,
         }
         review_report = {
             "status": "resolution_required",
@@ -3871,6 +5044,9 @@ class TranslatorCliTests(unittest.TestCase):
                 "escalated": 2,
             },
             "automatic_publication": "not_performed",
+            "budget": {
+                "provider_cost_estimate": None,
+            },
         }
         runner = Mock(
             side_effect=(
@@ -3900,6 +5076,7 @@ class TranslatorCliTests(unittest.TestCase):
                 "4096",
                 "128",
                 "24",
+                "",
                 "yes",
                 "yes",
             )
@@ -3913,7 +5090,7 @@ class TranslatorCliTests(unittest.TestCase):
             project_context=context,
         )
 
-        self.assertEqual(runner.call_count, 2)
+        self.assertEqual(runner.call_count, 2, output.getvalue())
         plan_call, review_call = runner.call_args_list
         plan_argv = plan_call.args[0]
         review_argv = review_call.args[0]
@@ -3930,6 +5107,9 @@ class TranslatorCliTests(unittest.TestCase):
         self.assertEqual(review_call.kwargs["stdout"], translator_cli.subprocess.PIPE)
         self.assertIn("12 项候选，3 批", output.getvalue())
         self.assertIn("未自动发布知识", output.getvalue())
+        self.assertIn("本地费用上限不设", output.getvalue())
+        self.assertNotIn("--cost-unit", plan_argv)
+        self.assertNotIn("--max-estimated-cost", review_argv)
         self.assertEqual(
             context["knowledge_review_report"].replace("\\", "/").split("/")[-1],
             "KNOWLEDGE_AI_REVIEW_sample.json",
@@ -3966,6 +5146,10 @@ class TranslatorCliTests(unittest.TestCase):
             "review_batch_count": 3,
             "minimum_provider_calls": 3,
             "tokenizer_sha256": "b" * 64,
+            "max_input_tokens_per_request": 115712,
+            "max_output_tokens_per_request": 8192,
+            "max_provider_calls": 24,
+            "provider_cost_estimate": _knowledge_review_cost_report(),
         }
         review_report = {
             "status": "resolution_required",
@@ -3976,6 +5160,9 @@ class TranslatorCliTests(unittest.TestCase):
                 "escalated": 2,
             },
             "automatic_publication": "not_performed",
+            "budget": {
+                "provider_cost_estimate": _knowledge_review_cost_report(),
+            },
         }
         runner = Mock(
             side_effect=(
@@ -4001,6 +5188,10 @@ class TranslatorCliTests(unittest.TestCase):
                 "4096",
                 "128",
                 "24",
+                "0.5",
+                "2",
+                "USD",
+                "100",
                 "yes",
                 "yes",
             )
@@ -4018,7 +5209,7 @@ class TranslatorCliTests(unittest.TestCase):
                 output=output,
             )
 
-        self.assertEqual(runner.call_count, 2)
+        self.assertEqual(runner.call_count, 2, output.getvalue())
         plan_argv = runner.call_args_list[0].args[0]
         execute_argv = runner.call_args_list[1].args[0]
         self.assertIn("--expected-capability-sha256", plan_argv)
@@ -4060,6 +5251,16 @@ class TranslatorCliTests(unittest.TestCase):
             "review_batch_count": 1,
             "minimum_provider_calls": 1,
             "tokenizer_sha256": "a" * 64,
+            "max_input_tokens_per_request": 57856,
+            "max_output_tokens_per_request": 4096,
+            "max_provider_calls": 10,
+            "provider_cost_estimate": _knowledge_review_cost_report(
+                context_window_tokens=64000,
+                output_tokens=4096,
+                safety_margin_tokens=2048,
+                message_overhead_tokens=64,
+                calls=10,
+            ),
         }
         runner = Mock(return_value=Mock(returncode=0, stdout=json.dumps(plan_report)))
         output = io.StringIO()
@@ -4083,6 +5284,10 @@ class TranslatorCliTests(unittest.TestCase):
                 "2048",
                 "64",
                 "10",
+                "0.5",
+                "2",
+                "USD",
+                "100",
                 "yes",
                 "no",
             )
@@ -4095,6 +5300,70 @@ class TranslatorCliTests(unittest.TestCase):
         )
         runner.assert_called_once()
         self.assertIn("Provider 未被调用", output.getvalue())
+
+    def test_knowledge_review_rejects_mismatched_cost_report_before_confirmation(
+        self,
+    ):
+        cost_report = _knowledge_review_cost_report()
+        cost_report["max_estimated_cost"] = 101.0
+        plan_report = {
+            "status": "plan_ready",
+            "model_id": "request-model",
+            "model_id_source": "caller_declared_not_verified",
+            "review_candidate_count": 1,
+            "review_batch_count": 1,
+            "minimum_provider_calls": 1,
+            "tokenizer_sha256": "a" * 64,
+            "max_input_tokens_per_request": 115712,
+            "max_output_tokens_per_request": 8192,
+            "max_provider_calls": 24,
+            "provider_cost_estimate": cost_report,
+        }
+        runner = Mock(
+            return_value=Mock(
+                returncode=0,
+                stdout=json.dumps(plan_report),
+                stderr="",
+            )
+        )
+        output = io.StringIO()
+        answers = iter(
+            (
+                "D:\\archive",
+                "catalog.json",
+                "checkpoint.json",
+                "bundle-set.json",
+                "",
+                "",
+                "D:\\human",
+                "D:\\ai",
+                "D:\\Knowledge\\Candidates\\run-01",
+                "sample-project",
+                "",
+                "D:\\tokenizer.json",
+                "request-model",
+                "128000",
+                "8192",
+                "4096",
+                "128",
+                "24",
+                "0.5",
+                "2",
+                "USD",
+                "100",
+                "yes",
+            )
+        )
+        translator_cli.dispatch(
+            "knowledge-review",
+            process_runner=runner,
+            input_fn=lambda _: next(answers),
+            output=output,
+        )
+
+        runner.assert_called_once()
+        self.assertIn("未启动 Provider 调用", output.getvalue())
+        self.assertNotIn("确认向配置的 Provider 发送审核输入", output.getvalue())
 
     def test_knowledge_check_uses_explicit_bundle_paths_and_confirms_reads(self):
         runner = Mock(return_value=Mock(returncode=0))

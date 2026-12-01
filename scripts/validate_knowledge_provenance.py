@@ -149,7 +149,11 @@ def audit_knowledge_provenance(
             if source_input_root is None:
                 text_digest = _sha256_relative_text(raw_dir, filename)
             else:
-                source_input = (source_input_map or {}).get(filename)
+                source_input = (source_input_map or {}).get(
+                    source.get("source_input_file")
+                )
+                if source_input is None:
+                    source_input = (source_input_map or {}).get(filename)
                 if (
                     not isinstance(source_input, dict)
                     or source_input.get("source_version_id")
@@ -159,6 +163,19 @@ def audit_knowledge_provenance(
                         source.get("source_input_file") is not None
                         and source_input.get("source_input_file")
                         != source.get("source_input_file")
+                    )
+                    or (
+                        source.get("normalized_source_version_id")
+                        is not None
+                        and source_input.get(
+                            "normalized_source_version_id"
+                        )
+                        != source.get("normalized_source_version_id")
+                    )
+                    or (
+                        source.get("raw_source_version_id") is not None
+                        and source_input.get("raw_source_version_id")
+                        != source.get("raw_source_version_id")
                     )
                 ):
                     findings.append(
@@ -214,6 +231,16 @@ def audit_knowledge_provenance(
             continue
 
         source_version_id = source.get("source_version_id")
+        if source_input_root is not None:
+            source_version_id = (
+                source.get("normalized_source_version_id")
+                or (
+                    source_input.get("normalized_source_version_id")
+                    if isinstance(source_input, dict)
+                    else None
+                )
+                or source.get("source_version_id")
+            )
         if source_version_id is None:
             if text_digest != source["source_sha256"]:
                 findings.append(
@@ -262,30 +289,20 @@ def audit_knowledge_provenance(
             )
             continue
 
+        expected_source_path = (
+            source_input.get("source_file", recorded["relative_path"])
+            if isinstance(source_input, dict)
+            else filename
+        )
         if (
             recorded["kind"] != "normalized_source"
-            or recorded["relative_path"] != filename
+            or recorded["relative_path"] != expected_source_path
         ):
             findings.append(
                 _finding(
                     "mismatch",
                     label,
                     "Recorded version does not match the normalized source path.",
-                )
-            )
-            continue
-        expected_raw_digest = source.get("raw_source_sha256")
-        if expected_raw_digest is None and source_input is not None:
-            expected_raw_digest = source_input.get("raw_source_sha256")
-        if (
-            expected_raw_digest is not None
-            and expected_raw_digest != recorded["content_sha256"]
-        ):
-            findings.append(
-                _finding(
-                    "mismatch",
-                    label,
-                    "Recorded raw source hash does not match the normalized archive version.",
                 )
             )
             continue
@@ -357,6 +374,34 @@ def audit_knowledge_provenance(
                 )
             )
             continue
+        expected_raw_version_id = source.get("raw_source_version_id")
+        if (
+            expected_raw_version_id is not None
+            and expected_raw_version_id != latest_raw["version_id"]
+        ):
+            findings.append(
+                _finding(
+                    "mismatch",
+                    label,
+                    "Recorded raw source version does not match its normalized source.",
+                )
+            )
+            continue
+        expected_raw_digest = source.get("raw_source_sha256")
+        if expected_raw_digest is None and source_input is not None:
+            expected_raw_digest = source_input.get("raw_source_sha256")
+        if (
+            expected_raw_digest is not None
+            and expected_raw_digest != latest_raw["content_sha256"]
+        ):
+            findings.append(
+                _finding(
+                    "mismatch",
+                    label,
+                    "Recorded raw source hash does not match its archive version.",
+                )
+            )
+            continue
 
         findings.append(
             _finding("verified", label, "Source version matches the latest artifact.")
@@ -417,12 +462,21 @@ def _verified_bundle_source_input_map(
         raise ValueError("Verified AI book bundle has no source input map.")
     source_input_map = {}
     for episode in episodes.values():
-        source_file = episode.get("source_file")
-        if not isinstance(source_file, str) or source_file in source_input_map:
+        source_input_file = episode.get("source_input_file")
+        if (
+            not isinstance(source_input_file, str)
+            or source_input_file in source_input_map
+        ):
             raise ValueError("Verified AI book bundle has an invalid source map.")
-        source_input_map[source_file] = {
-            "source_version_id": episode.get("source_version_id"),
-            "source_input_file": episode.get("source_input_file"),
+        source_input_map[source_input_file] = {
+            "source_file": episode.get("source_file"),
+            "source_version_id": (
+                episode.get("source_edition_version_id")
+                or episode.get("source_version_id")
+            ),
+            "normalized_source_version_id": episode.get("source_version_id"),
+            "raw_source_version_id": episode.get("raw_source_version_id"),
+            "source_input_file": source_input_file,
             "source_sha256": episode.get("source_sha256"),
             "source_edition_sha256": episode.get(
                 "source_edition_sha256",

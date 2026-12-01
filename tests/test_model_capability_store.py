@@ -1,6 +1,8 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from model_capability_store import (
     ModelCapabilityError,
@@ -10,6 +12,7 @@ from model_capability_store import (
     save_registry,
     tokenizer_match_status,
     tokenizer_metadata,
+    unknown_reasoning_capability,
     validate_registry,
 )
 
@@ -41,19 +44,123 @@ class ModelCapabilityStoreTests(unittest.TestCase):
 
             loaded = load_registry(path)
 
-        self.assertEqual(loaded, records)
+        expected = {
+            **records[0],
+            "reasoning": unknown_reasoning_capability(),
+            "official_model_id": "",
+            "field_sources": {
+                "tokenizer": None,
+                "context_window_tokens": None,
+                "max_output_tokens": None,
+                "max_input_tokens": None,
+            },
+            "max_input_tokens": None,
+            "tokenizer_source_model_id": "",
+            "tokenizer_compatibility": "unknown",
+            "tokenizer_artifact_id": "",
+        }
+        self.assertEqual(loaded, [expected])
         self.assertIs(
-            find_capability(loaded, "pool-main", "model-a", "a" * 64),
+            find_capability(
+                loaded,
+                "pool-main",
+                "model-a",
+                "a" * 64,
+                "openai-compatible-chat",
+            ),
             loaded[0],
         )
         self.assertIsNone(
-            find_capability(loaded, "pool-main", "MODEL-A", "a" * 64)
+            find_capability(
+                loaded,
+                "pool-main",
+                "MODEL-A",
+                "a" * 64,
+                "openai-compatible-chat",
+            )
         )
         self.assertIsNone(
-            find_capability(loaded, "pool-other", "model-a", "a" * 64)
+            find_capability(
+                loaded,
+                "pool-other",
+                "model-a",
+                "a" * 64,
+                "openai-compatible-chat",
+            )
         )
         self.assertIsNone(
-            find_capability(loaded, "pool-main", "model-a", "b" * 64)
+            find_capability(
+                loaded,
+                "pool-main",
+                "model-a",
+                "b" * 64,
+                "openai-compatible-chat",
+            )
+        )
+
+    def test_v1_registry_remains_readable_and_is_upgraded_on_explicit_save(self):
+        legacy_record = _record()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "model-capabilities.json"
+            path.write_text(
+                json.dumps({"version": 1, "records": [legacy_record]}),
+                encoding="utf-8",
+            )
+
+            self.assertEqual(load_registry(path), [legacy_record])
+            save_registry(load_registry(path), path)
+            encoded = json.loads(path.read_text(encoding="utf-8"))
+            migrated = load_registry(path)
+
+        self.assertEqual(encoded["version"], 5)
+        self.assertEqual(
+            migrated,
+            [
+                {
+                    **legacy_record,
+                    "reasoning": unknown_reasoning_capability(),
+                    "official_model_id": "",
+                    "field_sources": {
+                        "tokenizer": None,
+                        "context_window_tokens": None,
+                        "max_output_tokens": None,
+                        "max_input_tokens": None,
+                    },
+                    "max_input_tokens": None,
+                    "tokenizer_source_model_id": "",
+                    "tokenizer_compatibility": "unknown",
+                    "tokenizer_artifact_id": "",
+                }
+            ],
+        )
+
+    def test_protocol_is_part_of_the_exact_binding_identity(self):
+        chat = _record(protocol="openai-compatible-chat")
+        responses = _record(protocol="openai-responses")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "model-capabilities.json"
+            save_registry([chat, responses], path)
+            loaded = load_registry(path)
+
+        self.assertEqual(len(loaded), 2)
+        self.assertEqual(
+            find_capability(
+                loaded,
+                "pool-main",
+                "model-a",
+                "a" * 64,
+                "openai-responses",
+            )["protocol"],
+            "openai-responses",
+        )
+        self.assertIsNone(
+            find_capability(
+                loaded,
+                "pool-main",
+                "model-a",
+                "a" * 64,
+                "anthropic-messages",
+            )
         )
 
     def test_missing_registry_is_an_empty_configuration(self):
@@ -78,6 +185,55 @@ class ModelCapabilityStoreTests(unittest.TestCase):
         record = _record()
         self.assertEqual(validate_registry({"version": 1, "records": [record]}), [record])
 
+    def test_round_trip_keeps_distinct_published_context_and_input_limits(self):
+        detail_url = (
+            "https://aistudio.google.com/docs/models/gemini-3.6-flash.md"
+        )
+        card_url = (
+            "https://deepmind.google/models/model-cards/gemini-3-6-flash/"
+        )
+        checked_at = "2026-11-30"
+        record = _record(
+            context_window_tokens=1_000_000,
+            max_input_tokens=1_048_576,
+            max_output_tokens=65_536,
+            reasoning=unknown_reasoning_capability(),
+            official_model_id="gemini-3.6-flash",
+            field_sources={
+                "tokenizer": None,
+                "context_window_tokens": {
+                    "kind": "model_card",
+                    "reference": card_url,
+                    "checked_at": checked_at,
+                },
+                "max_input_tokens": {
+                    "kind": "official_docs",
+                    "reference": detail_url,
+                    "checked_at": checked_at,
+                },
+                "max_output_tokens": {
+                    "kind": "official_docs",
+                    "reference": detail_url,
+                    "checked_at": checked_at,
+                },
+            },
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "model-capabilities.json"
+            save_registry([record], path)
+            loaded = load_registry(path)
+
+        self.assertEqual(loaded[0]["context_window_tokens"], 1_000_000)
+        self.assertEqual(loaded[0]["max_input_tokens"], 1_048_576)
+        self.assertEqual(
+            loaded[0]["field_sources"]["context_window_tokens"]["reference"],
+            card_url,
+        )
+        self.assertEqual(
+            loaded[0]["field_sources"]["max_input_tokens"]["reference"],
+            detail_url,
+        )
+
     def test_registry_accepts_all_supported_generation_protocols(self):
         from api_protocols import SUPPORTED_GENERATION_PROTOCOLS
 
@@ -88,6 +244,172 @@ class ModelCapabilityStoreTests(unittest.TestCase):
                     validate_registry({"version": 1, "records": [record]}),
                     [record],
                 )
+
+    def test_supported_reasoning_mapping_requires_protocol_field_and_evidence(self):
+        expected_fields = {
+            "openai-compatible-chat": "reasoning_effort",
+            "openai-responses": "reasoning.effort",
+            "anthropic-messages": "output_config.effort",
+            "google-interactions": "generation_config.thinking_level",
+        }
+        for protocol, native_field in expected_fields.items():
+            record = _record(
+                protocol=protocol,
+                source_kind="official_docs",
+                source_reference="https://example.com/model-capabilities",
+                source_checked_at="2026-11-28",
+                reasoning={
+                    "status": "supported",
+                    "native_field": native_field,
+                    "intent_values": {
+                        "light": "low",
+                        "medium": "medium",
+                        "high": "high",
+                        "extra_high": (
+                            "xhigh"
+                            if protocol == "google-interactions"
+                            else "high"
+                        ),
+                    },
+                    "evidence_level": "documentation",
+                },
+            )
+            with self.subTest(protocol=protocol):
+                self.assertEqual(
+                    validate_registry({"version": 2, "records": [record]}),
+                    [record],
+                )
+
+    def test_reasoning_unknown_unsupported_and_invalid_claims_are_distinct(self):
+        unknown = {
+            **_record(),
+            "reasoning": unknown_reasoning_capability(),
+        }
+        unsupported = {
+            **_record(
+                source_kind="provider_docs",
+                source_reference="provider model documentation",
+                source_checked_at="2026-11-28",
+            ),
+            "reasoning": {
+                "status": "unsupported",
+                "native_field": "",
+                "intent_values": unknown_reasoning_capability()["intent_values"],
+                "evidence_level": "documentation",
+            },
+        }
+        self.assertEqual(
+            validate_registry({"version": 2, "records": [unknown]}),
+            [unknown],
+        )
+        self.assertEqual(
+            validate_registry({"version": 2, "records": [unsupported]}),
+            [unsupported],
+        )
+        invalid_claims = (
+            {
+                **_record(),
+                "reasoning": {
+                    **unknown_reasoning_capability(),
+                    "status": "unsupported",
+                },
+            },
+            {
+                **unsupported,
+                "reasoning": {
+                    **unsupported["reasoning"],
+                    "native_field": "reasoning.effort",
+                },
+            },
+            {
+                **unsupported,
+                "reasoning": {
+                    **unsupported["reasoning"],
+                    "status": "supported",
+                    "native_field": "reasoning.effort",
+                    "intent_values": {
+                        **unknown_reasoning_capability()["intent_values"],
+                        "high": "high",
+                    },
+                },
+            },
+            {
+                **unsupported,
+                "source_kind": "unknown",
+                "source_reference": "",
+                "source_checked_at": "",
+            },
+        )
+        for record in invalid_claims:
+            with self.subTest(record=record), self.assertRaises(
+                ModelCapabilityError
+            ):
+                validate_registry({"version": 2, "records": [record]})
+
+    def test_reasoning_mapping_rejects_non_native_and_sensitive_values(self):
+        record = _record(
+            source_kind="channel_docs",
+            source_reference="https://example.com/docs",
+            source_checked_at="2026-11-28",
+            reasoning={
+                "status": "supported",
+                "native_field": "reasoning_effort",
+                "intent_values": {
+                    "light": "low",
+                    "medium": "medium",
+                    "high": "sk-ABCDEFGHIJKLMNOPQ",
+                    "extra_high": None,
+                },
+                "evidence_level": "documentation",
+            },
+        )
+        with self.assertRaisesRegex(ModelCapabilityError, "value"):
+            validate_registry({"version": 2, "records": [record]})
+
+    def test_google_reasoning_mapping_rejects_invalid_native_level(self):
+        record = _record(
+            protocol="google-interactions",
+            source_kind="official_docs",
+            source_reference="https://example.com/google-model-capabilities",
+            source_checked_at="2026-11-28",
+            reasoning={
+                "status": "supported",
+                "native_field": "generation_config.thinking_level",
+                "intent_values": {
+                    "light": "low",
+                    "medium": "medium",
+                    "high": "high",
+                    "extra_high": "extra_high",
+                },
+                "evidence_level": "documentation",
+            },
+        )
+        with self.assertRaisesRegex(ModelCapabilityError, "invalid for Google"):
+            validate_registry({"version": 2, "records": [record]})
+
+    def test_google_reasoning_mapping_accepts_xhigh(self):
+        record = _record(
+            protocol="google-interactions",
+            source_kind="official_docs",
+            source_reference="https://example.com/google-model-capabilities",
+            source_checked_at="2026-11-28",
+            reasoning={
+                "status": "supported",
+                "native_field": "generation_config.thinking_level",
+                "intent_values": {
+                    "light": "low",
+                    "medium": "medium",
+                    "high": "high",
+                    "extra_high": "xhigh",
+                },
+                "evidence_level": "documentation",
+            },
+        )
+
+        self.assertEqual(
+            validate_registry({"version": 2, "records": [record]}),
+            [record],
+        )
 
     def test_registry_rejects_unknown_generation_protocol(self):
         with self.assertRaisesRegex(ModelCapabilityError, "protocol"):
@@ -162,6 +484,16 @@ class ModelCapabilityStoreTests(unittest.TestCase):
             path.write_text('{"version":1,"records":[]}', encoding="utf-8")
             before = path.read_bytes()
 
+            with (
+                patch(
+                    "model_capability_store.write_text_atomically",
+                    side_effect=OSError("synthetic write failure"),
+                ),
+                self.assertRaises(ModelCapabilityError),
+            ):
+                save_registry([_record()], path)
+
+            self.assertEqual(path.read_bytes(), before)
             with self.assertRaises(ModelCapabilityError):
                 save_registry([_record(), _record()], path)
 
@@ -200,6 +532,82 @@ class ModelCapabilityStoreTests(unittest.TestCase):
             changed.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
             changed.save(str(path))
             self.assertEqual(tokenizer_match_status(record), "mismatch")
+
+    def test_legacy_tokenizer_is_marked_unverified_on_v5_migration(self):
+        legacy_record = {
+            **_record(
+                tokenizer_path="C:/synthetic/tokenizer.json",
+                tokenizer_sha256="a" * 64,
+            ),
+            "reasoning": unknown_reasoning_capability(),
+            "official_model_id": "",
+            "field_sources": {
+                "tokenizer": None,
+                "context_window_tokens": None,
+                "max_output_tokens": None,
+                "max_input_tokens": None,
+            },
+            "max_input_tokens": None,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "model-capabilities.json"
+            path.write_text(
+                json.dumps({"version": 4, "records": [legacy_record]}),
+                encoding="utf-8",
+            )
+
+            save_registry(load_registry(path), path)
+            encoded = json.loads(path.read_text(encoding="utf-8"))
+            migrated = load_registry(path)[0]
+
+        self.assertEqual(encoded["version"], 5)
+        self.assertEqual(migrated["tokenizer_compatibility"], "legacy_unverified")
+        self.assertEqual(migrated["tokenizer_source_model_id"], "")
+        self.assertEqual(migrated["tokenizer_artifact_id"], "")
+
+    def test_approximate_tokenizer_requires_distinct_model_and_artifact(self):
+        record = {
+            **_record(
+                request_model_id="gemini-3.6-flash",
+                tokenizer_path="C:/synthetic/tokenizer.json",
+                tokenizer_sha256="a" * 64,
+            ),
+            "reasoning": unknown_reasoning_capability(),
+            "official_model_id": "gemini-3.6-flash",
+            "field_sources": {
+                "tokenizer": None,
+                "context_window_tokens": None,
+                "max_output_tokens": None,
+                "max_input_tokens": None,
+            },
+            "max_input_tokens": None,
+            "tokenizer_source_model_id": "gemini-3.5-flash",
+            "tokenizer_compatibility": "approximate",
+            "tokenizer_artifact_id": (
+                "google/gemma-4-E4B-it@4ecc2ba63bcac23ba4a767fc87025b1450f84c9c/"
+                "tokenizer.json#sha256=91d9cf86906f78e197021fda88214d448e5c120665d0243a8e776e046986c6bc"
+            ),
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "model-capabilities.json"
+            save_registry([record], path)
+            saved = load_registry(path)[0]
+
+        self.assertEqual(saved["tokenizer_compatibility"], "approximate")
+        self.assertEqual(saved["tokenizer_source_model_id"], "gemini-3.5-flash")
+        self.assertIn("sha256=", saved["tokenizer_artifact_id"])
+        with self.assertRaises(ModelCapabilityError):
+            validate_registry(
+                {
+                    "version": 5,
+                    "records": [
+                        {
+                            **record,
+                            "tokenizer_source_model_id": "gemini-3.6-flash",
+                        }
+                    ],
+                }
+            )
 
     def test_missing_tokenizer_reports_missing_without_echoing_path(self):
         record = _record(

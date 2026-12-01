@@ -20,7 +20,9 @@ from model_capability_store import (
     endpoint_fingerprint,
     find_capability,
     load_registry,
+    tokenizer_compatibility_status,
     tokenizer_match_status,
+    unknown_reasoning_capability,
 )
 
 
@@ -243,6 +245,50 @@ def load_api_profile_routes(path=None):
     }
 
 
+def load_api_profile_dedicated_model_routes(path=None):
+    """Load non-secret Gemini Decision and embedding route metadata."""
+    try:
+        profile_path = Path(path) if path is not None else default_profile_path()
+    except (OSError, TypeError, ValueError) as exc:
+        raise ValueError("API profile location is unavailable.") from exc
+
+    profile, failure = _read_profile(profile_path)
+    if failure is not None:
+        raise ValueError(failure.code)
+    validation_failure = _validated_profile(profile)
+    if validation_failure is not None:
+        raise ValueError(validation_failure.code)
+
+    google_api = "https://generativelanguage.googleapis.com"
+    routes = {}
+    decision = profile.get("decision")
+    if decision is not None:
+        routes["@decision"] = {
+            "route_id": "decision",
+            "provider_id": decision["provider"],
+            "base_url": google_api,
+            "model": decision["model"],
+            "protocol": decision["protocol"],
+            "model_origin_class": decision.get("model_origin_class", "unknown"),
+        }
+    embedding = profile.get("embedding")
+    if embedding is not None:
+        base_url = (
+            google_api
+            if embedding["protocol"] == "google-genai"
+            else embedding["base_url"]
+        )
+        routes["@embedding"] = {
+            "route_id": "embedding",
+            "provider_id": embedding["provider"],
+            "base_url": base_url,
+            "model": embedding["model"],
+            "protocol": embedding["protocol"],
+            "model_origin_class": embedding.get("model_origin_class", "unknown"),
+        }
+    return routes
+
+
 def load_api_profile_metadata_routes(path=None, *, verify_tokenizer=True):
     """Return active source-text routes with an exact registered capability."""
     if not isinstance(verify_tokenizer, bool):
@@ -286,13 +332,15 @@ def load_api_profile_metadata_routes(path=None, *, verify_tokenizer=True):
             provider_id,
             entry["model"],
             endpoint_sha256,
+            protocol,
         )
         if record is None or record["protocol"] != protocol:
             continue
         tokenizer_status = (
             tokenizer_match_status(record) if verify_tokenizer else "match"
         )
-        if tokenizer_status != "match":
+        compatibility = tokenizer_compatibility_status(record)
+        if tokenizer_status != "match" or compatibility != "exact":
             continue
         if (
             record["context_window_tokens"] is None
@@ -324,6 +372,13 @@ def load_api_profile_metadata_routes(path=None, *, verify_tokenizer=True):
                 ),
                 "tokenizer_path": record["tokenizer_path"],
                 "tokenizer_sha256": record["tokenizer_sha256"],
+                "tokenizer_source_model_id": record.get(
+                    "tokenizer_source_model_id", ""
+                ),
+                "tokenizer_compatibility": compatibility,
+                "tokenizer_artifact_id": record.get(
+                    "tokenizer_artifact_id", ""
+                ),
                 "context_window_tokens": record["context_window_tokens"],
                 "max_output_tokens": record["max_output_tokens"],
                 "capability_source_kind": record["source_kind"],
@@ -338,9 +393,15 @@ def load_api_profile_role_capability(
     *,
     role,
     verify_tokenizer=True,
+    allow_input_limit_only=False,
+    allow_approximate_tokenizer=False,
 ):
     """Resolve one assigned role's route and capability without secrets."""
-    if not isinstance(verify_tokenizer, bool):
+    if (
+        not isinstance(verify_tokenizer, bool)
+        or not isinstance(allow_input_limit_only, bool)
+        or not isinstance(allow_approximate_tokenizer, bool)
+    ):
         raise ValueError("API_DIAG_TOKENIZER_VALIDATION_INVALID")
     if not isinstance(role, str) or (
         role not in _CURRENT_ROLES
@@ -387,6 +448,7 @@ def load_api_profile_role_capability(
         provider_id,
         model_id,
         endpoint_sha256,
+        protocol,
     )
     if record is None:
         raise ValueError("API_DIAG_CAPABILITY_UNKNOWN")
@@ -404,9 +466,19 @@ def load_api_profile_role_capability(
                 "mismatch": "API_DIAG_TOKENIZER_MISMATCH",
             }.get(tokenizer_status, "API_DIAG_TOKENIZER_INVALID")
         )
+    tokenizer_compatibility = tokenizer_compatibility_status(record)
+    if tokenizer_compatibility == "approximate":
+        if not allow_approximate_tokenizer:
+            raise ValueError("API_DIAG_TOKENIZER_APPROXIMATE")
+    elif tokenizer_compatibility != "exact":
+        raise ValueError("API_DIAG_TOKENIZER_COMPATIBILITY_UNKNOWN")
     context_window_tokens = record["context_window_tokens"]
+    max_input_tokens = record.get("max_input_tokens")
     max_output_tokens = record["max_output_tokens"]
-    if context_window_tokens is None or max_output_tokens is None:
+    has_input_limit = context_window_tokens is not None or (
+        allow_input_limit_only and max_input_tokens is not None
+    )
+    if not has_input_limit or max_output_tokens is None:
         raise ValueError("API_DIAG_CAPABILITY_LIMITS_INCOMPLETE")
 
     record_digest = hashlib.sha256(
@@ -424,20 +496,31 @@ def load_api_profile_role_capability(
         "protocol": protocol,
         "tokenizer_path": record["tokenizer_path"],
         "tokenizer_sha256": record["tokenizer_sha256"],
+        "tokenizer_source_model_id": record["tokenizer_source_model_id"],
+        "tokenizer_compatibility": tokenizer_compatibility,
+        "tokenizer_artifact_id": record["tokenizer_artifact_id"],
         "context_window_tokens": context_window_tokens,
+        "max_input_tokens": max_input_tokens,
         "max_output_tokens": max_output_tokens,
         "source_kind": record["source_kind"],
         "capability_sha256": record_digest,
     }
 
 
-def load_api_profile_knowledge_capability(path=None, *, verify_tokenizer=True):
+def load_api_profile_knowledge_capability(
+    path=None,
+    *,
+    verify_tokenizer=True,
+    allow_approximate_tokenizer=False,
+):
     """Resolve the knowledge role, preserving its legacy proofread fallback."""
     try:
         return load_api_profile_role_capability(
             path,
             role="KNOWLEDGE_MODEL",
             verify_tokenizer=verify_tokenizer,
+            allow_input_limit_only=True,
+            allow_approximate_tokenizer=allow_approximate_tokenizer,
         )
     except ValueError as exc:
         code = str(exc)
@@ -555,6 +638,7 @@ def diagnose_api_pool(path=None):
     )
 
     unknown_origins = []
+    unknown_google_tiers = []
     incomplete_capabilities = []
     used_slots = set(assignments.values())
     if profile["fallback"]:
@@ -600,6 +684,7 @@ def diagnose_api_pool(path=None):
                 provider_id,
                 entry["model"],
                 endpoint_sha256,
+                entry.get("protocol", "openai-compatible-chat"),
             )
             if capability is None:
                 findings.append(
@@ -611,6 +696,9 @@ def diagnose_api_pool(path=None):
                 )
             else:
                 tokenizer_status = tokenizer_match_status(capability)
+                tokenizer_compatibility = tokenizer_compatibility_status(
+                    capability
+                )
                 context_tokens = (
                     capability["context_window_tokens"]
                     if capability["context_window_tokens"] is not None
@@ -626,6 +714,10 @@ def diagnose_api_pool(path=None):
                     if capability["tokenizer_path"]
                     else "unknown"
                 )
+                reasoning = capability.get(
+                    "reasoning",
+                    unknown_reasoning_capability(),
+                )
                 findings.append(
                     _diagnostic(
                         "API_DIAG_CAPABILITY_DECLARED",
@@ -633,7 +725,10 @@ def diagnose_api_pool(path=None):
                         f"登记声明 context={context_tokens}, "
                         f"output={output_tokens}, source="
                         f"{capability['source_kind']}（未认证）, "
-                        f"tokenizer={tokenizer_name}/{tokenizer_status}。",
+                        f"tokenizer={tokenizer_name}/{tokenizer_status}/"
+                        f"{tokenizer_compatibility}, "
+                        f"reasoning={reasoning['status']}, "
+                        f"evidence_claim={reasoning['evidence_level']}。",
                     )
                 )
                 if tokenizer_status == "mismatch":
@@ -652,8 +747,29 @@ def diagnose_api_pool(path=None):
                             "登记的 tokenizer 文件不可读或无效。",
                         )
                     )
+                if tokenizer_compatibility == "approximate":
+                    findings.append(
+                        _diagnostic(
+                            "API_DIAG_TOKENIZER_APPROXIMATE",
+                            f"{provider_id}/{_safe_field(entry['model'])}: "
+                            "tokenizer 来自近似型号；默认不用于知识预算，"
+                            "须在计划与抽取命令显式 opt-in。",
+                        )
+                    )
+                elif tokenizer_compatibility in {
+                    "unknown",
+                    "legacy_unverified",
+                }:
+                    findings.append(
+                        _diagnostic(
+                            "API_DIAG_TOKENIZER_COMPATIBILITY_UNKNOWN",
+                            f"{provider_id}/{_safe_field(entry['model'])}: "
+                            "tokenizer 文件与请求模型的适用关系未登记。",
+                        )
+                    )
                 if (
                     tokenizer_status != "match"
+                    or tokenizer_compatibility not in {"exact", "approximate"}
                     or capability["context_window_tokens"] is None
                     or capability["max_output_tokens"] is None
                 ):
@@ -671,6 +787,22 @@ def diagnose_api_pool(path=None):
         else:
             endpoint = "Google GenAI"
             http_note = ""
+        google_details = ""
+        if embedding["protocol"] == "google-genai":
+            google_data_tier = embedding.get("google_data_tier", "unknown")
+            if google_data_tier == "unknown":
+                unknown_google_tiers.append("Embedding")
+            dimensions = embedding.get("output_dimensionality")
+            dimension_label = (
+                "API 默认"
+                if dimensions is None
+                else str(dimensions)
+            )
+            google_details = (
+                f"; Google 数据层级声明(未远端核验)="
+                f"{google_data_tier}; "
+                f"output_dimensionality={dimension_label}"
+            )
         findings.append(
             _diagnostic(
                 "API_DIAG_EMBEDDING",
@@ -678,7 +810,8 @@ def diagnose_api_pool(path=None):
                 f"protocol={embedding['protocol']}; endpoint={endpoint}; "
                 f"grant="
                 f"{','.join(embedding['grants'])}; 来源声明="
-                f"{embedding.get('model_origin_class', 'unknown')}{http_note}。",
+                f"{embedding.get('model_origin_class', 'unknown')}"
+                f"{google_details}{http_note}。",
             )
         )
         if embedding.get("model_origin_class", "unknown") == "unknown":
@@ -686,13 +819,18 @@ def diagnose_api_pool(path=None):
 
     if version >= 7 and profile["decision"] is not None:
         decision = profile["decision"]
+        google_data_tier = decision.get("google_data_tier", "unknown")
+        if google_data_tier == "unknown":
+            unknown_google_tiers.append("Decision")
         findings.append(
             _diagnostic(
                 "API_DIAG_DECISION",
                 f"Decision: {decision['provider']}/{_safe_field(decision['model'])}; "
                 f"protocol={decision['protocol']}; "
                 f"grant={','.join(decision['grants'])}; "
-                f"来源声明={decision.get('model_origin_class', 'unknown')}。",
+                f"来源声明={decision.get('model_origin_class', 'unknown')}; "
+                "Google 数据层级声明(未远端核验)="
+                f"{google_data_tier}。",
             )
         )
         if decision.get("model_origin_class", "unknown") == "unknown":
@@ -717,6 +855,14 @@ def diagnose_api_pool(path=None):
             _diagnostic(
                 "API_DIAG_ORIGIN_UNKNOWN",
                 "部分 Provider 来源声明为 unknown；高暴露请求仍按现有门禁拒绝。",
+            )
+        )
+    if unknown_google_tiers:
+        findings.append(
+            _diagnostic(
+                "API_DIAG_GOOGLE_TIER_UNKNOWN",
+                "Google 数据层级仍为 unknown："
+                f"{', '.join(unknown_google_tiers)}；对应真实请求会被运行时授权预检拒绝。",
             )
         )
     if incomplete_capabilities:

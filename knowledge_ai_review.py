@@ -5,11 +5,11 @@ import re
 import unicodedata
 
 from knowledge_batching import SourceParagraph
+from knowledge_contracts import MAX_KNOWLEDGE_EVIDENCE_PER_ITEM
 
 
 _DECISIONS = frozenset({"approved", "rejected", "escalated"})
 _MAX_CANDIDATES = 50_000
-_MAX_EVIDENCE_PER_DECISION = 50
 _MAX_RATIONALE_CHARS = 4096
 _CANDIDATE_ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 
@@ -141,7 +141,7 @@ def build_knowledge_review_candidates(
             or not isinstance(category, str)
             or category not in {"summary", "worldbuilding", "narrative_voice"}
             or not isinstance(references, list)
-            or len(references) > _MAX_EVIDENCE_PER_DECISION
+            or len(references) > MAX_KNOWLEDGE_EVIDENCE_PER_ITEM
         ):
             raise ValueError("Knowledge provenance has malformed claim evidence.")
         seen_claim_ids.add(claim_id)
@@ -322,7 +322,7 @@ def validate_knowledge_review_decisions(
             or not isinstance(decision, str)
             or decision not in _DECISIONS
             or not isinstance(evidence_ids, list)
-            or len(evidence_ids) > _MAX_EVIDENCE_PER_DECISION
+            or len(evidence_ids) > MAX_KNOWLEDGE_EVIDENCE_PER_ITEM
             or any(
                 not isinstance(source_id, str)
                 or source_id not in allowed_by_candidate[candidate_id]

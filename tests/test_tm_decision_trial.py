@@ -115,6 +115,7 @@ def _promoted_rerank(query, candidates, **kwargs):
             ],
             "decision_order": [1, 0],
             "provider_input_tokens": 88,
+            "provider_cached_input_tokens": 41,
             "choice_experiment": {
                 "status": "promoted",
                 "order": [1, 0],
@@ -525,6 +526,11 @@ class TranslationMemoryDecisionTrialTests(unittest.TestCase):
             3.0,
         )
         self.assertEqual(result["records"][0]["provider_input_tokens"], 88)
+        self.assertEqual(result["schema"], "translatorai.tm-decision-gold.v6")
+        self.assertEqual(
+            result["records"][0]["provider_cached_input_tokens"],
+            41,
+        )
         self.assertEqual(result["records"][0]["reported_cost"], None)
         for text in (
             raw["records"][0]["query"],
@@ -538,6 +544,60 @@ class TranslationMemoryDecisionTrialTests(unittest.TestCase):
         )
         self.assertNotIn(raw["records"][0]["query"], manifest)
         self.assertEqual(list(self.output.glob("*.intent.json")), [])
+
+    def test_resumes_legacy_checkpoint_and_emits_v6_with_unknown_cached_usage(self):
+        trial = _trial(
+            _raw_dataset("development", "dev-q-legacy-checkpoint"),
+            "development",
+        )
+        result_path = self._execute(trial, "a" * 64, _promoted_rerank)
+        checkpoint_path = next(self.output.glob("*.checkpoint.json"))
+        checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+        checkpoint["schema"] = "translatorai.tm-decision-trial-checkpoint.v3"
+        checkpoint["record"].pop("provider_cached_input_tokens")
+        checkpoint_path.write_text(json.dumps(checkpoint), encoding="utf-8")
+        dataset = json.loads(result_path.read_text(encoding="utf-8"))
+        dataset["records"][0]["provider_cached_input_tokens"] = None
+        result_path.write_text(json.dumps(dataset), encoding="utf-8")
+
+        with patch(
+            "tm_decision_trial._active_decision_binding",
+            side_effect=AssertionError("completed legacy checkpoint must resume"),
+        ):
+            resumed_path = execute_trial(
+                trial,
+                "a" * 64,
+                self.output,
+                rerank=Mock(side_effect=AssertionError("must not resend")),
+            )
+
+        resumed = json.loads(resumed_path.read_text(encoding="utf-8"))
+        self.assertEqual(resumed["schema"], "translatorai.tm-decision-gold.v6")
+        self.assertIsNone(
+            resumed["records"][0]["provider_cached_input_tokens"]
+        )
+
+    def test_invalid_cached_token_observation_is_recorded_as_unknown(self):
+        trial = _trial(
+            _raw_dataset("development", "dev-q-cached-invalid"),
+            "development",
+        )
+        source = trial["records"][0]
+        for invalid in (True, 89):
+            observations = []
+            _promoted_rerank(
+                source["query"],
+                source["candidates"],
+                observation_callback=observations.append,
+            )
+            observations[0]["provider_cached_input_tokens"] = invalid
+            with self.subTest(value=invalid):
+                record = _record_from_observation(
+                    trial,
+                    source,
+                    observations[0],
+                )
+                self.assertIsNone(record["provider_cached_input_tokens"])
 
     def test_rejects_noul_confidence_mismatch_in_observations_and_checkpoints(self):
         trial = _trial(_raw_dataset("development", "dev-q-contract"), "development")
@@ -708,7 +768,7 @@ class TranslationMemoryDecisionTrialTests(unittest.TestCase):
         )
         self.assertEqual(resolution, "recorded_as_request_error")
         result = json.loads(
-            (self.output / "tm-decision-gold-v5.json").read_text(encoding="utf-8")
+            (self.output / "tm-decision-gold-v6.json").read_text(encoding="utf-8")
         )
         self.assertEqual(result["records"][0]["decision_status"], "request_error")
         with patch(
@@ -888,7 +948,7 @@ class TranslationMemoryDecisionTrialTests(unittest.TestCase):
 
     def test_existing_unowned_result_is_preserved_before_profile_access(self):
         trial = _trial(_raw_dataset("development", "dev-q-1"), "development")
-        target = self.output / "tm-decision-gold-v5.json"
+        target = self.output / "tm-decision-gold-v6.json"
         original = b'"user-owned result"\n'
         target.write_bytes(original)
         with patch(
@@ -907,6 +967,18 @@ class TranslationMemoryDecisionTrialTests(unittest.TestCase):
                 )
         load_binding.assert_not_called()
         self.assertEqual(target.read_bytes(), original)
+
+    def test_legacy_v5_dataset_is_preserved_when_v6_is_written(self):
+        trial = _trial(_raw_dataset("development", "dev-q-1"), "development")
+        legacy_target = self.output / "tm-decision-gold-v5.json"
+        original = b'{"schema":"translatorai.tm-decision-gold.v5"}\n'
+        legacy_target.write_bytes(original)
+
+        result_path = self._execute(trial, "5" * 64, _promoted_rerank)
+
+        self.assertEqual(result_path.name, "tm-decision-gold-v6.json")
+        self.assertTrue(result_path.is_file())
+        self.assertEqual(legacy_target.read_bytes(), original)
 
     def test_failed_development_freeze_does_not_leave_a_freeze_marker(self):
         trial = _trial(_raw_dataset("development", "dev-q-1"), "development")

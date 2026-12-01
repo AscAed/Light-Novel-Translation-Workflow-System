@@ -91,6 +91,7 @@ class ApiProtocolClient:
             "max_tokens",
             "response_format",
             "response_schema",
+            "native_reasoning_effort",
         }
         unknown = set(kwargs) - request_keys
         if unknown:
@@ -105,6 +106,7 @@ class ApiProtocolClient:
                 max_tokens=kwargs.get("max_tokens"),
                 response_format=kwargs.get("response_format"),
                 response_schema=kwargs.get("response_schema"),
+                native_reasoning_effort=kwargs.get("native_reasoning_effort"),
             )
             endpoint = generation_endpoint(self.base_url, self.protocol)
             headers = protocol_headers(self.protocol, self.api_key)

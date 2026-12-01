@@ -16,6 +16,7 @@ from embedding_provider import (
     _gemini_embedding_content,
     _validated_vector,
     embedding_identity_for_vector,
+    is_valid_gemini_embedding_dimensionality,
     is_compatible_embedding,
     validate_gemini_embedding_2_input_tokens,
     validate_embedding_request,
@@ -250,7 +251,9 @@ def load_batch_state(state_path):
         )
         or (
             state.get("output_dimensionality") is not None
-            and state["output_dimensionality"] not in {768, 1536, 3072}
+            and not is_valid_gemini_embedding_dimensionality(
+                state["output_dimensionality"]
+            )
         )
         or (
             state.get("status") in {"candidate_ready", "completed"}

@@ -13,6 +13,11 @@ from utils import parse_api_timeout, require_provider_data_authorized
 GEMINI_EMBEDDING_MODEL = "gemini-embedding-2"
 GEMINI_EMBEDDING_TASK = "gemini-embedding-2-search-v1"
 GEMINI_EMBEDDING_MAX_INPUT_TOKENS = 8192
+GEMINI_EMBEDDING_MIN_OUTPUT_DIMENSIONALITY = 128
+GEMINI_EMBEDDING_MAX_OUTPUT_DIMENSIONALITY = 3072
+GEMINI_EMBEDDING_RECOMMENDED_OUTPUT_DIMENSIONALITIES = frozenset(
+    {768, 1536, 3072}
+)
 _IDENTITY_V1_FIELDS = {
     "schema_version",
     "provider",
@@ -24,6 +29,16 @@ _IDENTITY_V1_FIELDS = {
 _IDENTITY_V2_FIELDS = _IDENTITY_V1_FIELDS | {"endpoint_sha256"}
 _PROVIDER_ID = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
 _GOOGLE_DATA_TIERS = {"paid", "free_approved", "unknown"}
+
+
+def is_valid_gemini_embedding_dimensionality(value) -> bool:
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and GEMINI_EMBEDDING_MIN_OUTPUT_DIMENSIONALITY
+        <= value
+        <= GEMINI_EMBEDDING_MAX_OUTPUT_DIMENSIONALITY
+    )
 
 
 def _validated_vector(values) -> list[float]:
@@ -155,10 +170,8 @@ def _active_embedding_config() -> dict:
             optional_output_dimensionality
             and "output_dimensionality" in config
             and config["output_dimensionality"] is not None
-            and (
-                isinstance(config["output_dimensionality"], bool)
-                or not isinstance(config["output_dimensionality"], int)
-                or config["output_dimensionality"] not in {768, 1536, 3072}
+            and not is_valid_gemini_embedding_dimensionality(
+                config["output_dimensionality"]
             )
         )
         or (
@@ -568,7 +581,13 @@ def _gemini_embedding_content(text: str, input_role: str) -> dict:
     }
 
 
-def validate_gemini_embedding_2_input_tokens(client, contents) -> None:
+class GeminiEmbeddingTokenPreflightError(RuntimeError):
+    def __init__(self, message, *, status_code=None):
+        self.status_code = status_code
+        super().__init__(message)
+
+
+def validate_gemini_embedding_2_input_tokens(client, contents) -> int:
     """Reject inputs that may be silently truncated by the Developer API."""
     if not isinstance(contents, list) or not contents:
         raise ValueError("Gemini Embedding 2 token preflight input is invalid.")
@@ -585,10 +604,34 @@ def validate_gemini_embedding_2_input_tokens(client, contents) -> None:
                 model=GEMINI_EMBEDDING_MODEL,
                 contents=batch,
             )
-        except Exception:
-            raise RuntimeError(
+        except Exception as exc:
+            status_code = getattr(exc, "status_code", None)
+            if (
+                isinstance(status_code, bool)
+                or not isinstance(status_code, int)
+                or not 100 <= status_code <= 599
+            ):
+                status_code = getattr(
+                    getattr(exc, "response", None),
+                    "status_code",
+                    None,
+                )
+            if (
+                isinstance(status_code, bool)
+                or not isinstance(status_code, int)
+                or not 100 <= status_code <= 599
+            ):
+                status_code = getattr(exc, "code", None)
+            if (
+                isinstance(status_code, bool)
+                or not isinstance(status_code, int)
+                or not 100 <= status_code <= 599
+            ):
+                status_code = None
+            raise GeminiEmbeddingTokenPreflightError(
                 "Gemini Embedding 2 token preflight failed; no embedding "
-                "request was sent."
+                "request was sent.",
+                status_code=status_code,
             ) from None
         token_count = _field(response, "total_tokens")
         if (
@@ -600,7 +643,7 @@ def validate_gemini_embedding_2_input_tokens(client, contents) -> None:
                 "Gemini Embedding 2 token preflight returned an invalid count."
             )
         if token_count <= GEMINI_EMBEDDING_MAX_INPUT_TOKENS:
-            return
+            return token_count
         if len(batch) == 1:
             raise RuntimeError(
                 "Gemini Embedding 2 input exceeds the 8192-token limit."
@@ -608,8 +651,9 @@ def validate_gemini_embedding_2_input_tokens(client, contents) -> None:
         midpoint = len(batch) // 2
         validate_batch(batch[:midpoint])
         validate_batch(batch[midpoint:])
+        return token_count
 
-    validate_batch(contents)
+    return validate_batch(contents)
 
 
 def _gemini_embed_options(config: dict, sdk_types) -> dict:

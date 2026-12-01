@@ -54,6 +54,7 @@ from openai import (
 )
 from rag_engine import RAGEngine
 from source_manifest import (
+    latest_raw_parent_for_normalized,
     load_manifest,
     verify_current_normalized_source,
     verify_current_normalized_source_metadata,
@@ -144,11 +145,17 @@ def _default_ai_edition_config(workspace_dir: str) -> dict:
         source_input_file = episode.get("ai_relative_path")
         source_sha256 = episode.get("output_sha256")
         source_version_id = episode.get("ai_edition_version_id")
+        normalized_source_version_id = episode.get("source_version_id")
+        raw_source_version_id = episode.get("raw_source_version_id")
+        raw_source_sha256 = episode.get("raw_source_sha256")
         if (
             not isinstance(raw_file, str)
             or not isinstance(source_input_file, str)
             or not isinstance(source_sha256, str)
             or not isinstance(source_version_id, str)
+            or not isinstance(normalized_source_version_id, str)
+            or not isinstance(raw_source_version_id, str)
+            or not isinstance(raw_source_sha256, str)
         ):
             raise ValueError("AI edition index is missing an archived source version.")
         seen_ids.add(episode_id)
@@ -163,6 +170,9 @@ def _default_ai_edition_config(workspace_dir: str) -> dict:
                 ),
                 "tm_key": f"source-edition:{work_id}:{episode_id}",
                 "source_version_id": source_version_id,
+                "normalized_source_version_id": normalized_source_version_id,
+                "raw_source_version_id": raw_source_version_id,
+                "raw_source_sha256": raw_source_sha256,
                 "chapter_position": position,
             }
         )
@@ -467,6 +477,12 @@ class Config:
     MAX_JITTER = 5
     DEFAULT_API_TIMEOUT = 10.0
     API_TIMEOUT = DEFAULT_API_TIMEOUT
+    DEFAULT_KNOWLEDGE_EXTRACTION_API_TIMEOUT = 120.0
+    KNOWLEDGE_EXTRACTION_API_TIMEOUT = DEFAULT_KNOWLEDGE_EXTRACTION_API_TIMEOUT
+    DEFAULT_KNOWLEDGE_SYNTHESIS_RETRY_API_TIMEOUT = 600.0
+    KNOWLEDGE_SYNTHESIS_RETRY_API_TIMEOUT = (
+        DEFAULT_KNOWLEDGE_SYNTHESIS_RETRY_API_TIMEOUT
+    )
     GEMINI_FALLBACK_ENABLED = False
     PROVIDER_DATA_POLICY = {}
     SAFE_MODE = False
@@ -584,6 +600,18 @@ class Config:
                     setattr(cls, config_name, os.environ[config_name])
             cls.API_TIMEOUT = parse_api_timeout(
                 os.environ.get("API_TIMEOUT", cls.DEFAULT_API_TIMEOUT)
+            )
+            cls.KNOWLEDGE_EXTRACTION_API_TIMEOUT = parse_api_timeout(
+                os.environ.get(
+                    "KNOWLEDGE_EXTRACTION_API_TIMEOUT",
+                    cls.DEFAULT_KNOWLEDGE_EXTRACTION_API_TIMEOUT,
+                )
+            )
+            cls.KNOWLEDGE_SYNTHESIS_RETRY_API_TIMEOUT = parse_api_timeout(
+                os.environ.get(
+                    "KNOWLEDGE_SYNTHESIS_RETRY_API_TIMEOUT",
+                    cls.DEFAULT_KNOWLEDGE_SYNTHESIS_RETRY_API_TIMEOUT,
+                )
             )
             cls.PROVIDER_DATA_POLICY = parse_provider_data_policy(
                 os.environ.get("PROVIDER_DATA_POLICY", {})
@@ -805,6 +833,24 @@ class Config:
                 cfg_data.get("API_TIMEOUT", cls.DEFAULT_API_TIMEOUT),
             )
         )
+        cls.KNOWLEDGE_EXTRACTION_API_TIMEOUT = parse_api_timeout(
+            os.environ.get(
+                "KNOWLEDGE_EXTRACTION_API_TIMEOUT",
+                cfg_data.get(
+                    "KNOWLEDGE_EXTRACTION_API_TIMEOUT",
+                    cls.DEFAULT_KNOWLEDGE_EXTRACTION_API_TIMEOUT,
+                ),
+            )
+        )
+        cls.KNOWLEDGE_SYNTHESIS_RETRY_API_TIMEOUT = parse_api_timeout(
+            os.environ.get(
+                "KNOWLEDGE_SYNTHESIS_RETRY_API_TIMEOUT",
+                cfg_data.get(
+                    "KNOWLEDGE_SYNTHESIS_RETRY_API_TIMEOUT",
+                    cls.DEFAULT_KNOWLEDGE_SYNTHESIS_RETRY_API_TIMEOUT,
+                ),
+            )
+        )
         cls.PROVIDER_DATA_POLICY = parse_provider_data_policy(
             os.environ.get("PROVIDER_DATA_POLICY", cfg_data.get("PROVIDER_DATA_POLICY", {}))
         )
@@ -851,6 +897,8 @@ class ChapterSpec:
     source_sha256: Optional[str] = None
     raw_source_sha256: Optional[str] = None
     source_edition_sha256: Optional[str] = None
+    normalized_source_version_id: Optional[str] = None
+    raw_source_version_id: Optional[str] = None
 
 
 def get_chapter_specs(
@@ -894,13 +942,16 @@ def get_chapter_specs(
                 "source_sha256",
                 "raw_source_sha256",
                 "source_edition_sha256",
+                "normalized_source_version_id",
+                "raw_source_version_id",
             }
         ):
             raise ValueError(
                 f"CHAPTER_MAP entry {index} must contain exactly "
                 "raw_file, translation_file, and tm_key, with optional "
                 "source_version_id, chapter_position, source_input_file, "
-                "source_sha256, raw_source_sha256, and source_edition_sha256."
+                "source_sha256, raw_source_sha256, source_edition_sha256, "
+                "normalized_source_version_id, and raw_source_version_id."
             )
         raw_file = item["raw_file"]
         translation_file = item["translation_file"]
@@ -910,6 +961,10 @@ def get_chapter_specs(
         source_input_file = item.get("source_input_file")
         source_sha256 = item.get("source_sha256")
         raw_source_sha256 = item.get("raw_source_sha256")
+        normalized_source_version_id = item.get(
+            "normalized_source_version_id"
+        )
+        raw_source_version_id = item.get("raw_source_version_id")
         source_edition_sha256 = item.get(
             "source_edition_sha256",
             source_sha256,
@@ -1002,11 +1057,65 @@ def get_chapter_specs(
             if raw_source_sha256 is not None and (
                 not isinstance(raw_source_sha256, str)
                 or not re.fullmatch(r"[0-9a-f]{64}", raw_source_sha256)
-                or source_artifact["content_sha256"] != raw_source_sha256
+            ):
+                raise ValueError(
+                    f"CHAPTER_MAP entry {index} has an invalid raw source hash."
+                )
+            if normalized_source_version_id is not None:
+                if (
+                    not isinstance(normalized_source_version_id, str)
+                    or not normalized_source_version_id
+                    or normalized_source_version_id.strip()
+                    != normalized_source_version_id
+                ):
+                    raise ValueError(
+                        f"CHAPTER_MAP entry {index} has an invalid normalized "
+                        "source version ID."
+                    )
+                normalized_artifact = verify_current_normalized_source_metadata(
+                    source_manifest,
+                    normalized_source_version_id,
+                )
+                normalized_raw_parent = latest_raw_parent_for_normalized(
+                    source_manifest,
+                    normalized_artifact,
+                )
+                if (
+                    raw_source_version_id is not None
+                    and normalized_raw_parent["version_id"]
+                    != raw_source_version_id
+                ):
+                    raise ValueError(
+                        f"CHAPTER_MAP entry {index} normalized source does not "
+                        "match its raw source version."
+                    )
+            if raw_source_version_id is not None and (
+                not isinstance(raw_source_version_id, str)
+                or not raw_source_version_id
+                or raw_source_version_id.strip() != raw_source_version_id
+            ):
+                raise ValueError(
+                    f"CHAPTER_MAP entry {index} has an invalid raw source version ID."
+                )
+            edition_raw_parent = latest_raw_parent_for_normalized(
+                source_manifest,
+                source_artifact,
+            )
+            if (
+                raw_source_version_id is not None
+                and edition_raw_parent["version_id"] != raw_source_version_id
+            ):
+                raise ValueError(
+                    f"CHAPTER_MAP entry {index} AI edition does not match its "
+                    "raw source version."
+                )
+            if (
+                raw_source_sha256 is not None
+                and edition_raw_parent["content_sha256"] != raw_source_sha256
             ):
                 raise ValueError(
                     f"CHAPTER_MAP entry {index} raw source hash does not match "
-                    "its archived source version."
+                    "its raw source version."
                 )
             read_verified_ai_edition_bytes(
                 source_input_root,
@@ -1029,7 +1138,10 @@ def get_chapter_specs(
             not isinstance(raw_source_sha256, str)
             or not re.fullmatch(r"[0-9a-f]{64}", raw_source_sha256)
             or source_version_id is None
-            or source_artifact["content_sha256"] != raw_source_sha256
+            or (
+                source_input_file is None
+                and source_artifact["content_sha256"] != raw_source_sha256
+            )
         ):
             raise ValueError(
                 f"CHAPTER_MAP entry {index} raw source hash does not match "
@@ -1070,11 +1182,15 @@ def get_chapter_specs(
                 source_input_file,
                 source_sha256,
                 raw_source_sha256 or (
-                    source_artifact["content_sha256"]
+                    edition_raw_parent["content_sha256"]
+                    if source_input_file is not None
+                    else source_artifact["content_sha256"]
                     if source_artifact is not None
                     else None
                 ),
                 source_edition_sha256 if source_input_file is not None else None,
+                normalized_source_version_id,
+                raw_source_version_id,
             )
         )
     return specs
@@ -1713,6 +1829,7 @@ def get_openai_client(
     data_categories=None,
     model_id: Optional[str] = None,
     max_retries: Optional[int] = None,
+    api_timeout: Optional[float] = None,
     allow_insecure_http: bool = False,
     protocol: str = DEFAULT_GENERATION_PROTOCOL,
 ):
@@ -1726,16 +1843,21 @@ def get_openai_client(
         model_id=model_id,
         allow_insecure_http=allow_insecure_http,
     )
+    request_timeout = (
+        Config.API_TIMEOUT
+        if api_timeout is None
+        else parse_api_timeout(api_timeout)
+    )
     if protocol != DEFAULT_GENERATION_PROTOCOL:
         return ApiProtocolClient(
             base_url=resolved_base_url,
             api_key=resolved_api_key,
             protocol=protocol,
-            timeout=Config.API_TIMEOUT,
+            timeout=request_timeout,
             max_retries=max_retries,
         )
     http_client = DefaultAsyncHttpxClient(
-        timeout=Config.API_TIMEOUT,
+        timeout=request_timeout,
         follow_redirects=False,
     )
     client_options = {}
@@ -1744,7 +1866,7 @@ def get_openai_client(
     return AsyncOpenAI(
         api_key=resolved_api_key,
         base_url=resolved_base_url,
-        timeout=Config.API_TIMEOUT,
+        timeout=request_timeout,
         http_client=http_client,
         **client_options,
     )
@@ -1760,7 +1882,8 @@ class UnifiedAgent:
                  agent_dir: Optional[str] = None,
                  include_dirs: Optional[List[str]] = None,
                  data_categories: Optional[List[str]] = None,
-                 allow_fallback: bool = True):
+                 allow_fallback: bool = True,
+                 reasoning_role: Optional[str] = None):
         if not isinstance(allow_fallback, bool):
             raise ValueError("allow_fallback must be a boolean.")
         self.model_name = model_name
@@ -1771,6 +1894,7 @@ class UnifiedAgent:
         self.top_p = top_p
         self.data_categories = data_categories
         self.allow_fallback = allow_fallback
+        self.reasoning_role = reasoning_role
 
     async def _call_primary(
         self,
@@ -1783,7 +1907,7 @@ class UnifiedAgent:
     ) -> Any:
         route = route or get_primary_provider_route(self.model_name)
         request_model = route.request_model or model_name or self.model_name
-        validate_provider_request_route(
+        resolved_base_url = validate_provider_request_route(
             route.base_url,
             provider_id=route.provider_id,
             data_categories=self.data_categories,
@@ -1823,6 +1947,15 @@ class UnifiedAgent:
             and self.response_schema is not None
         ):
             response_options["response_schema"] = self.response_schema
+        from api_pool_runtime import build_runtime_reasoning_request_options
+
+        response_options.update(build_runtime_reasoning_request_options(
+            role=self.reasoning_role,
+            provider_id=route.provider_id,
+            request_model=request_model,
+            endpoint=resolved_base_url,
+            protocol=route.protocol,
+        ))
         response = await client.chat.completions.create(
             model=request_model,
             messages=messages,
@@ -2298,7 +2431,7 @@ class TranslationPipeline:
                 stream.read(16 * 1024 + 1).decode("utf-8"),
                 object_pairs_hook=self._decision_intent_json_object,
             )
-        expected_fields = {
+        legacy_fields = {
             "schema_version",
             "run_id",
             "episode_sha256",
@@ -2310,6 +2443,15 @@ class TranslationPipeline:
             "latency_ms",
             "provider_input_tokens",
         }
+        schema_version = (
+            payload.get("schema_version") if isinstance(payload, dict) else None
+        )
+        if schema_version == 1:
+            expected_fields = legacy_fields
+        elif schema_version == 2:
+            expected_fields = legacy_fields | {"provider_cached_input_tokens"}
+        else:
+            expected_fields = None
         candidate_count = (
             payload.get("candidate_count") if isinstance(payload, dict) else None
         )
@@ -2325,14 +2467,20 @@ class TranslationPipeline:
             if isinstance(payload, dict)
             else None
         )
+        cached_input_tokens = (
+            payload.get("provider_cached_input_tokens")
+            if isinstance(payload, dict)
+            else None
+        )
         episode_digest = hashlib.sha256(
             spec.tm_key.encode("utf-8")
         ).hexdigest()
         if (
             not isinstance(payload, dict)
-            or set(payload) != expected_fields
             or type(payload.get("schema_version")) is not int
-            or payload.get("schema_version") != 1
+            or schema_version not in (1, 2)
+            or expected_fields is None
+            or set(payload) != expected_fields
             or payload.get("run_id") != Config.TRANSLATION_RUN_ID
             or payload.get("episode_sha256") != episode_digest
             or payload.get("request_sha256") != request_sha256
@@ -2349,6 +2497,7 @@ class TranslationPipeline:
                     promoted_index,
                     latency_ms,
                     input_tokens,
+                    cached_input_tokens,
                 )
             ):
                 raise ValueError("Unknown Decision intent contains an outcome.")
@@ -2395,6 +2544,19 @@ class TranslationPipeline:
                     or not isinstance(input_tokens, int)
                     or input_tokens < 0
                     or input_tokens > (2**63 - 1)
+                )
+            )
+            or (
+                cached_input_tokens is not None
+                and (
+                    isinstance(cached_input_tokens, bool)
+                    or not isinstance(cached_input_tokens, int)
+                    or cached_input_tokens < 0
+                    or cached_input_tokens > (2**63 - 1)
+                    or (
+                        input_tokens is not None
+                        and cached_input_tokens > input_tokens
+                    )
                 )
             )
         ):
@@ -2477,7 +2639,7 @@ class TranslationPipeline:
             ):
                 raise ValueError("Decision request intent input is invalid.")
             payload = {
-                "schema_version": 1,
+                "schema_version": 2,
                 "run_id": Config.TRANSLATION_RUN_ID,
                 "episode_sha256": episode_digest,
                 "request_sha256": request_sha256,
@@ -2487,6 +2649,7 @@ class TranslationPipeline:
                 "promoted_index": None,
                 "latency_ms": None,
                 "provider_input_tokens": None,
+                "provider_cached_input_tokens": None,
             }
             created = True
             try:
@@ -2530,6 +2693,7 @@ class TranslationPipeline:
                 "candidate_scores",
                 "decision_order",
                 "provider_input_tokens",
+                "provider_cached_input_tokens",
                 "choice_experiment",
                 "score_experiment",
                 "request_sha256",
@@ -2571,6 +2735,7 @@ class TranslationPipeline:
             raise ValueError("Decision request outcome is invalid.")
         latency_ms = event.get("latency_ms")
         input_tokens = event.get("provider_input_tokens")
+        cached_input_tokens = event.get("provider_cached_input_tokens")
         try:
             latency_value = float(latency_ms)
         except (OverflowError, TypeError, ValueError) as error:
@@ -2589,10 +2754,24 @@ class TranslationPipeline:
                     or input_tokens > (2**63 - 1)
                 )
             )
+            or (
+                cached_input_tokens is not None
+                and (
+                    isinstance(cached_input_tokens, bool)
+                    or not isinstance(cached_input_tokens, int)
+                    or cached_input_tokens < 0
+                    or cached_input_tokens > (2**63 - 1)
+                    or (
+                        input_tokens is not None
+                        and cached_input_tokens > input_tokens
+                    )
+                )
+            )
         ):
             raise ValueError("Decision request metrics are invalid.")
         completed = {
             **existing,
+            "schema_version": 2,
             "status": "completed",
             "decision_status": decision_status,
             "promoted_index": (
@@ -2602,9 +2781,18 @@ class TranslationPipeline:
             ),
             "latency_ms": latency_value,
             "provider_input_tokens": input_tokens,
+            "provider_cached_input_tokens": cached_input_tokens,
         }
         if existing["status"] == "completed":
-            if existing != completed:
+            expected_existing = completed
+            if existing["schema_version"] == 1:
+                expected_existing = {
+                    key: value
+                    for key, value in completed.items()
+                    if key != "provider_cached_input_tokens"
+                }
+                expected_existing["schema_version"] = 1
+            if existing != expected_existing:
                 raise ValueError("Decision request outcome conflicts with intent.")
             return None
         if existing["status"] != "sent_unknown":
@@ -2627,6 +2815,7 @@ class TranslationPipeline:
         status = observation.get("decision_status")
         latency_ms = observation.get("latency_ms")
         input_tokens = observation.get("provider_input_tokens")
+        cached_input_tokens = observation.get("provider_cached_input_tokens")
         latency_value = None
         if latency_ms is not None:
             if isinstance(latency_ms, bool) or not isinstance(
@@ -2664,6 +2853,7 @@ class TranslationPipeline:
                     and status in {"reused", "prior_request_unknown"}
                     and latency_ms is None
                     and input_tokens is None
+                    and cached_input_tokens is None
                 )
             )
             or (
@@ -2673,6 +2863,19 @@ class TranslationPipeline:
                     or not isinstance(input_tokens, int)
                     or input_tokens < 0
                     or input_tokens > (2**63 - 1)
+                )
+            )
+            or (
+                cached_input_tokens is not None
+                and (
+                    isinstance(cached_input_tokens, bool)
+                    or not isinstance(cached_input_tokens, int)
+                    or cached_input_tokens < 0
+                    or cached_input_tokens > (2**63 - 1)
+                    or (
+                        input_tokens is not None
+                        and cached_input_tokens > input_tokens
+                    )
                 )
             )
         ):
@@ -2713,6 +2916,7 @@ class TranslationPipeline:
                 "decision_status": status,
                 "latency_ms": latency_value,
                 "provider_input_tokens": input_tokens,
+                "provider_cached_input_tokens": cached_input_tokens,
             }
         )
 
@@ -3148,6 +3352,11 @@ class TranslationPipeline:
             response_schema=annotator_schema,
             static_context=static_context,
             data_categories=FULL_TRANSLATION_CATEGORIES,
+            reasoning_role=(
+                "ANNOTATION_MODEL"
+                if Config.ANNOTATION_MODEL
+                else "PROOFREAD_MODEL"
+            ),
             **Config.PROOFREADER_PARAMS
         )
         
@@ -3215,6 +3424,7 @@ class TranslationPipeline:
             response_schema=translator_schema,
             static_context=static_context,
             data_categories=FULL_TRANSLATION_CATEGORIES,
+            reasoning_role="INITIAL_MODEL",
             **Config.TRANSLATOR_PARAMS
         )
         res = await translator.call(prompt)
@@ -3302,6 +3512,11 @@ class TranslationPipeline:
                 static_context=static_context,
                 data_categories=FULL_TRANSLATION_CATEGORIES,
                 allow_fallback=not use_complex_route,
+                reasoning_role=(
+                    "COMPLEX_PROOFREAD_MODEL"
+                    if use_complex_route
+                    else "PROOFREAD_MODEL"
+                ),
                 **Config.PROOFREADER_PARAMS,
             )
             
@@ -3493,6 +3708,11 @@ class TranslationPipeline:
                     response_schema=translator_schema,
                     static_context=static_context,
                     data_categories=FULL_TRANSLATION_CATEGORIES,
+                    reasoning_role=(
+                        "REFLECTION_MODEL"
+                        if Config.REFLECTION_MODEL
+                        else "INITIAL_MODEL"
+                    ),
                     **Config.TRANSLATOR_PARAMS,
                 )
                 reflection_attempt = self._begin_stage_attempt(
@@ -3576,6 +3796,7 @@ class TranslationPipeline:
             response_schema=polish_schema,
             static_context=static_context,
             data_categories=FULL_TRANSLATION_CATEGORIES,
+            reasoning_role="STYLE_MODEL",
             **Config.POLISHER_PARAMS,
         )
         require_aligned_paragraphs(raw_paras, corrected_list, "Proofreading")

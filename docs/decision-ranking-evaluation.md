@@ -1,13 +1,32 @@
 # Gemini Decision 排序评测
 
+## 2026-11-28 官方契约与项目集成复核
+
+- `已核对` Google 当前 Decisions API reference 仍将 API 标为 Beta，调用路径为 `/v1beta/decisions`。共享输入上的 Noul、Choice、Score 问题各自独立评估，不互相读取；1–1,000 问题上限和最多 256K-token 输入上下文是服务契约，不是本项目的候选数或正文授权目标。
+- `已核对` 官方指南建议窄化每项问题，只发送完成判断所需字段；Choice 即使没有适用选项也会返回某个最高概率选项，因此应提供显式 catch-all/范围检查；Score 返回概率加权期望值，不能只读期望分而忽略各等级概率。当前公开示例的 usage 只列 `total_input_tokens` / `total_output_tokens`，没有列出 `total_cached_tokens` 或项目可设置的 cache binding；Google pricing page 标明 Decision 1 不支持 context caching 或 Batch API。兼容端点额外返回同名字段时仅按未验证的兼容性遥测处理。多项 typed question 共用一个 query 请求，是本项目已用的请求合并能力；跨 query 共享输入仍会改变判断隔离和失败恢复边界，不能仅凭模型 forward pass 或问题数上限推断可安全合并。[Decisions API guide](https://ai.google.dev/gemini-api/docs/decisions-api)、[Gemini API pricing](https://ai.google.dev/gemini-api/docs/pricing)
+- `已实现` 本项目已将这些结构用于 D1：生产 Noul 对每个 reviewed-TM 候选分别核验相关性和译文忠实度；最多 8 个候选、最多 16 个 Noul 问题。受控 trial 才增加 `none_usable` Choice 与五档 Score，三种输出共用一个请求；译文风险 shadow 是独立的三项 Noul 旁路。
+- `决策` 保持 8 候选上限与按 query 请求边界，不因服务端问题/上下文上限扩大输入或增加跨 query 共享 payload；Decisions API 当前没有 context caching 或 Batch API。reference 当前说明 Decisions API 可接受多模态输入，但本项目 adapter 和数据流程仍仅支持文本；不把 API 模态能力视为已有项目资产、授权或实现。现有 Noul 是唯一生产 Decision 排序策略；Choice/Score 和 shadow 风险分流继续留在试验/旁路，直到对应用途的独立标签、授权、development/held-out 门槛和预算验收完成。
+- `边界` 本次仅对照官方 API 资料和本地代码/测试；未访问真实 Google endpoint、账号、项目内容或账单，也没有代码运行时行为变化。
+
+## 2026-11-28 Gemini Decision 1 cached-token trial v6
+
+- `已实现` reviewed-run 的 RAG Noul observation 在兼容 endpoint 返回同名额外字段时，将可选 `total_cached_tokens` 作为未验证的兼容性遥测写入 `provider_cached_input_tokens`，并与输入总 token 数一起写入 request intent v2 和章节 stage report。intent v1 仍可读取；缺失或不一致数值按未知处理。
+- `已实现` controlled trial 新写 `translatorai.tm-decision-gold.v6` 到 `tm-decision-gold-v6.json`；evaluator 同时接受 v5 与 v6。v5 字段与报告 schema v3–v6 保持原样；v6 按人工评分/章节分组 sidecar 组合输出报告 v7–v10，并新增 cached-token 汇总。
+- `兼容` 新 checkpoint / intent 使用 schema v4；仍读取旧 v3 checkpoint / intent，并将旧 checkpoint 缺失的 cached-token 规范化为 `null`。旧 `tm-decision-gold-v5.json` 不读取、不覆盖、不删除；v6 使用新的 gold 文件名，恢复状态仍使用既有 `.d1-trial-v5-*` 命名空间以接续 v3 记录。
+- `契约` v6 每条记录必须含 `provider_cached_input_tokens`，值为 `null` 或非负整数；若 `provider_input_tokens` 也存在，cached 数不得大于 input 数。未请求记录不得带该兼容字段。报告只累计收到的数值、观测条数和完整性，不推算费用或缓存命中率；它不是 Google 已验证的公开 usage 字段。
+- `已验证` evaluator/trial 定向 62 项通过；Windows 整仓单测 1,539 项运行、9 项能力跳过、0 失败；mock E2E 7 项通过、0 失败。
+- `边界` telemetry 不代表项目可控制 server-side cache，不影响 Decision 排名、请求数或 fallback；目前没有真实服务端缓存用量、账单或质量收益数据。
+- `待办` G3 真实比较仍需获准样本、接收用途授权、独立标签/仲裁、预算及预先定义的 held-out 门槛。
+- `模板` 发起 D1/Embedding 2 联合质量试验前，使用[Gemini 质量评测预登记模板](templates/gemini-quality-preregistration.md)记录授权、split、人工标签、模型/策略冻结、验收门槛、预算和配对译文盲评是否适用。空白项表示尚未满足，不代表系统可自行放行。
+
 ## 状态
 
-- `已实现` 本地离线评测器读取 `translatorai.tm-decision-gold.v5`，并列比较 cosine、Noul、Choice 和有序 Score rubric；可接受单 split 或合并 split 数据，支持先评 development、之后再采集 held-out。每次只报告一个 split，默认仅报告 `development`，须显式选择 `held_out` 才会输出留出指标。可选的 Noul 门槛重放只接受 development。
+- `已实现` 本地离线评测器读取 `translatorai.tm-decision-gold.v5` 与 v6，并列比较 cosine、Noul、Choice 和有序 Score rubric；底层评测函数可接受单 split 或合并 split 数据。Decision evaluator CLI 与 D1/Embedding 联合评测 CLI 要求当前输入文件只含被选 split，默认仅报告 `development`，须显式选择 `held_out` 才会输出留出指标。可选的 Noul 门槛重放只接受 development。
 - `已实现` `scripts/label_tm_decision.py` 是 Windows 本地盲标入口：读取仓库外 worksheet，在终端随机排列候选展示，同时采集 relevance、translation-faithfulness 二元判断和 0–4 人工复用分；成功时生成既有 trial input v2 和独立 `translatorai.tm-decision-human-score-labels.v1` sidecar。两份输出共享 worksheet-bound 审核回执。工具不访问 API profile/凭据、不联网、不调用模型。
 - `已实现` `scripts/run_tm_decision_trial.py` 提供 Windows 本地受控采集入口：默认只校验输入，不读 profile/凭据；显式 `--send` 并再次输入 `SEND` 后才按已保存 D1 binding 发请求。输出不保存 query、原文、译文或 Key。
 - `已实现` 受控采集在 Noul 问题外增加一个闭集 Choice 问题和逐候选 Score rubric；三类问题共用每个 query 的一次 Decisions API 请求。Choice 与 Score 仅写入试验评测，不改变生产 RAG 排序。
-- `已实现` 提供可选 `--human-score-labels` 直接校准 D1 五档 Score：逐 split 核验数据集/索引/rubric、query 与候选覆盖、二元标签一致性及 0–4 整数范围；基础报告 schema 为 v3，带评分 sidecar 时为 v4。
-- `已实现` 两个 evaluator 支持仓库外 `--query-groups` sidecar，对 paired top-1 质量变化和已观测延迟生成可复现的章节 cluster-bootstrap 95% 区间。D1 报告 schema 为 v5/v6，Embedding 报告 schema 为 v3；留空 sidecar 保持原报告 schema。区间不改变排序或通过门槛。
+- `已实现` 提供可选 `--human-score-labels` 直接校准 D1 五档 Score：逐 split 核验数据集/索引/rubric、query 与候选覆盖、二元标签一致性及 0–4 整数范围；v5 基础报告 schema 为 v3，带评分 sidecar 时为 v4。
+- `已实现` 两个 evaluator 支持仓库外 `--query-groups` sidecar，对 paired top-1 质量变化和已观测延迟生成可复现的章节 cluster-bootstrap 95% 区间。v5 D1 报告 schema 为 v5/v6，Embedding 报告 schema 为 v3；带 cached-token 的 v6 D1 报告 schema 为 v7–v10。留空 sidecar 保持各自基础报告 schema。区间不改变排序或通过门槛。
 - `已实现` `scripts/compare_tm_decision_labels.py` 对同一 worksheet 的两份独立 0–4 sidecar 报告 relevant、translation-faithful、usable 的观察一致率与 Cohen κ，以及 0–4 评分观察一致率、相差不超过一级比例与二次加权 κ；严格拒绝 reviewer 声明相同、worksheet/protocol/split/实验不匹配或 query/candidate 覆盖不一致。只读取无原文/译文的评分 sidecar，并只输出匿名聚合值。
 - `已实现` Decision SDK 响应若带非 unspecified `prompt_feedback.block_reason`，或 HTTP 400 SDK 异常（当前 Decisions SDK 的 `status_code`/`body`，以及兼容错误的 `code`/`details`）中结构化 `error.code` 精确匹配 `safety`、`prohibited_content`、`blocklist`、`image_safety`、`content_blocked`，adapter 将此次已发送请求记录为固定状态 `prompt_blocked`，不保留原始原因、代码或消息；未知 400 仍为 `request_error`。Noul、Choice、Score 均无有效结果并回退 cosine；不会自动重试、改写 prompt 或切换服务商。Google 的 [Decisions API guide](https://ai.google.dev/gemini-api/docs/decisions-api)说明被拦截的输入会以 HTTP 400 拒绝；响应和异常形态目前只做了合成 SDK 测试，真实 Decision endpoint 行为仍未验证。
 - `未验证` 当前仓库没有经人工审核的 Decision 金标排序集；本工具的合成单测不是项目质量证据，回执中的审核者是未认证声明。
@@ -29,7 +48,7 @@ G2 用于回答：在同一组查询和候选上，当前 cosine、现有 Noul �
 - D1 的双审核者工具能比较标签一致性，但 receipt 中 reviewer 身份只是未认证声明。agreement 高不代表标签正确；低一致性时须由数据所有者安排分歧仲裁，不能把标签均值或单人标注当作 gold truth。
 - `latency_ms` 是一次 `decisions.create` 调用的 SDK 计时，不含 client 构造和 callback；当前每条 query 最多只有一个请求样本。p50/p95 在样本少或没有重复请求时仅为观测摘要，不代表稳定尾延迟。尚未测冷启动/热身、并发吞吐、限流/超时负载或整段 RAG/pipeline 耗时。
 - 采集器记录 SDK 输入 token，但 `reported_cost` 初始为 `null`，不会读取账户账单或从 token 推算费用；成本完整性必须由数据所有者用账单/控制台数据补齐。没有账单时不能声称成本已评估。
-- 本地 freeze artifact 绑定 development 输入与结果，但命令行无法阻止操作者重复查看 held-out、反复运行 held-out 或另建结果目录。实验治理仍依赖外部访问控制、预先登记的模型/策略/门槛和一次性 held-out 操作记录。
+- D1 trial 的本地 freeze artifact 绑定 development 输入与结果，但该独立 evaluator 仍不能阻止操作者直接访问 held-out。D1/Embedding 联合评测 CLI 新增 split-only 输入、development 冻结及 held-out 排他结果 artifact，同一 dataset ID/状态目录不能重复执行；这只是防误操作，不阻止用户查看/复制输入或聚合结果、删除状态目录，也不认证操作者、授权或数值门槛。实验治理仍依赖外部访问控制与预登记记录。
 
 后续质量结论至少要报告每个 split 的 query/章节数、候选数、三类标签分布、标签分歧与仲裁、Noul/Choice/Score 相对 cosine 的 paired 变化及章节区间、fallback/失败数、请求数、p50/p95、token 覆盖率和真实账单覆盖率。任何阈值都应先在 development 固定，再用于 held-out；held-out 结果不足或区间跨越预设门槛时，保留现行 cosine/Noul 策略，不启用 Choice/Score。
 
@@ -43,6 +62,45 @@ G2 用于回答：在同一组查询和候选上，当前 cosine、现有 Noul �
 4. 报告配对质量差、严重错误/有害退化、审核覆盖率、章节区间、额外 Provider 请求、p50/p95 与真实账单覆盖率。原文和译文留在获准的本机材料中，评测工件仅保存不透明 ID 和标签。
 
 要分别判断 Embedding 与 D1 的作用，扩展为四组候选对照：当前 Embedding + cosine、候选 Embedding + cosine、当前 Embedding + D1、候选 Embedding + D1。若样本量不支持四组，则先只测同一检索候选池下的 cosine 与 D1，不能把检索召回收益归因给 D1。无获准样本、独立标注、仲裁、接收端授权和预设门槛时，不生成或外发真实试译，也不改变生产策略。
+
+## 2026-11-28 Embedding 2 与 Decision 1 联合评测
+
+本地联合 evaluator `scripts/evaluate_tm_model_ablation.py` 消费一份现有 Embedding gold 与分别基于 baseline/candidate 排名采集的两份 D1 gold；不读取正文、不联网，也不调用模型：
+
+```powershell
+.\.venv\Scripts\python.exe scripts\evaluate_tm_model_ablation.py `
+  C:\private\d1\embedding-gold.json `
+  C:\private\d1\baseline-decision-gold-v6.json `
+  C:\private\d1\candidate-decision-gold-v6.json `
+  --query-groups C:\private\d1\query-groups.json
+```
+
+三个 gold 必须属于同一 dataset；Embedding index ID 必须分别匹配 D1 gold 的 `cosine_index_id`；两份 D1 gold 必须使用完全相同的 Decision model、policy 与阈值。对每条被比较 query，D1 `cosine_order` 和 candidate IDs 必须与对应 Embedding 的实际排名完全相符，人工标签也必须一致。排名至少含两个候选的 query 必须同时有两份 D1 capture；少于两个候选时按运行时行为视为未调用并保留 cosine。任何不匹配均拒绝整份评测。CLI/TUI 要求三份 gold 与可选 group sidecar 都只含当前选择的一个 split，因此 development 阶段不会读取 held-out 标签。
+
+报告分别比较两种向量索引上的 cosine、Noul、Choice、Score，计算 relevance、faithfulness、usable 的 top-1、Hit Rate@k、MRR@k，以及 Embedding 主效应、各索引下的 D1 增益和两者交互差值。它同时汇总每侧 D1 请求/状态、input/cached token、已提供的账单金额和 Embedding+D1 配对耗时；缺失费用不推算。CLI/TUI 提供三个操作：只看 development；重新计算并展示 development 报告后，输入 `FREEZE DEVELOPMENT` 创建冻结；以及冻结后输入 `RUN HELD_OUT ONCE` 运行并登记 held-out。
+
+Freeze/held-out 命令示例要求 development 与 held-out 各自使用 split-only 文件。状态目录须预先存在、位于仓库外且不是链接；每个 dataset ID / 实验使用独立目录：
+
+```powershell
+.\.venv\Scripts\python.exe scripts\evaluate_tm_model_ablation.py `
+  C:\private\d1\embedding-development.json `
+  C:\private\d1\baseline-development.json `
+  C:\private\d1\candidate-development.json `
+  --split development `
+  --state-directory C:\private\d1\ablation-state `
+  --freeze-development
+
+.\.venv\Scripts\python.exe scripts\evaluate_tm_model_ablation.py `
+  C:\private\d1\embedding-held-out.json `
+  C:\private\d1\baseline-held-out.json `
+  C:\private\d1\candidate-held-out.json `
+  --split held_out `
+  --state-directory C:\private\d1\ablation-state
+```
+
+Development freeze 文件绑定三份输入原始字节 SHA-256、可选分组 sidecar SHA-256、实验身份（模型、两个 Embedding index、D1 policies 与阈值）、development 聚合报告 SHA-256、bootstrap 配置和匿名 query ID 哈希。held-out 必须与冻结身份及分组策略一致，且 query ID 不得与 development 重叠。成功时会在状态目录排他创建含聚合报告和输入摘要的 `*.held-out-result.json`；同一 dataset ID / 状态目录不能覆盖或再次评估。异常或进程中断时不得删除冻结/结果文件来重试；先检查状态目录和原始报告。
+
+这是本地防误操作与审计记录，不是安全边界：它不能阻止操作者直接查看/复制 held-out 文件或结果、删除整个状态目录，亦不能认证操作者身份、独立 reviewer、预登记数值门槛、数据用途授权、Google 接收方授权或真实账单。结果 artifact 不含 query/candidate/group ID，但有聚合指标和实验 ID。另需遵守[质量评测预登记](templates/gemini-quality-preregistration.md)；该工具不能批准生产切换或证明真实译文质量。
 
 ## Decision 多问题与跨 query 批处理边界
 
@@ -75,7 +133,7 @@ G2 用于回答：在同一组查询和候选上，当前 cosine、现有 Noul �
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\evaluate_tm_decision.py `
-  C:\private\d1\results\tm-decision-gold-v5.json `
+  C:\private\d1\results\tm-decision-gold-v6.json `
   --query-groups C:\private\d1\development-query-groups.json `
   --bootstrap-resamples 2000 `
   --bootstrap-seed 0
@@ -117,13 +175,13 @@ trial 输出使用 `translatorai.tm-decision-trial-input.v2`；评分输出使�
 
 ## 人工评分评估
 
-先按普通流程生成 D1 gold v5。将本地人工评分 sidecar 与其对应 split 的 gold 一起交给 evaluator：
+先按普通流程生成 D1 gold v6。v5 文件仍可交给 evaluator，但不会包含 cached-token 汇总。将本地人工评分 sidecar 与其对应 split 的 gold 一起交给 evaluator：
 
-统一 CLI 的“评估 Gemini Decision 排序”动作会询问可选的仓库外人工评分和匿名章节分组 sidecar 路径。无 sidecar 时输出基础报告 v3；只附人工评分为 v4，只附章节分组为 v5，两者都有为 v6。
+统一 CLI 的“评估 Gemini Decision 排序”动作会询问可选的仓库外人工评分和匿名章节分组 sidecar 路径。对 v5 输入，无 sidecar 时输出报告 v3；只附人工评分为 v4，只附章节分组为 v5，两者都有为 v6。对 v6 输入，对应输出版本为 v7、v8、v9、v10。
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\evaluate_tm_decision.py `
-  C:\private\d1\results\tm-decision-gold-v5.json `
+  C:\private\d1\results\tm-decision-gold-v6.json `
   --human-score-labels C:\private\d1\development-human-scores.json
 ```
 
@@ -131,7 +189,7 @@ trial 输出使用 `translatorai.tm-decision-trial-input.v2`；评分输出使�
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\evaluate_tm_decision.py `
-  C:\private\d1\results\tm-decision-gold-v5.json `
+  C:\private\d1\results\tm-decision-gold-v6.json `
   --split held_out `
   --human-score-labels C:\private\d1\held-out-human-scores.json
 ```
@@ -144,7 +202,7 @@ validator 严格检查 sidecar schema、data set/index/score policy、split、wo
 - `binary_usable_threshold_3_agreement_rate` 报告人工 0–4 评分 `>= 3` 与现有 `relevant && translation_faithful` 标签的一致率和计数。分歧是诊断数据，不由 validator 擅自改标签或丢弃评分。
 - `score_calibration` 报告 Decision Score 的期望分 MAE、最高概率等级准确率、相差不超过一级的准确率、五分类 Brier 分数、预测/人工等级直方图及有效候选数。
 - 所有报告的 `requests` 都包含 `mean_latency_ms`、`p50_latency_ms`、`p95_latency_ms` 和 `latency_observation_count`。分位数使用非空样本的线性插值，位置为 `(n - 1) * fraction`；没有有效观测时均值和分位数为 `null`、计数为 0。
-- 不带人工评分 sidecar 时不输出 `human_reusability`。无 query-group sidecar 时报告为 `translatorai.tm-decision-report.v3` 或 v4；有 query-group sidecar 时为 v5 或 v6，并附加章节 cluster-bootstrap 指标。输入仍为 `translatorai.tm-decision-gold.v5`，既有排序和计算路径不变。所有报告仍仅含聚合值和实验标识，不含 query/candidate/group ID。
+- 不带人工评分 sidecar 时不输出 `human_reusability`。v5 输入报告为 `translatorai.tm-decision-report.v3` 到 v6；v6 输入分别为 v7 到 v10。v6 的 cached-token 汇总只含 token 总数、观测条数和完整性；排序与既有计算路径不变。所有报告仍仅含聚合值和实验标识，不含 query/candidate/group ID。
 
 生成后先按普通 trial dry-run 检查数据契约，再由数据所有者完成样本接收方、数据类别授权与预算确认；人工标签工具不会代表数据所有者授权，也不会触发真实请求：
 
@@ -173,18 +231,18 @@ validator 严格检查 sidecar schema、data set/index/score policy、split、wo
 .\.venv\Scripts\python.exe scripts\run_tm_decision_trial.py C:\private\d1\development.json C:\private\d1\results --split development --send
 ```
 
-每个 query 发送前会原子写入不含文本的 `sent_unknown` intent；收到唯一观测后写入 v3 checkpoint 并更新 `tm-decision-gold-v5.json`。v5 checkpoint、manifest、freeze 和输出文件使用独立命名空间，既有 v4 结果不读取或覆盖。输出只保留匿名 ID、排序、数值分数、人工标签和遥测。API key、query、原文、译文、prompt、模型自由文本回答和异常文本不写入评测产物。Choice 或 Score 缺失/无效时仍保存有效的 Noul 结果，并分别将实验结果标记为无效；若请求完成状态不明，intent 会阻止自动重发。
+每个 query 发送前会原子写入不含文本的 `sent_unknown` intent；新观测写入 v4 checkpoint 并更新 `tm-decision-gold-v6.json`。v3 checkpoint / intent 仍可恢复，旧记录缺少的 cached-token 以 `null` 写入 v6。checkpoint、manifest、freeze 继续使用既有 `.d1-trial-v5-*` 状态命名空间；已有 `tm-decision-gold-v5.json` 不会被读取或覆盖。输出只保留匿名 ID、排序、数值分数、人工标签和遥测。API key、query、原文、译文、prompt、模型自由文本回答和异常文本不写入评测产物。Choice 或 Score 缺失/无效时仍保存有效的 Noul 结果，并分别将实验结果标记为无效；若请求完成状态不明，intent 会阻止自动重发。
 
 同一输出目录由一个 OS 文件锁串行保护。若目标结果文件不是由该试验 checkpoint 生成，或与现有 checkpoint 不一致，采集会在读取 profile/凭据或发请求前停止，不覆盖该文件。每次请求后均可从 checkpoint 恢复并重建聚合文件。
 
 所有 development query 均完成后，先用只含 development 记录的结果评估已冻结候选，再冻结结果；门槛复核只使用 development。冻结绑定数据集、cosine index、标注 protocol、完整输入摘要和 development 结果摘要。随后提交从未用于 development 的 held-out 文件；该文件一经首次请求即绑定输入字节摘要，只能针对同一文件恢复：
 
 ```powershell
-.\.venv\Scripts\python.exe scripts\evaluate_tm_decision.py C:\private\d1\results\tm-decision-gold-v5.json
-.\.venv\Scripts\python.exe scripts\evaluate_tm_decision.py C:\private\d1\results\tm-decision-gold-v5.json --dev-policy 0.8:0.15
+.\.venv\Scripts\python.exe scripts\evaluate_tm_decision.py C:\private\d1\results\tm-decision-gold-v6.json
+.\.venv\Scripts\python.exe scripts\evaluate_tm_decision.py C:\private\d1\results\tm-decision-gold-v6.json --dev-policy 0.8:0.15
 .\.venv\Scripts\python.exe scripts\run_tm_decision_trial.py C:\private\d1\development.json C:\private\d1\results --split development --freeze-development
 .\.venv\Scripts\python.exe scripts\run_tm_decision_trial.py C:\private\d1\held-out.json C:\private\d1\results --split held_out --send
-.\.venv\Scripts\python.exe scripts\evaluate_tm_decision.py C:\private\d1\results\tm-decision-gold-v5.json --split held_out
+.\.venv\Scripts\python.exe scripts\evaluate_tm_decision.py C:\private\d1\results\tm-decision-gold-v6.json --split held_out
 ```
 
 对于 `sent_unknown`，先从 provider 控制台/请求记录确认是否收到请求。只有确认未收到后才可输入 `CONFIRM NOT SENT` 并执行 `--resolve-unknown QUERY_ID --resolution confirmed_not_sent`；否则可用 `--resolution record_as_error` 明确将该 query 固定记录为 fallback 错误且不重发。`--resolution` 与 `--resolve-unknown` 必须成对提供；不完整组合会在读取评测输入前拒绝，不能与 `--send` 或 freeze 操作混用。命令会要求与操作相符的精确确认短语。每个 run 使用 Windows/OS 文件锁；并发 run 会失败关闭。不要把评测输入、结果或含正文的标签材料加入 Git。
@@ -214,9 +272,10 @@ validator 严格检查 sidecar schema、data set/index/score policy、split、wo
 | `request_count` | 该查询实际发出的 Decisions API 请求数，当前 adapter 每次最多 1 次；Noul、Choice 和 Score 共用该请求，因此只能为 0 或 1。 |
 | `latency_ms` | Decisions API 调用总耗时，有限非负数或 `null`。 |
 | `provider_input_tokens` | SDK 响应报告的 `usage.total_input_tokens`，为非负整数或 `null`。缺失、异常或请求失败时记为 `null`；它不是账单金额。 |
+| `provider_cached_input_tokens` | 仅 v6 记录要求此字段；为 `null` 或非负整数，若 input 数也存在则不得大于它。v5 不含此字段。它只记录兼容响应可能附带的未验证额外字段，不表示公开 usage 契约、cache hit 或账单折扣。 |
 | `reported_cost` | `null` 或外部账单/控制台记录的 `{ "amount": 非负数, "currency": "USD" }`。币种为三位大写代码，不做汇率换算；不会从 token 数推算或替代实际费用。 |
 
-所有对象字段必须精确匹配 schema。`request_count=0` 时 Decision、Choice 和 Score status 必须为 `not_requested` 且不得附带响应或请求遥测；无效或失败响应不得附带对应协议的分数/排序。不得添加原文、译文、提示词、模型响应、Key、endpoint、自由文本理由或任何未声明字段。评测数据应留在本机；真实样本不得写入仓库或测试 fixture。一个 query ID 不能同时出现在两个 split。
+所有对象字段必须精确匹配 schema。v5 使用上表除 `provider_cached_input_tokens` 外的字段；v6 要求表中所有字段。`request_count=0` 时 Decision、Choice 和 Score status 必须为 `not_requested` 且不得附带响应或请求遥测；无效或失败响应不得附带对应协议的分数/排序。不得添加原文、译文、提示词、模型响应、Key、endpoint、自由文本理由或任何未声明字段。评测数据应留在本机；真实样本不得写入仓库或测试 fixture。一个 query ID 不能同时出现在两个 split。
 
 当前 Score 试验固定使用五档 rubric，API 允许的其他档数不会自动改变本项目策略：
 
@@ -230,15 +289,15 @@ validator 严格检查 sidecar schema、data set/index/score policy、split、wo
 
 每个候选使用一个 `score` 问题。无效的 legend、概率、加权分或字段会使整组 Score 排名无效；有效的 Noul 与 Choice 观测仍保留。Score 等级 3/4 概率和是当前项目对二元 usable 人工标签的试验映射，不是生产路由规则。
 
-`gemini_decision.rerank_translation_memory` 接受可选 `observation_callback`；RAG 的 `query_translation_memory` 也允许调用方按单次查询传入该 callback，便于闭包关联本机的不透明 query ID。事件只含请求数、SDK 调用耗时、SDK 返回的 `usage.total_input_tokens`、状态、与 adapter 输入候选顺序一一对应的数值分数及候选索引排序，不含 query、来源、译文、异常文字或凭据。用量缺失或格式异常时记为 `null`，不影响排名和 cosine fallback。若响应提供非 unspecified block reason，或 API 以 HTTP 400 返回已知结构化拦截代码，callback 仅收到 `prompt_blocked` 固定状态，不收到 reason/code/message；一般请求错误仍为 `request_error`。Noul、Choice 与 Score 都不产生有效结果，已发送请求按 cosine fallback；实现不重试、不改写 prompt、不换 provider。调用方可用本机 candidate ID 按列表位置映射分数，并将索引排序映射成 evaluator 的 candidate ID 排序。耗时从 SDK `decisions.create` 调用前开始，到返回/抛错后结束，不含 client 构造及 callback 自身。callback 抛错会被 RAG 既有错误边界捕获并保留 cosine 顺序；数据收集器应在失败时明确报告缺失记录，不能把缺失当作模型回退结果。
+`gemini_decision.rerank_translation_memory` 接受可选 `observation_callback`；RAG 的 `query_translation_memory` 也允许调用方按单次查询传入该 callback，便于闭包关联本机的不透明 query ID。事件只含请求数、SDK 调用耗时、SDK 返回的 `usage.total_input_tokens`、兼容 endpoint 可能附带的未验证 `usage.total_cached_tokens`、状态、与 adapter 输入候选顺序一一对应的数值分数及候选索引排序，不含 query、来源、译文、异常文字或凭据。cached-token 缺失、格式异常或超过同时报告的输入总 token 数时记为 `null`，不影响排名和 cosine fallback。该额外字段进入生产 observation/request intent 与 v6 trial record，仅供兼容性诊断；v5 输入仍兼容但不含该字段。若响应提供非 unspecified block reason，或 API 以 HTTP 400 返回已知结构化拦截代码，callback 仅收到 `prompt_blocked` 固定状态，不收到 reason/code/message；一般请求错误仍为 `request_error`。Noul、Choice 与 Score 都不产生有效结果，已发送请求按 cosine fallback；实现不重试、不改写 prompt、不换 provider。调用方可用本机 candidate ID 按列表位置映射分数，并将索引排序映射成 evaluator 的 candidate ID 排序。耗时从 SDK `decisions.create` 调用前开始，到返回/抛错后结束，不含 client 构造及 callback 自身。callback 抛错会被 RAG 既有错误边界捕获并保留 cosine 顺序；数据收集器应在失败时明确报告缺失记录，不能把缺失当作模型回退结果。
 
 示例只含合成 ID：
 
 ```json
 {
-  "schema": "translatorai.tm-decision-gold.v5",
+  "schema": "translatorai.tm-decision-gold.v6",
   "experiment": {
-    "dataset_id": "tm-gold-v5",
+    "dataset_id": "tm-gold-v6",
     "decision_model_id": "gemini-decision-1",
     "decision_policy_id": "noul-rel-fidelity-0.8-0.15-v1",
     "choice_policy_id": "choice-noul-gated-0.8-0.15-v1",
@@ -295,6 +354,7 @@ validator 严格检查 sidecar schema、data set/index/score policy、split、wo
       "request_count": 1,
       "latency_ms": 125.0,
       "provider_input_tokens": 84,
+      "provider_cached_input_tokens": 16,
       "reported_cost": {"amount": 0.001, "currency": "USD"}
     },
     {
@@ -344,6 +404,7 @@ validator 严格检查 sidecar schema、data set/index/score policy、split、wo
       "request_count": 1,
       "latency_ms": 118.0,
       "provider_input_tokens": null,
+      "provider_cached_input_tokens": null,
       "reported_cost": {"amount": 0.001, "currency": "USD"}
     }
   ]
@@ -358,7 +419,7 @@ validator 严格检查 sidecar schema、data set/index/score policy、split、wo
 - 每种标签均对 cosine、Noul decision、Choice 与 Score 计算 top-1 accuracy、Hit Rate@1/3/5/8 和 MRR@1/3/5/8。MRR 分母包含该 split 的全部 query；没有命中时记为 0。
 - Score 将 rubric 等级 3/4 概率之和作为“可复用”概率，与人工 usable 标签计算候选级 Brier 分数，并报告有效候选观测数；该等级映射是当前试验定义，不能直接当作线上阈值。
 - 有益提升指 Decision 改变 top-1 且从不可复用候选改为可复用候选；有害提升反之。`harmful_rate_of_changed_top1` 的分母是所有 top-1 发生变化的 query；两边都不可复用的调序不计有益或有害。
-- Noul、Choice 与 Score 的 ranking 分别和 cosine 比较；Choice 的 `no_usable_candidate` 是空排序，会作为未命中参与排名指标。一次请求同时承载三类问题，`request_count` 不会因 Choice/Score 增加。各自无排序时回退 cosine。延迟只对提供了数值的已请求 query 求平均，并报告 observation count。`provider_input_token_total` 只累计 SDK 实际返回的 token 数，同时报告观测条数和完整性；它不表示费用，也不用于补齐 `reported_cost`。
+- Noul、Choice 与 Score 的 ranking 分别和 cosine 比较；Choice 的 `no_usable_candidate` 是空排序，会作为未命中参与排名指标。一次请求同时承载三类问题，`request_count` 不会因 Choice/Score 增加。各自无排序时回退 cosine。延迟只对提供了数值的已请求 query 求平均，并报告 observation count。`provider_input_token_total` 只累计 SDK 实际返回的 token 数，同时报告观测条数和完整性；它不表示费用，也不用于补齐 `reported_cost`。v6 另外汇总 `provider_cached_input_token_total`、观测条数和完整性；v5 不输出这些字段。
 - `reported_cost_totals` 按币种分别累加已提供金额；`reported_cost_complete` 只有在该 split 所有已请求 query 都提供金额时才为 true。部分金额不能视作总成本，工具也不会按 token 或公开价推算费用。
 - `fallback_query_count` 表示实际请求中没有可用 Decision 排序的记录，包含 `unchanged`、`uncertain`、`prompt_blocked`、无效响应与请求错误；具体原因另由 `status_counts` 区分。`not_requested` 不计入请求 fallback。Choice 状态计数同样区分拦截；Score 的无效/拦截计入请求的 Score fallback。
 

@@ -74,6 +74,10 @@ class TestKnowledgeExtractionPlan(unittest.TestCase):
             "safety_margin_tokens": 100,
             "message_overhead_tokens": 10,
             "max_provider_calls": 10,
+            "cost_unit": "USD",
+            "input_price_per_million_tokens": 0.5,
+            "output_price_per_million_tokens": 2,
+            "max_estimated_cost": 1,
             "manifest_relative_path": "source_manifest.json",
             "edition_manifest_relative_path": "source_editions_manifest.json",
         }
@@ -95,12 +99,66 @@ class TestKnowledgeExtractionPlan(unittest.TestCase):
         self.assertEqual(report["provider_calls_made"], 0)
         self.assertEqual(report["files_written"], 0)
         self.assertFalse(report["source_text_included"])
-        self.assertIsNone(report["provider_cost_estimate"])
+        self.assertEqual(
+            report["provider_cost_estimate"]["estimated_cost_at_request_limits"],
+            0.051,
+        )
+        self.assertFalse(
+            report["provider_cost_estimate"]["provider_cost_cap_enforced"]
+        )
         serialized = json.dumps(report, ensure_ascii=False)
         self.assertNotIn(self.texts[0], serialized)
         self.assertNotIn(self.texts[1], serialized)
         self.assertNotIn("episode-1.md", serialized)
         self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_approximate_tokenizer_plan_requires_capability_and_opt_in(self):
+        with self.assertRaisesRegex(ValueError, "registered API capability"):
+            self._plan(
+                tokenizer_compatibility="approximate",
+                tokenizer_source_model_id="gemini-3.5-flash",
+                tokenizer_artifact_id="google/gemma-4@revision/tokenizer.json",
+                allow_approximate_tokenizer=True,
+            )
+
+        report = self._plan(
+            model_id="gemini-3.6-flash",
+            capability_provider_id="pool-main",
+            capability_endpoint_sha256="d" * 64,
+            capability_protocol="openai-compatible-chat",
+            capability_sha256="e" * 64,
+            tokenizer_compatibility="approximate",
+            tokenizer_source_model_id="gemini-3.5-flash",
+            tokenizer_artifact_id="google/gemma-4@revision/tokenizer.json",
+            allow_approximate_tokenizer=True,
+        )
+
+        self.assertEqual(report["tokenizer_compatibility"], "approximate")
+        self.assertEqual(
+            report["tokenizer_source_model_id"],
+            "gemini-3.5-flash",
+        )
+        self.assertTrue(report["tokenizer_approximation_opt_in"])
+        self.assertEqual(
+            report["warnings"],
+            ["approximate_tokenizer_model_mapping"],
+        )
+        self.assertEqual(
+            report["api_capability"]["tokenizer_compatibility"],
+            "approximate",
+        )
+
+    def test_plan_uses_published_max_input_when_total_context_is_unknown(self):
+        report = self._plan(
+            context_window_tokens=None,
+            max_input_tokens=1000,
+            max_output_tokens=100,
+            safety_margin_tokens=50,
+        )
+
+        self.assertIsNone(report["context_window_tokens"])
+        self.assertEqual(report["model_max_input_tokens"], 1000)
+        self.assertEqual(report["max_input_tokens_per_request"], 950)
 
     def test_registered_capability_accepts_each_supported_protocol(self):
         from api_protocols import SUPPORTED_GENERATION_PROTOCOLS
@@ -136,6 +194,63 @@ class TestKnowledgeExtractionPlan(unittest.TestCase):
         self.assertEqual(report["minimum_provider_calls"], 3)
         self.assertEqual(
             report["remaining_provider_call_budget_for_synthesis"], 3
+        )
+
+    def test_cost_estimate_uses_request_limits_and_rejects_budget_overrun(self):
+        report = self._plan(
+            max_provider_calls=2,
+            input_price_per_million_tokens=1,
+            output_price_per_million_tokens=1,
+            max_estimated_cost=1,
+        )
+        estimate = report["provider_cost_estimate"]
+        self.assertEqual(estimate["reserved_input_tokens"], 19_600)
+        self.assertEqual(estimate["reserved_output_tokens"], 200)
+        self.assertEqual(
+            estimate["estimated_cost_at_request_limits"],
+            0.0198,
+        )
+
+        with self.assertRaisesRegex(ValueError, "exceeds the declared cost budget"):
+            self._plan(
+                max_provider_calls=2,
+                input_price_per_million_tokens=1,
+                output_price_per_million_tokens=1,
+                max_estimated_cost=0.01,
+            )
+
+    def test_cost_estimate_requires_both_rates_but_not_a_cost_limit(self):
+        with self.assertRaisesRegex(ValueError, "requires a unit and both rates"):
+            self._plan(
+                input_price_per_million_tokens=1,
+                output_price_per_million_tokens=None,
+                max_estimated_cost=None,
+            )
+        with self.assertRaisesRegex(ValueError, "local cost cap requires"):
+            self._plan(
+                cost_unit=None,
+                input_price_per_million_tokens=None,
+                output_price_per_million_tokens=None,
+                max_estimated_cost=1,
+            )
+
+    def test_plan_runs_without_cost_rates_or_local_limit(self):
+        report = self._plan(
+            cost_unit=None,
+            input_price_per_million_tokens=None,
+            output_price_per_million_tokens=None,
+            max_estimated_cost=None,
+        )
+
+        self.assertEqual(report["status"], "ready_for_extraction")
+        self.assertIsNone(report["provider_cost_estimate"])
+
+    def test_cost_estimate_is_available_without_local_cost_limit(self):
+        report = self._plan(max_estimated_cost=None)
+
+        self.assertEqual(report["status"], "ready_for_extraction")
+        self.assertIsNone(
+            report["provider_cost_estimate"]["max_estimated_cost"]
         )
 
     def test_plan_rejects_input_character_overflow(self):
@@ -189,7 +304,11 @@ class TestKnowledgeExtractionPlan(unittest.TestCase):
             "protocol": "openai-compatible-chat",
             "tokenizer_path": str(tokenizer_path),
             "tokenizer_sha256": "a" * 64,
+            "tokenizer_source_model_id": "registered-model",
+            "tokenizer_compatibility": "exact",
+            "tokenizer_artifact_id": "synthetic:registered-model",
             "context_window_tokens": 128000,
+            "max_input_tokens": None,
             "max_output_tokens": 8192,
             "source_kind": "channel_docs",
             "capability_sha256": "b" * 64,
@@ -240,6 +359,75 @@ class TestKnowledgeExtractionPlan(unittest.TestCase):
             "b" * 64,
         )
 
+    def test_cli_requires_registered_opt_in_for_approximate_tokenizer(self):
+        tokenizer_path = self.root / "tokenizer.json"
+        tokenizer_path.write_text("{}", encoding="utf-8")
+        capability = {
+            "provider_id": "pool-main",
+            "model_id": "gemini-3.6-flash",
+            "endpoint_sha256": "d" * 64,
+            "protocol": "openai-compatible-chat",
+            "tokenizer_path": str(tokenizer_path),
+            "tokenizer_sha256": "a" * 64,
+            "tokenizer_source_model_id": "gemini-3.5-flash",
+            "tokenizer_compatibility": "approximate",
+            "tokenizer_artifact_id": "google/gemma-4@revision/tokenizer.json",
+            "context_window_tokens": 1_000_000,
+            "max_input_tokens": 1_048_576,
+            "max_output_tokens": 65_536,
+            "source_kind": "official_docs",
+            "capability_sha256": "b" * 64,
+        }
+        arguments = [
+            "--source-root", str(self.root / "archive"),
+            "--catalog", "catalog.json",
+            "--checkpoint", "checkpoint.json",
+            "--bundle-set", "bundle-set.json",
+            "--human-root", str(self.root / "human"),
+            "--ai-root", str(self.root / "ai"),
+            "--tokenizer-json", str(tokenizer_path),
+            "--model-id", "gemini-3.6-flash",
+            "--max-input-characters", "100000",
+            "--context-window-tokens", "1000000",
+            "--max-input-tokens", "1048576",
+            "--max-output-tokens", "65536",
+            "--safety-margin-tokens", "1000",
+            "--message-overhead-tokens", "20",
+            "--max-provider-calls", "10",
+            "--require-registered-capability",
+            "--allow-approximate-tokenizer",
+        ]
+        output = io.StringIO()
+
+        with (
+            patch(
+                "scripts.plan_knowledge_extraction.load_api_profile_knowledge_capability",
+                return_value=capability,
+            ) as load_capability,
+            patch(
+                "scripts.plan_knowledge_extraction.plan_full_book_extraction",
+                return_value={"status": "ready_for_extraction"},
+            ) as build_plan,
+            redirect_stdout(output),
+        ):
+            result = plan_knowledge_extraction.main(arguments)
+
+        self.assertEqual(result, 0)
+        load_capability.assert_called_once_with(
+            allow_approximate_tokenizer=True
+        )
+        self.assertEqual(
+            build_plan.call_args.kwargs["tokenizer_compatibility"],
+            "approximate",
+        )
+        self.assertEqual(
+            build_plan.call_args.kwargs["tokenizer_source_model_id"],
+            "gemini-3.5-flash",
+        )
+        self.assertTrue(
+            build_plan.call_args.kwargs["allow_approximate_tokenizer"]
+        )
+
     def test_cli_rejects_registered_capability_input_mismatch(self):
         tokenizer_path = self.root / "tokenizer.json"
         tokenizer_path.write_text("{}", encoding="utf-8")
@@ -250,7 +438,11 @@ class TestKnowledgeExtractionPlan(unittest.TestCase):
             "protocol": "openai-compatible-chat",
             "tokenizer_path": str(tokenizer_path),
             "tokenizer_sha256": "a" * 64,
+            "tokenizer_source_model_id": "registered-model",
+            "tokenizer_compatibility": "exact",
+            "tokenizer_artifact_id": "synthetic:registered-model",
             "context_window_tokens": 128000,
+            "max_input_tokens": None,
             "max_output_tokens": 8192,
             "source_kind": "unknown",
             "capability_sha256": "b" * 64,
@@ -289,6 +481,43 @@ class TestKnowledgeExtractionPlan(unittest.TestCase):
         self.assertEqual(result, 1)
         build_plan.assert_not_called()
         self.assertIn("ValueError", errors.getvalue())
+
+    def test_cli_stops_before_bundle_planning_when_capability_is_unknown(self):
+        errors = io.StringIO()
+        arguments = [
+            "--source-root", str(self.root / "source"),
+            "--catalog", "catalog.json",
+            "--checkpoint", "checkpoint.json",
+            "--bundle-set", "bundle-set.json",
+            "--human-root", str(self.root / "human"),
+            "--ai-root", str(self.root / "ai"),
+            "--tokenizer-json", str(self.root / "tokenizer.json"),
+            "--model-id", "caller-model",
+            "--max-input-characters", "100000",
+            "--context-window-tokens", "128000",
+            "--max-output-tokens", "8192",
+            "--safety-margin-tokens", "1000",
+            "--message-overhead-tokens", "20",
+            "--max-provider-calls", "10",
+            "--require-registered-capability",
+        ]
+
+        with (
+            patch(
+                "scripts.plan_knowledge_extraction.load_api_profile_knowledge_capability",
+                side_effect=ValueError("API_DIAG_CAPABILITY_UNKNOWN"),
+            ),
+            patch(
+                "scripts.plan_knowledge_extraction.plan_full_book_extraction"
+            ) as build_plan,
+            redirect_stderr(errors),
+        ):
+            result = plan_knowledge_extraction.main(arguments)
+
+        self.assertEqual(result, 1)
+        build_plan.assert_not_called()
+        self.assertIn("ValueError", errors.getvalue())
+        self.assertNotIn("API_DIAG_CAPABILITY_UNKNOWN", errors.getvalue())
 
 
 if __name__ == "__main__":

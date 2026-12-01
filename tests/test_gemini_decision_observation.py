@@ -92,7 +92,10 @@ class GeminiDecisionObservationTests(unittest.TestCase):
         client.decisions.create.return_value = SimpleNamespace(
             answers=answers,
             usage=(
-                SimpleNamespace(total_input_tokens=64)
+                SimpleNamespace(
+                    total_input_tokens=64,
+                    total_cached_tokens=7,
+                )
                 if usage is None
                 else usage
             ),
@@ -117,6 +120,7 @@ class GeminiDecisionObservationTests(unittest.TestCase):
         self.assertEqual(observation["request_count"], 1)
         self.assertEqual(observation["latency_ms"], 25.0)
         self.assertEqual(observation["provider_input_tokens"], 64)
+        self.assertEqual(observation["provider_cached_input_tokens"], 7)
         self.assertEqual(observation["decision_status"], "promoted")
         self.assertEqual(observation["decision_order"], [1, 0])
         self.assertEqual(len(observation["candidate_scores"]), 2)
@@ -136,7 +140,10 @@ class GeminiDecisionObservationTests(unittest.TestCase):
             events.append("request"),
             SimpleNamespace(
                 answers=_answers(),
-                usage=SimpleNamespace(total_input_tokens=64),
+                usage=SimpleNamespace(
+                    total_input_tokens=64,
+                    total_cached_tokens=7,
+                ),
             ),
         )[1]
 
@@ -178,6 +185,8 @@ class GeminiDecisionObservationTests(unittest.TestCase):
         self.assertEqual(completed["request_sha256"], prepared["request_sha256"])
         self.assertEqual(completed["decision_status"], "promoted")
         self.assertEqual(completed["decision_order"], [1, 0])
+        self.assertEqual(completed["provider_input_tokens"], 64)
+        self.assertEqual(completed["provider_cached_input_tokens"], 7)
         for private_text in (
             "query sentinel",
             "source sentinel",
@@ -226,6 +235,9 @@ class GeminiDecisionObservationTests(unittest.TestCase):
                 self.assertIsNone(observations[0]["latency_ms"])
                 self.assertIsNone(
                     observations[0]["provider_input_tokens"]
+                )
+                self.assertIsNone(
+                    observations[0]["provider_cached_input_tokens"]
                 )
 
     def test_intent_persistence_failure_prevents_provider_client_creation(self):
@@ -301,6 +313,7 @@ class GeminiDecisionObservationTests(unittest.TestCase):
         self.assertIsNone(observations[1]["decision_order"])
         self.assertIsNone(observations[1]["candidate_scores"])
         self.assertEqual(observations[1]["provider_input_tokens"], 64)
+        self.assertEqual(observations[1]["provider_cached_input_tokens"], 7)
 
     def test_invalid_usage_is_omitted_without_changing_ranking(self):
         client = self._client(
@@ -316,6 +329,55 @@ class GeminiDecisionObservationTests(unittest.TestCase):
 
         self.assertEqual(order, [1, 0])
         self.assertIsNone(observations[0]["provider_input_tokens"])
+        self.assertIsNone(observations[0]["provider_cached_input_tokens"])
+
+        malformed_cached_client = self._client(
+            _answers(),
+            usage=SimpleNamespace(
+                total_input_tokens=64,
+                total_cached_tokens=True,
+            ),
+        )
+        malformed_cached_observations = []
+        with patch.dict(os.environ, _ENVIRONMENT), patch(
+            "gemini_decision._create_client",
+            return_value=malformed_cached_client,
+        ):
+            order = self._run(
+                malformed_cached_client,
+                malformed_cached_observations.append,
+            )
+
+        self.assertEqual(order, [1, 0])
+        self.assertEqual(
+            malformed_cached_observations[0]["provider_input_tokens"],
+            64,
+        )
+        self.assertIsNone(
+            malformed_cached_observations[0]["provider_cached_input_tokens"]
+        )
+
+        inconsistent_client = self._client(
+            _answers(),
+            usage={
+                "total_input_tokens": 4,
+                "total_cached_tokens": 5,
+            },
+        )
+        inconsistent_observations = []
+        with patch.dict(os.environ, _ENVIRONMENT), patch(
+            "gemini_decision._create_client",
+            return_value=inconsistent_client,
+        ):
+            order = self._run(
+                inconsistent_client,
+                inconsistent_observations.append,
+            )
+
+        self.assertEqual(order, [1, 0])
+        self.assertIsNone(
+            inconsistent_observations[0]["provider_cached_input_tokens"]
+        )
 
     def test_invalid_score_isolated_from_valid_noul_and_choice(self):
         answers = _answers()
@@ -396,6 +458,7 @@ class GeminiDecisionObservationTests(unittest.TestCase):
             "request_error",
         )
         self.assertIsNone(observations[0]["provider_input_tokens"])
+        self.assertIsNone(observations[0]["provider_cached_input_tokens"])
         self.assertIsNone(observations[0]["candidate_scores"])
         self.assertNotIn(
             "synthetic failure",

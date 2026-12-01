@@ -18,9 +18,9 @@ from translation_plan_approval import (  # noqa: E402
 
 
 _REVIEW_NOTE = (
-    "Codex AI structural review: current catalog mapping, source lineage, "
-    "and AI/human edition bytes and profiles passed full-catalog validation. "
-    "This does not establish semantic fidelity or third-party reader rendering."
+    "Automated structural review: catalog mapping, source lineage, and "
+    "AI/human edition bytes and profiles passed full-catalog validation. "
+    "AI-edition and human-reading semantic decisions remain pending."
 )
 
 
@@ -60,9 +60,10 @@ def create_verified_review(
 
     for episode in review["episodes"]:
         episode["mapping_decision"] = "pass"
-        episode["ai_edition_decision"] = "pass"
-        episode["human_edition_decision"] = "pass"
+        episode["ai_edition_decision"] = "pending"
+        episode["human_edition_decision"] = "pending"
         episode["notes"] = _REVIEW_NOTE
+    review["review_scope"] = "machine_structural"
     return review
 
 
@@ -95,6 +96,7 @@ def main(argv: list[str] | None = None) -> int:
             output_path,
             plan,
             args.human_index,
+            required_scope="machine_structural",
         )
     except (KeyError, OSError, UnicodeError, ValueError, RuntimeError) as exc:
         print(
@@ -112,7 +114,8 @@ def main(argv: list[str] | None = None) -> int:
                 "plan_sha256": review["plan_sha256"],
                 "review_sha256": review_sha256,
                 "episode_count": review["episode_count"],
-                "decisions_per_category": review["episode_count"],
+                "verified_mapping_decisions": review["episode_count"],
+                "semantic_decisions": "pending",
             },
             ensure_ascii=False,
             sort_keys=True,

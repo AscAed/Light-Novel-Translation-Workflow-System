@@ -175,10 +175,25 @@ class TranslationPlanApprovalTests(unittest.TestCase):
         ai_plan["episodes"] = [dict(self.plan["episodes"][0])]
         ai_plan["episodes"][0]["source_input_file"] = "episodes/0001.md"
         ai_plan["plan_sha256"] = translation_plan_sha256(ai_plan)
+        full_review = {
+            "schema_version": 2,
+            "review_scope": "full_content_review",
+            "plan_sha256": ai_plan["plan_sha256"],
+            "work_id": ai_plan["work_id"],
+            "episode_count": ai_plan["episode_count"],
+            "episodes": [
+                {
+                    "mapping_decision": "pass",
+                    "ai_edition_decision": "pass",
+                    "human_edition_decision": "pass",
+                    "issues": [],
+                }
+            ],
+        }
         receipt = create_approval_receipt(
             ai_plan,
             "synthetic reviewer",
-            review_sha256="e" * 64,
+            verified_review=(full_review, "e" * 64),
         )
         write_new_json(self.receipt_path, receipt)
 
@@ -439,7 +454,7 @@ class TranslationPlanApprovalTests(unittest.TestCase):
             json.dumps(review, ensure_ascii=False),
             encoding="utf-8",
         )
-        _, review_sha256 = verify_plan_review_template(
+        verified_review = verify_plan_review_template(
             review_path,
             plan,
             human_index_path,
@@ -447,12 +462,13 @@ class TranslationPlanApprovalTests(unittest.TestCase):
         receipt = create_approval_receipt(
             plan,
             "synthetic reviewer",
-            review_sha256=review_sha256,
+            verified_review=verified_review,
         )
-        self.assertEqual(receipt["schema_version"], 2)
+        self.assertEqual(receipt["schema_version"], 3)
         write_new_json(self.receipt_path, receipt)
         verified = verify_approval_receipt(self.receipt_path, plan)
-        self.assertEqual(verified["review_sha256"], review_sha256)
+        self.assertEqual(verified["review_sha256"], verified_review[1])
+        self.assertEqual(verified["review_scope"], "full_content_review")
 
     def test_verified_review_requires_full_current_edition_validation(self):
         plan, human_index_path = self._ai_plan_with_human_index()
@@ -494,15 +510,53 @@ class TranslationPlanApprovalTests(unittest.TestCase):
         review = json.loads(output_path.read_text(encoding="utf-8"))
         self.assertEqual(review["plan_sha256"], plan["plan_sha256"])
         self.assertEqual(review["episodes"][0]["mapping_decision"], "pass")
-        self.assertEqual(review["episodes"][0]["ai_edition_decision"], "pass")
-        self.assertEqual(review["episodes"][0]["human_edition_decision"], "pass")
+        self.assertEqual(review["review_scope"], "machine_structural")
+        self.assertEqual(review["episodes"][0]["ai_edition_decision"], "pending")
+        self.assertEqual(review["episodes"][0]["human_edition_decision"], "pending")
         self.assertIn("structural review", review["episodes"][0]["notes"])
-        self.assertIn(
-            "does not establish semantic fidelity",
-            review["episodes"][0]["notes"],
-        )
         self.assertNotIn("source_text", review)
         self.assertNotIn("synthetic human edition", output.getvalue())
+        with self.assertRaisesRegex(ValueError, "scope"):
+            verify_plan_review_template(
+                output_path,
+                plan,
+                human_index_path,
+            )
+        verified_structural_review = verify_plan_review_template(
+            output_path,
+            plan,
+            human_index_path,
+            required_scope="machine_structural",
+        )
+        with self.assertRaisesRegex(ValueError, "full content review"):
+            create_approval_receipt(
+                plan,
+                "synthetic reviewer",
+                verified_review=verified_structural_review,
+            )
+        error = io.StringIO()
+        with (
+            patch("builtins.input") as confirmation,
+            contextlib.redirect_stderr(error),
+        ):
+            result = main(
+                [
+                    "--plan",
+                    str(self.plan_path),
+                    "--review",
+                    str(output_path),
+                    "--human-index",
+                    str(human_index_path),
+                    "--receipt",
+                    str(self.receipt_path),
+                    "--reviewer",
+                    "synthetic reviewer",
+                ]
+            )
+        self.assertEqual(result, 1)
+        self.assertFalse(self.receipt_path.exists())
+        confirmation.assert_not_called()
+        self.assertIn("scope is not authorized", error.getvalue())
 
     def test_verified_review_refuses_unverified_or_stale_validation(self):
         plan, human_index_path = self._ai_plan_with_human_index()
@@ -609,7 +663,7 @@ class TranslationPlanApprovalTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "does not match its index"):
             create_plan_review_template(plan, human_index_path)
 
-    def test_cli_accepts_completed_review_and_binds_schema_two_receipt(self):
+    def test_cli_accepts_completed_review_and_binds_schema_three_receipt(self):
         plan, human_index_path = self._ai_plan_with_human_index()
         plan_path = self.root / "plan.json"
         review_path = self.root / "plan-review.json"
@@ -644,12 +698,13 @@ class TranslationPlanApprovalTests(unittest.TestCase):
 
         self.assertEqual(result, 0)
         receipt = verify_approval_receipt(receipt_path, plan)
-        self.assertEqual(receipt["schema_version"], 2)
+        self.assertEqual(receipt["schema_version"], 3)
         self.assertRegex(receipt["review_sha256"], r"^[0-9a-f]{64}$")
+        self.assertEqual(receipt["review_scope"], "full_content_review")
 
     def test_ai_edition_plan_cannot_create_or_use_schema_one_receipt(self):
         plan, _ = self._ai_plan_with_human_index()
-        with self.assertRaisesRegex(ValueError, "structured review"):
+        with self.assertRaisesRegex(ValueError, "full content review"):
             create_approval_receipt(plan, "synthetic reviewer")
 
         legacy_receipt = {
@@ -661,7 +716,7 @@ class TranslationPlanApprovalTests(unittest.TestCase):
             "approved_at_utc": "2026-11-19T00:00:00Z",
         }
         write_new_json(self.receipt_path, legacy_receipt)
-        with self.assertRaisesRegex(ValueError, "structured review"):
+        with self.assertRaisesRegex(ValueError, "full content review"):
             verify_approval_receipt(self.receipt_path, plan)
 
     def test_ai_edition_cli_requires_structured_review_arguments(self):
@@ -705,21 +760,32 @@ class TranslationPlanApprovalTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "lineage"):
             create_plan_review_template(plan, human_index_path)
 
-    def test_schema_two_receipt_requires_review_digest(self):
+    def test_legacy_schema_two_review_receipt_is_rejected_for_ai_plan(self):
         plan, _ = self._ai_plan_with_human_index()
+        review = {
+            "schema_version": 2,
+            "review_scope": "full_content_review",
+            "plan_sha256": plan["plan_sha256"],
+            "work_id": plan["work_id"],
+            "episode_count": plan["episode_count"],
+            "episodes": [
+                {
+                    "mapping_decision": "pass",
+                    "ai_edition_decision": "pass",
+                    "human_edition_decision": "pass",
+                    "issues": [],
+                }
+            ],
+        }
         receipt = create_approval_receipt(
             plan,
             "synthetic reviewer",
-            review_sha256="c" * 64,
+            verified_review=(review, "c" * 64),
         )
+        receipt["schema_version"] = 2
+        receipt.pop("review_scope")
         write_new_json(self.receipt_path, receipt)
-        tampered = json.loads(self.receipt_path.read_text(encoding="utf-8"))
-        del tampered["review_sha256"]
-        self.receipt_path.write_text(
-            json.dumps(tampered),
-            encoding="utf-8",
-        )
-        with self.assertRaisesRegex(ValueError, "fields"):
+        with self.assertRaisesRegex(ValueError, "full content review"):
             verify_approval_receipt(self.receipt_path, plan)
 
 

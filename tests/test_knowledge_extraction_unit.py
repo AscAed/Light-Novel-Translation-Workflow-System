@@ -38,6 +38,212 @@ class CharacterTokenizer:
 
 
 class TestKnowledgeExtractionUnit(unittest.TestCase):
+    def test_provider_json_parser_accepts_plain_and_fenced_json(self):
+        expected = {"summary_claims": [], "glossary": []}
+        payload = json.dumps(expected)
+
+        self.assertEqual(
+            auto_extract_knowledge._parse_provider_json_response(payload),
+            expected,
+        )
+        self.assertEqual(
+            auto_extract_knowledge._parse_provider_json_response(
+                f"```json\n{payload}\n```"
+            ),
+            expected,
+        )
+
+    def test_provider_json_parser_rejects_text_outside_fence(self):
+        with self.assertRaises(json.JSONDecodeError):
+            auto_extract_knowledge._parse_provider_json_response(
+                'Here is the result:\n```json\n{"summary_claims":[]}\n```'
+            )
+
+    def test_evidence_ids_normalize_only_unique_in_batch_numeric_matches(self):
+        paragraph = auto_extract_knowledge.SourceParagraph(
+            source_id="C0001P00001",
+            filename="chapter.md",
+            paragraph_index=1,
+            text="Synthetic paragraph.",
+        )
+        paragraphs = {"C0001P00001": paragraph}
+
+        self.assertEqual(
+            auto_extract_knowledge._validate_evidence_ids(
+                ["C1P1"], paragraphs, "summary evidence"
+            ),
+            [
+                {
+                    "source_id": "C0001P00001",
+                    "filename": "chapter.md",
+                    "paragraph_index": 1,
+                }
+            ],
+        )
+        with self.assertRaisesRegex(ValueError, "invalid summary evidence"):
+            auto_extract_knowledge._validate_evidence_ids(
+                ["C1P2"], paragraphs, "summary evidence"
+            )
+        with self.assertRaisesRegex(ValueError, "invalid summary evidence"):
+            auto_extract_knowledge._validate_evidence_ids(
+                ["C1P1", "C0001P00001"],
+                paragraphs,
+                "summary evidence",
+            )
+
+    def test_evidence_id_ranges_expand_only_bounded_current_batch_spans(self):
+        paragraphs = {
+            f"C0001P{index:05d}": auto_extract_knowledge.SourceParagraph(
+                source_id=f"C0001P{index:05d}",
+                filename="chapter.md",
+                paragraph_index=index,
+                text=f"Synthetic paragraph {index}.",
+            )
+            for index in range(1, 4)
+        }
+
+        evidence = auto_extract_knowledge._validate_evidence_ids(
+            ["C0001P00001-C0001P00003"],
+            paragraphs,
+            "summary evidence",
+        )
+        self.assertEqual(
+            [item["source_id"] for item in evidence],
+            ["C0001P00001", "C0001P00002", "C0001P00003"],
+        )
+        for invalid_range in (
+            "C0001P00001-C0002P00001",
+            "C0001P00001-C0001P00004",
+            "C0001P00003-C0001P00001",
+            "C0001P00001-C0001P00051",
+        ):
+            with self.subTest(invalid_range=invalid_range):
+                with self.assertRaisesRegex(
+                    ValueError,
+                    "invalid summary evidence",
+                ):
+                    auto_extract_knowledge._validate_evidence_ids(
+                        [invalid_range],
+                        paragraphs,
+                        "summary evidence",
+                    )
+
+    def test_evidence_ranges_expand_to_shared_limit_and_reject_larger_spans(self):
+        paragraphs = {
+            f"C0001P{index:05d}": auto_extract_knowledge.SourceParagraph(
+                source_id=f"C0001P{index:05d}",
+                filename="chapter.md",
+                paragraph_index=index,
+                text=f"Synthetic paragraph {index}.",
+            )
+            for index in range(1, 102)
+        }
+
+        evidence = auto_extract_knowledge._validate_evidence_ids(
+            ["C0001P00001-C0001P00100"],
+            paragraphs,
+            "summary evidence",
+        )
+        self.assertEqual(len(evidence), 100)
+        self.assertEqual(evidence[-1]["source_id"], "C0001P00100")
+        with self.assertRaisesRegex(ValueError, "invalid summary evidence"):
+            auto_extract_knowledge._validate_evidence_ids(
+                ["C0001P00001-C0001P00101"],
+                paragraphs,
+                "summary evidence",
+            )
+
+    def test_full_book_batch_records_unreferenced_glossary_as_excluded(self):
+        paragraphs = [
+            auto_extract_knowledge.SourceParagraph(
+                source_id="C0001P00001",
+                filename="chapter.md",
+                paragraph_index=1,
+                text="Synthetic opening paragraph.",
+            ),
+            auto_extract_knowledge.SourceParagraph(
+                source_id="C0001P00002",
+                filename="chapter.md",
+                paragraph_index=2,
+                text="Synthetic closing paragraph.",
+            ),
+        ]
+        response = {
+            "glossary": [
+                {
+                    "src": "Unsupported synthetic term",
+                    "dst": "Unsupported translation",
+                    "info": "Synthetic candidate",
+                    "evidence_ids": ["C0001P00001"],
+                }
+            ],
+            "summary_claims": [
+                {
+                    "text": "Synthetic summary claim.",
+                    "evidence_ids": ["C0001P00001"],
+                }
+            ],
+            "worldbuilding_claims": [],
+            "narrative_voice_claims": [],
+        }
+
+        validated = auto_extract_knowledge._validate_full_book_batch_result(
+            response,
+            paragraphs,
+            1,
+        )
+
+        self.assertEqual(validated["glossary"], [])
+        self.assertEqual(len(validated["excluded_candidates"]), 1)
+        excluded = validated["excluded_candidates"][0]
+        self.assertEqual(excluded["batch_id"], "B0001")
+        self.assertEqual(
+            excluded["rejection_code"],
+            "term_absent_from_cited_evidence",
+        )
+        self.assertEqual(
+            excluded["evidence"][0]["source_id"],
+            "C0001P00001",
+        )
+        self.assertEqual(len(validated["claim_evidence"]), 1)
+
+    def test_safe_exception_type_excludes_exception_text_and_unusual_names(self):
+        class SyntheticProviderFailure(Exception):
+            pass
+
+        error = SyntheticProviderFailure("private source and credential marker")
+        self.assertEqual(
+            auto_extract_knowledge._safe_exception_type(error),
+            "SyntheticProviderFailure",
+        )
+        self.assertNotIn(
+            "credential marker",
+            auto_extract_knowledge._safe_exception_type(error),
+        )
+
+        unusual_error = type(
+            "Synthetic Error with secret",
+            (Exception,),
+            {},
+        )("private details")
+        self.assertEqual(
+            auto_extract_knowledge._safe_exception_type(unusual_error),
+            "UnknownError",
+        )
+
+    def test_safe_exception_location_contains_frames_not_exception_text(self):
+        def synthetic_failure():
+            raise RuntimeError("private source and credential marker")
+
+        try:
+            synthetic_failure()
+        except RuntimeError as error:
+            location = auto_extract_knowledge._safe_exception_location(error)
+
+        self.assertIn("synthetic_failure", location)
+        self.assertNotIn("private source", location)
+        self.assertNotIn("credential marker", location)
+
     def setUp(self):
         origin_patch = patch(
             "api_pool.model_origin_class_for_provider",
@@ -117,14 +323,18 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
                     source_input_file=input_file,
                     source_version_id=version_id,
                     source_sha256=digest,
+                    source_edition_sha256=digest,
                     chapter_position=position,
                     tm_key=f"episode-{position}",
                 )
             )
             episodes[input_file] = {
+                "source_input_file": input_file,
                 "source_file": raw_file,
-                "source_version_id": version_id,
+                "source_version_id": f"raw-version-{position}",
+                "source_edition_version_id": version_id,
                 "source_sha256": digest,
+                "source_edition_sha256": digest,
                 "position": position,
                 "episode_id": episode_id,
                 "source_text": text,
@@ -177,6 +387,7 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
                     source_input_file=input_file,
                     source_version_id=version_id,
                     source_sha256=digest,
+                    source_edition_sha256=digest,
                     chapter_position=position,
                     tm_key=f"episode-{position}",
                 )
@@ -191,9 +402,12 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
                 }
             )
             episodes[input_file] = {
+                "source_input_file": input_file,
                 "source_file": raw_file,
-                "source_version_id": version_id,
+                "source_version_id": f"raw-version-{position}",
+                "source_edition_version_id": version_id,
                 "source_sha256": digest,
+                "source_edition_sha256": digest,
                 "position": position,
                 "episode_id": episode_id,
                 "source_text": text,
@@ -280,14 +494,18 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
             source_input_file="episodes/episode-1.md",
             source_version_id="ai-version-1",
             source_sha256="a" * 64,
+            source_edition_sha256="a" * 64,
             chapter_position=1,
         )
         verified_bundle = {
             "episodes_by_source_input_file": {
                 "episodes/episode-1.md": {
-                    "source_file": chapter.raw_file,
-                    "source_version_id": chapter.source_version_id,
+                    "source_input_file": chapter.source_input_file,
+                    "source_file": "normalized-source/episode-1.md",
+                    "source_version_id": "raw-version-1",
+                    "source_edition_version_id": chapter.source_version_id,
                     "source_sha256": chapter.source_sha256,
+                    "source_edition_sha256": chapter.source_edition_sha256,
                     "position": 1,
                     "source_text": "Synthetic verified bundle text.\r\n",
                 }
@@ -583,6 +801,49 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
         client_factory.assert_not_called()
         self.assertFalse(self.output_dir.exists())
 
+    def test_unknown_origin_is_rejected_before_key_or_chapter_discovery(self):
+        with (
+            patch.object(
+                Config,
+                "DEEPSEEK_BASE_URL",
+                "https://provider.example/v1",
+            ),
+            patch.object(
+                Config,
+                "PROVIDER_DATA_POLICY",
+                {"deepseek": frozenset({"source_text"})},
+            ),
+            patch(
+                "api_pool.model_origin_class_for_provider",
+                return_value="unknown",
+            ),
+            patch(
+                "scripts.auto_extract_knowledge.get_api_key"
+            ) as key_loader,
+            patch(
+                "scripts.auto_extract_knowledge.get_chapters"
+            ) as chapter_discovery,
+            patch(
+                "scripts.auto_extract_knowledge._read_source_chapter"
+            ) as source_reader,
+            patch(
+                "scripts.auto_extract_knowledge.get_openai_client"
+            ) as client_factory,
+        ):
+            with self.assertRaisesRegex(PermissionError, "origin is unknown"):
+                asyncio.run(
+                    auto_extract_knowledge.extract_knowledge(
+                        str(self.raw_dir),
+                        str(self.output_dir),
+                    )
+                )
+
+        key_loader.assert_not_called()
+        chapter_discovery.assert_not_called()
+        source_reader.assert_not_called()
+        client_factory.assert_not_called()
+        self.assertFalse(self.output_dir.exists())
+
     def test_missing_remote_provider_key_is_rejected_before_source_read(self):
         with patch.object(
             Config, "DEEPSEEK_BASE_URL", "https://provider.example/v1"
@@ -725,7 +986,9 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
             "worldbuilding_claims": [],
             "narrative_voice_claims": [],
         }
-        client = make_client(json.dumps(response, ensure_ascii=False))
+        client = make_client(
+            f"```json\n{json.dumps(response, ensure_ascii=False)}\n```"
+        )
         bundle_dir = (
             self.output_dir
             / "ChapterDrafts"
@@ -857,7 +1120,11 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
                 "source_file": "editions/ai-efficient-v1/episode-2.md",
                 "source_version_id": "ai-version-2",
                 "source_input_file": "episodes/episode-2.md",
+                "normalized_source_version_id": "raw-version-2",
                 "source_sha256": hashlib.sha256(
+                    b"Selected second chapter paragraph."
+                ).hexdigest(),
+                "source_edition_sha256": hashlib.sha256(
                     b"Selected second chapter paragraph."
                 ).hexdigest(),
             },
@@ -1041,6 +1308,8 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
         client.chat.completions.create.assert_awaited_once()
 
     def test_full_book_reads_every_configured_chapter_and_records_coverage(self):
+        from model_capability_store import endpoint_fingerprint
+
         chapter_texts = {
             "第2話.md": "Synthetic chapter two.",
             "第3話.md": "Synthetic chapter three.",
@@ -1079,10 +1348,76 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
             ],
         }
         client = make_client(json.dumps(response, ensure_ascii=False))
+        endpoint = "https://api.example/v1"
+        endpoint_sha256 = endpoint_fingerprint(endpoint)
+        capability = {
+            "provider_id": "pool-main",
+            "model_id": "request-model",
+            "endpoint_sha256": endpoint_sha256,
+            "protocol": "openai-compatible-chat",
+            "tokenizer_sha256": "a" * 64,
+            "tokenizer_compatibility": "approximate",
+            "tokenizer_source_model_id": "gemini-3.5-flash",
+            "tokenizer_artifact_id": (
+                "google/gemma-4-E4B-it@4ecc2ba63bcac23ba4a767fc87025b1450f84c9c/"
+                "tokenizer.json#sha256=91d9cf86906f78e197021fda88214d448e5c120665d0243a8e776e046986c6bc"
+            ),
+            "context_window_tokens": self.full_book_budget[
+                "context_window_tokens"
+            ],
+            "max_input_tokens": None,
+            "max_output_tokens": self.full_book_budget["max_output_tokens"],
+            "capability_sha256": "b" * 64,
+        }
+        route = SimpleNamespace(
+            provider_id="pool-main",
+            base_url=endpoint,
+            protocol="openai-compatible-chat",
+            request_model="request-model",
+            api_key_env="SYNTHETIC_API_KEY",
+            allow_insecure_http=False,
+        )
 
-        with patch(
-            "scripts.auto_extract_knowledge.get_openai_client",
-            return_value=client,
+        with (
+            patch.object(Config, "KNOWLEDGE_MODEL", "configured-model"),
+            patch.object(
+                Config,
+                "KNOWLEDGE_EXTRACTION_API_TIMEOUT",
+                47.0,
+            ),
+            patch.object(
+                Config,
+                "PROVIDER_DATA_POLICY",
+                {
+                    "pool-main": frozenset(
+                        {"source_text", "book_knowledge"}
+                    )
+                },
+            ),
+            patch(
+                "scripts.auto_extract_knowledge.get_primary_provider_route",
+                return_value=route,
+            ),
+            patch(
+                "scripts.auto_extract_knowledge.load_api_profile_knowledge_capability",
+                return_value=capability,
+            ),
+            patch(
+                "scripts.auto_extract_knowledge.get_api_key",
+                return_value="synthetic-key",
+            ),
+            patch(
+                "scripts.auto_extract_knowledge.resolve_openai_client_settings",
+                return_value=(endpoint, "synthetic-key"),
+            ),
+            patch(
+                "scripts.auto_extract_knowledge.get_openai_client",
+                return_value=client,
+            ) as client_factory,
+            patch(
+                "scripts.auto_extract_knowledge.build_runtime_reasoning_request_options",
+                return_value={"extra_body": {"reasoning_effort": "high"}},
+            ) as reasoning_options,
         ):
             asyncio.run(
                 auto_extract_knowledge.extract_knowledge(
@@ -1096,6 +1431,13 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
                     bundle_set_relative_path="bundle-set.json",
                     ai_book_bundle_path="collections/ai/book.json",
                     human_root=str(self.root / "human"),
+                    expected_model_id="request-model",
+                    expected_tokenizer_sha256="a" * 64,
+                    expected_provider_id="pool-main",
+                    expected_endpoint_sha256=endpoint_sha256,
+                    expected_protocol="openai-compatible-chat",
+                    expected_capability_sha256="b" * 64,
+                    allow_approximate_tokenizer=True,
                     **self.full_book_budget,
                 )
             )
@@ -1120,10 +1462,29 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
             source_pairs,
         )
         self.assertEqual(client.chat.completions.create.await_count, 1)
+        client_factory.assert_called_once()
+        self.assertEqual(client_factory.call_args.kwargs["api_timeout"], 47.0)
         self.assertEqual(
             client.chat.completions.create.call_args.kwargs["max_tokens"],
             self.full_book_budget["max_output_tokens"],
         )
+        self.assertEqual(
+            client.chat.completions.create.call_args.kwargs["extra_body"],
+            {"reasoning_effort": "high"},
+        )
+        self.assertEqual(
+            json.loads((self.output_dir / "run.json").read_text(encoding="utf-8"))[
+                "identity"
+            ]["generation_options"],
+            {"extra_body": {"reasoning_effort": "high"}},
+        )
+        self.assertEqual(
+            json.loads((self.output_dir / "run.json").read_text(encoding="utf-8"))[
+                "identity"
+            ]["request_timeout_seconds"],
+            47.0,
+        )
+        self.assertGreaterEqual(reasoning_options.call_count, 2)
 
         provenance = json.loads(
             (self.output_dir / "KNOWLEDGE_PROVENANCE_draft.json").read_text(
@@ -1164,6 +1525,17 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
             provenance["source_files"][-1]["included_characters"], 0
         )
         self.assertEqual(provenance["token_budget"]["provider_call_count"], 1)
+        self.assertEqual(
+            provenance["token_budget"]["tokenizer_compatibility"],
+            "approximate",
+        )
+        self.assertEqual(
+            provenance["token_budget"]["tokenizer_source_model_id"],
+            "gemini-3.5-flash",
+        )
+        self.assertTrue(
+            provenance["token_budget"]["tokenizer_approximation_opt_in"]
+        )
         self.assertEqual(len(provenance["claim_evidence"]), 3)
         summary = (self.output_dir / "STORY_SUMMARY_draft.md").read_text(
             encoding="utf-8"
@@ -1241,9 +1613,14 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
             "episode_count": 1,
             "episodes_by_source_input_file": {
                 mirror_file: {
+                    "source_input_file": mirror_file,
                     "source_file": archive_file,
-                    "source_version_id": "ai-version-1",
+                    "source_version_id": "raw-version-1",
+                    "raw_source_version_id": "raw-version-1",
+                    "raw_source_sha256": digest,
+                    "source_edition_version_id": "ai-version-1",
                     "source_sha256": digest,
+                    "source_edition_sha256": digest,
                     "position": 1,
                     "source_text": text,
                 }
@@ -1484,7 +1861,11 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
         )
 
     def test_full_book_batches_cover_all_paragraphs_and_bind_claim_evidence(self):
-        source_paragraphs = ["a" * 700, "b" * 700, "c" * 700]
+        source_paragraphs = [
+            "Alpha " + "a" * 694,
+            "Alpha " + "b" * 694,
+            "Alpha " + "c" * 694,
+        ]
         (self.raw_dir / "第1話.md").write_text(
             "\n\n".join(source_paragraphs),
             encoding="utf-8",
@@ -1507,8 +1888,29 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
                         for source_id in candidate["evidence_ids"]
                     )
                 )
+                glossary_candidate = next(
+                    (
+                        candidate
+                        for candidate in candidates
+                        if candidate["kind"] == "glossary"
+                    ),
+                    None,
+                )
                 response = {
-                    "glossary": [],
+                    "glossary": (
+                        [
+                            {
+                                "src": glossary_candidate["src"],
+                                "dst": glossary_candidate["dst"],
+                                "info": glossary_candidate["info"],
+                                "evidence_ids": glossary_candidate[
+                                    "evidence_ids"
+                                ],
+                            }
+                        ]
+                        if glossary_candidate is not None
+                        else []
+                    ),
                     "summary_claims": [
                         {
                             "text": "Synthetic cross-batch summary.",
@@ -1525,7 +1927,14 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
                 )
                 source_id = source_rows[0]["source_id"]
                 response = {
-                    "glossary": [],
+                    "glossary": [
+                        {
+                            "src": "Alpha",
+                            "dst": f"阿尔法-{batch_number}",
+                            "info": "Synthetic term",
+                            "evidence_ids": [source_id],
+                        }
+                    ],
                     "summary_claims": [
                         {
                             "text": f"Synthetic summary claim {batch_number}.",
@@ -1554,7 +1963,7 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
             "max_output_tokens": 200,
             "safety_margin_tokens": 100,
             "message_overhead_tokens": 100,
-            "max_provider_calls": 5,
+            "max_provider_calls": 8,
         }
         with patch(
             "scripts.auto_extract_knowledge.get_openai_client",
@@ -1592,12 +2001,12 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
             len(batches),
         )
         self.assertEqual(
-            provenance["token_budget"]["synthesis_provider_call_count"], 1
+            provenance["token_budget"]["synthesis_provider_call_count"], 3
         )
         self.assertEqual(
             provenance["token_budget"]["synthesis_status"], "completed"
         )
-        self.assertEqual(len(provenance["token_budget"]["synthesis_rounds"]), 1)
+        self.assertEqual(len(provenance["token_budget"]["synthesis_rounds"]), 2)
         self.assertTrue(
             all(
                 row["estimated_input_tokens"]
@@ -1616,7 +2025,7 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
         )
         self.assertEqual(
             [item["claim_id"] for item in provenance["claim_evidence"]],
-            ["R001B0001-summary-0001"],
+            ["R002B0001-summary-0001"],
         )
         self.assertEqual(
             [item["claim_id"] for item in provenance["batch_claim_evidence"]],
@@ -1631,6 +2040,175 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
         )
         self.assertIn("Synthetic cross-batch summary.", summary)
         self.assertNotIn("Synthetic summary claim 1.", summary)
+
+    def test_full_book_retries_unknown_synthesis_as_a_linked_request(self):
+        paragraphs = [
+            "Alpha " + "a" * 694,
+            "Alpha " + "b" * 694,
+            "Alpha " + "c" * 694,
+        ]
+        (self.raw_dir / "第1話.md").write_text(
+            "\n\n".join(paragraphs),
+            encoding="utf-8",
+        )
+        self._enable_synthetic_verified_book_bundle()
+        client = make_client("{}")
+        extraction_number = 0
+        synthesis_failed_once = False
+
+        async def response_for_request(**kwargs):
+            nonlocal extraction_number, synthesis_failed_once
+            prompt = kwargs["messages"][1]["content"]
+            if "[批次候选 JSON]\n" in prompt:
+                candidates = json.loads(
+                    prompt.split("[批次候选 JSON]\n", 1)[1]
+                )
+                if not synthesis_failed_once:
+                    synthesis_failed_once = True
+                    raise TimeoutError("synthetic synthesis timeout")
+                source_ids = list(
+                    dict.fromkeys(
+                        source_id
+                        for candidate in candidates
+                        for source_id in candidate["evidence_ids"]
+                    )
+                )
+                result = {
+                    "glossary": [],
+                    "summary_claims": [
+                        {
+                            "text": "Synthetic retried synthesis.",
+                            "evidence_ids": source_ids,
+                        }
+                    ],
+                    "worldbuilding_claims": [],
+                    "narrative_voice_claims": [],
+                }
+            else:
+                extraction_number += 1
+                source_rows = json.loads(
+                    prompt.split("[原文段落 JSON]\n", 1)[1]
+                )
+                result = {
+                    "glossary": [],
+                    "summary_claims": [
+                        {
+                            "text": f"Synthetic batch {extraction_number}.",
+                            "evidence_ids": [source_rows[0]["source_id"]],
+                        }
+                    ],
+                    "worldbuilding_claims": [],
+                    "narrative_voice_claims": [],
+                }
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            content=json.dumps(result, ensure_ascii=False)
+                        ),
+                        finish_reason="stop",
+                    )
+                ],
+                usage=SimpleNamespace(prompt_tokens=1300),
+            )
+
+        client.chat.completions.create.side_effect = response_for_request
+        token_budget = {
+            **self.full_book_budget,
+            "context_window_tokens": 1700,
+            "max_output_tokens": 200,
+            "safety_margin_tokens": 100,
+            "message_overhead_tokens": 100,
+            "max_provider_calls": 8,
+        }
+        common_arguments = {
+            "full_book": True,
+            "require_book_bundle": True,
+            "max_input_characters": 10000,
+            "catalog_relative_path": "catalog.json",
+            "checkpoint_relative_path": "checkpoint.json",
+            "bundle_set_relative_path": "bundle-set.json",
+            "ai_book_bundle_path": "collections/ai/book.json",
+            "human_root": str(self.root / "human"),
+            **token_budget,
+        }
+        with patch(
+            "scripts.auto_extract_knowledge.get_openai_client",
+            return_value=client,
+        ), patch.object(
+            Config,
+            "KNOWLEDGE_SYNTHESIS_RETRY_API_TIMEOUT",
+            600.0,
+        ):
+            with self.assertRaisesRegex(TimeoutError, "synthesis timeout"):
+                asyncio.run(
+                    auto_extract_knowledge.extract_knowledge(
+                        str(self.raw_dir),
+                        str(self.output_dir),
+                        **common_arguments,
+                    )
+                )
+            asyncio.run(
+                auto_extract_knowledge.extract_knowledge(
+                    str(self.raw_dir),
+                    str(self.output_dir),
+                    retry_unknown_synthesis=True,
+                    **common_arguments,
+                )
+            )
+
+        parent_intent = self.output_dir / "synthesis-R001B0001.intent.json"
+        parent_failure = self.output_dir / "synthesis-R001B0001.failure.json"
+        retry_intent = (
+            self.output_dir
+            / "synthesis-R001B0001-retry-0001.intent.json"
+        )
+        self.assertTrue(parent_intent.is_file())
+        self.assertTrue(parent_failure.is_file())
+        self.assertTrue(retry_intent.is_file())
+        self.assertEqual(
+            json.loads(retry_intent.read_text(encoding="utf-8"))[
+                "supersedes_request_id"
+            ],
+            "synthesis-R001B0001",
+        )
+        self.assertEqual(
+            json.loads(retry_intent.read_text(encoding="utf-8"))[
+                "request_timeout_seconds"
+            ],
+            600.0,
+        )
+        synthesis_calls = [
+            call.kwargs
+            for call in client.chat.completions.create.await_args_list
+            if "[批次候选 JSON]\n"
+            in call.kwargs["messages"][1]["content"]
+        ]
+        self.assertNotIn("timeout", synthesis_calls[0])
+        self.assertEqual(synthesis_calls[1]["timeout"], 600.0)
+        provenance = json.loads(
+            (
+                self.output_dir / "KNOWLEDGE_PROVENANCE_draft.json"
+            ).read_text(encoding="utf-8")
+        )
+        token_budget_record = provenance["token_budget"]
+        first_synthesis = token_budget_record["synthesis_rounds"][0]["batches"][0]
+        self.assertEqual(
+            first_synthesis["request_id"],
+            "synthesis-R001B0001-retry-0001",
+        )
+        self.assertEqual(
+            first_synthesis["supersedes_request_id"],
+            "synthesis-R001B0001",
+        )
+        self.assertEqual(
+            token_budget_record["provider_attempt_count"],
+            client.chat.completions.create.await_count,
+        )
+        self.assertGreater(
+            token_budget_record["provider_attempt_count"],
+            token_budget_record["provider_call_count"],
+        )
 
     def test_full_book_synthesis_rejects_evidence_outside_candidate_inputs(self):
         (self.raw_dir / "第1話.md").write_text(
@@ -1746,6 +2324,14 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
                 "evidence_ids": ["C0001P00001"],
             },
             {
+                "candidate_id": "B0002-glossary-0001",
+                "kind": "glossary",
+                "src": "Alpha",
+                "dst": "阿爾法",
+                "info": "alternate term",
+                "evidence_ids": ["C0001P00001"],
+            },
+            {
                 "candidate_id": "B0001-summary-0001",
                 "kind": "claim",
                 "category": "summary",
@@ -1770,6 +2356,240 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
                 {"C0001P00001": paragraphs[0]},
                 "R001B0001",
             )
+
+    def test_checkpoint_revalidation_restores_one_unique_existing_glossary_candidate(self):
+        paragraph = auto_extract_knowledge.SourceParagraph(
+            source_id="C0001P00001",
+            filename="chapter.md",
+            paragraph_index=1,
+            text="Alpha and Beta appear.",
+        )
+        candidates = [
+            {
+                "candidate_id": "B0001-glossary-0001",
+                "kind": "glossary",
+                "src": "Alpha",
+                "dst": "阿尔法",
+                "info": "term",
+                "evidence_ids": ["C0001P00001"],
+            },
+            {
+                "candidate_id": "B0001-glossary-0002",
+                "kind": "glossary",
+                "src": "Beta",
+                "dst": "贝塔",
+                "info": "term",
+                "evidence_ids": ["C0001P00001"],
+            },
+            {
+                "candidate_id": "B0001-summary-0001",
+                "kind": "claim",
+                "category": "summary",
+                "text": "Synthetic summary.",
+                "evidence_ids": ["C0001P00001"],
+            },
+        ]
+        result = {
+            "glossary": [
+                {
+                    "src": "Alpha",
+                    "dst": "阿尔法",
+                    "info": "term",
+                    "evidence_ids": ["C0001P00001"],
+                }
+            ],
+            "summary_claims": [
+                {
+                    "text": "Synthetic summary.",
+                    "evidence_ids": ["C0001P00001"],
+                }
+            ],
+            "worldbuilding_claims": [],
+            "narrative_voice_claims": [],
+        }
+        with self.assertRaisesRegex(ValueError, "source-term set"):
+            auto_extract_knowledge._validate_full_book_synthesis_result(
+                result,
+                candidates,
+                {paragraph.source_id: paragraph},
+                "R001B0001",
+            )
+
+        validated, restored_ids = (
+            auto_extract_knowledge._validate_full_book_synthesis_result(
+                result,
+                candidates,
+                {paragraph.source_id: paragraph},
+                "R001B0001",
+                recover_missing_unique_glossary_candidate=True,
+                return_restored_glossary_candidate_ids=True,
+            )
+        )
+        restored = [
+            item for item in validated if item["kind"] == "glossary"
+        ]
+        self.assertEqual(restored_ids, ["B0001-glossary-0002"])
+        self.assertEqual(
+            [(item["src"], item["dst"]) for item in restored],
+            [("Alpha", "阿尔法"), ("Beta", "贝塔")],
+        )
+
+    def test_checkpoint_revalidation_rejects_ambiguous_missing_candidate(self):
+        paragraph = auto_extract_knowledge.SourceParagraph(
+            source_id="C0001P00001",
+            filename="chapter.md",
+            paragraph_index=1,
+            text="Alpha and Beta appear.",
+        )
+        candidates = [
+            {
+                "candidate_id": "B0001-glossary-0001",
+                "kind": "glossary",
+                "src": "Alpha",
+                "dst": "阿尔法",
+                "info": "term",
+                "evidence_ids": ["C0001P00001"],
+            },
+            {
+                "candidate_id": "B0001-glossary-0002",
+                "kind": "glossary",
+                "src": "Beta",
+                "dst": "贝塔",
+                "info": "term",
+                "evidence_ids": ["C0001P00001"],
+            },
+            {
+                "candidate_id": "B0002-glossary-0001",
+                "kind": "glossary",
+                "src": "Beta",
+                "dst": "乙塔",
+                "info": "term",
+                "evidence_ids": ["C0001P00001"],
+            },
+            {
+                "candidate_id": "B0001-summary-0001",
+                "kind": "claim",
+                "category": "summary",
+                "text": "Synthetic summary.",
+                "evidence_ids": ["C0001P00001"],
+            },
+        ]
+        result = {
+            "glossary": [
+                {
+                    "src": "Alpha",
+                    "dst": "阿尔法",
+                    "info": "term",
+                    "evidence_ids": ["C0001P00001"],
+                }
+            ],
+            "summary_claims": [
+                {
+                    "text": "Synthetic summary.",
+                    "evidence_ids": ["C0001P00001"],
+                }
+            ],
+            "worldbuilding_claims": [],
+            "narrative_voice_claims": [],
+        }
+        with self.assertRaisesRegex(ValueError, "no unique candidate translation"):
+            auto_extract_knowledge._validate_full_book_synthesis_result(
+                result,
+                candidates,
+                {paragraph.source_id: paragraph},
+                "R001B0001",
+                recover_missing_unique_glossary_candidate=True,
+            )
+
+    def test_checkpoint_revalidation_restores_changed_unique_glossary_translation(self):
+        paragraph = auto_extract_knowledge.SourceParagraph(
+            source_id="C0001P00001",
+            filename="chapter.md",
+            paragraph_index=1,
+            text="Alpha appears.",
+        )
+        candidates = [
+            {
+                "candidate_id": "B0001-glossary-0001",
+                "kind": "glossary",
+                "src": "Alpha",
+                "dst": "阿尔法",
+                "info": "term",
+                "evidence_ids": ["C0001P00001"],
+            },
+            {
+                "candidate_id": "B0001-summary-0001",
+                "kind": "claim",
+                "category": "summary",
+                "text": "Synthetic summary.",
+                "evidence_ids": ["C0001P00001"],
+            },
+        ]
+        result = {
+            "glossary": [
+                {
+                    "src": "Alpha",
+                    "dst": "unapproved translation",
+                    "info": "term",
+                    "evidence_ids": ["C0001P00001"],
+                }
+            ],
+            "summary_claims": [
+                {
+                    "text": "Synthetic summary.",
+                    "evidence_ids": ["C0001P00001"],
+                }
+            ],
+            "worldbuilding_claims": [],
+            "narrative_voice_claims": [],
+        }
+
+        with self.assertRaisesRegex(ValueError, "changed a candidate translation"):
+            auto_extract_knowledge._validate_full_book_synthesis_result(
+                result,
+                candidates,
+                {paragraph.source_id: paragraph},
+                "R001B0001",
+            )
+
+        validated, restored_ids = (
+            auto_extract_knowledge._validate_full_book_synthesis_result(
+                result,
+                candidates,
+                {paragraph.source_id: paragraph},
+                "R001B0001",
+                recover_missing_unique_glossary_candidate=True,
+                return_restored_glossary_candidate_ids=True,
+            )
+        )
+        self.assertEqual(restored_ids, ["B0001-glossary-0001"])
+        self.assertEqual(validated[0]["dst"], "阿尔法")
+
+    def test_full_book_synthesis_prompt_requires_complete_glossary_source_set(self):
+        paragraph = auto_extract_knowledge.SourceParagraph(
+            source_id="B0001-glossary-0001",
+            filename="candidate.json",
+            paragraph_index=1,
+            text=json.dumps(
+                {
+                    "candidate_id": "B0001-glossary-0001",
+                    "kind": "glossary",
+                    "src": "Alpha",
+                    "dst": "阿尔法",
+                    "info": "term",
+                    "evidence_ids": ["C0001P00001"],
+                },
+                ensure_ascii=False,
+            ),
+        )
+        prompt = auto_extract_knowledge._render_full_book_synthesis_prompt(
+            [paragraph]
+        )
+
+        self.assertIn("每个不同的 src", prompt)
+        self.assertIn("每个 src 恰好输出一次", prompt)
+        self.assertIn("唯一 src 集合完全相同", prompt)
+        self.assertIn("已有的候选译名", prompt)
 
     def test_full_book_synthesis_rejects_conflicting_duplicate_glossary_terms(self):
         paragraph = auto_extract_knowledge.SourceParagraph(
@@ -1843,6 +2663,14 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
                 "evidence_ids": ["C0001P00001"],
             },
             {
+                "candidate_id": "B0002-glossary-0001",
+                "kind": "glossary",
+                "src": "Alpha",
+                "dst": "阿爾法",
+                "info": "alternate term",
+                "evidence_ids": ["C0001P00001"],
+            },
+            {
                 "candidate_id": "B0001-summary-0001",
                 "kind": "claim",
                 "category": "summary",
@@ -1875,20 +2703,30 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
                 {paragraph.source_id: paragraph},
                 "R001B0001",
             )
-
-    def test_batch_glossary_merge_compares_translations_not_notes(self):
-        merged = {}
-        auto_extract_knowledge._record_batch_glossary_translation(
-            merged, {"src": "Alpha", "dst": "阿尔法", "info": "人物"}
-        )
-        auto_extract_knowledge._record_batch_glossary_translation(
-            merged, {"src": "Alpha", "dst": "阿尔法", "info": "称谓"}
-        )
-        self.assertEqual(merged, {"Alpha": "阿尔法"})
-
-        with self.assertRaisesRegex(ValueError, "conflicting translations"):
-            auto_extract_knowledge._record_batch_glossary_translation(
-                merged, {"src": "Alpha", "dst": "乙", "info": "称谓"}
+        with self.assertRaisesRegex(ValueError, "changed a candidate translation"):
+            auto_extract_knowledge._validate_full_book_synthesis_result(
+                {
+                    "glossary": [
+                        {
+                            "src": "Alpha",
+                            "dst": "乙",
+                            "info": "term",
+                            "evidence_ids": ["C0001P00001"],
+                        }
+                    ],
+                    "summary_claims": [
+                        {
+                            "text": "Synthetic summary.",
+                            "evidence_ids": ["C0001P00001"],
+                        }
+                    ],
+                    "worldbuilding_claims": [],
+                    "narrative_voice_claims": [],
+                },
+                candidates,
+                {paragraph.source_id: paragraph},
+                "R001B0001",
+                recover_missing_unique_glossary_candidate=True,
             )
 
     def test_full_book_synthesis_uses_bounded_hierarchical_rounds(self):
@@ -2480,7 +3318,7 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
         self.assertEqual(raised.exception.code, 1)
         self.assertIn("Inspect the candidate run record", stderr.getvalue())
         self.assertIn("before retrying", stderr.getvalue())
-        self.assertNotIn("RuntimeError", stderr.getvalue())
+        self.assertIn("error type: RuntimeError", stderr.getvalue())
         self.assertNotIn("SYNTHETIC_PRIVATE_ERROR", stderr.getvalue())
 
     def test_cli_reports_source_limit_without_sensitive_error_text(self):
@@ -2520,6 +3358,7 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
             expected_source_root=str(source_root),
             expected_ai_root=str(ai_root),
             expected_manifest="source_manifest.json",
+            edition_manifest="source_editions_manifest.json",
             expected_model_id="request-model",
             expected_tokenizer_sha256="a" * 64,
             source_manifest="source_manifest.json",
@@ -2528,7 +3367,11 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
             patch.object(Config, "WORKSPACE_DIR", str(workspace)),
             patch.object(Config, "RAW_DIR", str(source_root)),
             patch.object(Config, "AI_EDITION_ROOT", str(ai_root)),
-            patch.object(Config, "SOURCE_MANIFEST_PATH", "source_manifest.json"),
+            patch.object(
+                Config,
+                "SOURCE_MANIFEST_PATH",
+                "source_editions_manifest.json",
+            ),
             patch.object(Config, "KNOWLEDGE_MODEL", "configured-model"),
             patch(
                 "scripts.auto_extract_knowledge.get_primary_provider_route",
@@ -2540,6 +3383,20 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
                 stack.enter_context(item)
             result = auto_extract_knowledge._validate_bounded_cli_bindings(args)
             self.assertEqual(result, str(candidate_dir.resolve(strict=False)))
+
+            args.edition_manifest = "source_manifest.json"
+            with self.assertRaisesRegex(
+                ValueError, "Configured edition manifest differs"
+            ):
+                auto_extract_knowledge._validate_bounded_cli_bindings(args)
+            args.edition_manifest = "source_editions_manifest.json"
+
+            args.source_manifest = "other_source_manifest.json"
+            with self.assertRaisesRegex(
+                ValueError, "Selected source manifest differs"
+            ):
+                auto_extract_knowledge._validate_bounded_cli_bindings(args)
+            args.source_manifest = "source_manifest.json"
 
             args.expected_ai_root = str(workspace / "changed-ai-root")
             with self.assertRaisesRegex(ValueError, "AI root differs"):
@@ -2572,6 +3429,7 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
             expected_source_root=str(source_root),
             expected_ai_root=str(ai_root),
             expected_manifest="source_manifest.json",
+            edition_manifest="source_editions_manifest.json",
             expected_model_id="request-model",
             expected_tokenizer_sha256="a" * 64,
             expected_provider_id="pool-main",
@@ -2586,7 +3444,11 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
             patch.object(Config, "WORKSPACE_DIR", str(workspace)),
             patch.object(Config, "RAW_DIR", str(source_root)),
             patch.object(Config, "AI_EDITION_ROOT", str(ai_root)),
-            patch.object(Config, "SOURCE_MANIFEST_PATH", "source_manifest.json"),
+            patch.object(
+                Config,
+                "SOURCE_MANIFEST_PATH",
+                "source_editions_manifest.json",
+            ),
             patch.object(Config, "KNOWLEDGE_MODEL", "configured-model"),
             patch(
                 "scripts.auto_extract_knowledge.get_primary_provider_route",
@@ -2773,6 +3635,6 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
 
         self.assertEqual(raised.exception.code, 1)
         self.assertIn("before retrying", stderr.getvalue())
-        self.assertNotIn("ValueError", stderr.getvalue())
+        self.assertIn("error type: ValueError", stderr.getvalue())
         load_config.assert_called_once_with(project=None, config_file=None)
         extract.assert_not_awaited()

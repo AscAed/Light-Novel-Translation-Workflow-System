@@ -1,3 +1,4 @@
+import copy
 import hashlib
 import json
 import tempfile
@@ -13,8 +14,11 @@ from source_ingestion import (
     collect_source,
     materialize_episode_markdown,
 )
+from knowledge_cost_budget import estimate_knowledge_cost_budget
 from story_summary_review import (
+    _validate_claim_evidence_records,
     _validate_claim_evidence_text,
+    _validate_summary_provenance,
     create_summary_review_template,
     load_reviewed_story_summary,
     publish_reviewed_summary,
@@ -172,6 +176,53 @@ class StorySummaryReviewTests(unittest.TestCase):
             "First\nSecond",
         )
 
+    def test_claim_evidence_record_limit_matches_shared_contract(self):
+        paragraph_locations = {
+            f"C0001P{index:05d}": ("chapter.md", index)
+            for index in range(1, 102)
+        }
+        source_ids = list(paragraph_locations)
+        record = {
+            "claim_id": "B0001-summary-0001",
+            "category": "summary",
+            "batch_id": "B0001",
+            "claim_text": "Synthetic summary claim.",
+            "claim_sha256": hashlib.sha256(
+                b"Synthetic summary claim."
+            ).hexdigest(),
+            "evidence": [
+                {
+                    "source_id": source_id,
+                    "filename": "chapter.md",
+                    "paragraph_index": index,
+                }
+                for index, source_id in enumerate(source_ids[:100], start=1)
+            ],
+        }
+
+        validated = _validate_claim_evidence_records(
+            [record],
+            paragraph_locations=paragraph_locations,
+            source_ids_by_batch={"B0001": set(source_ids)},
+            allowed_batch_ids={"B0001"},
+        )
+        self.assertEqual(len(validated[0]["evidence"]), 100)
+
+        record["evidence"].append(
+            {
+                "source_id": source_ids[100],
+                "filename": "chapter.md",
+                "paragraph_index": 101,
+            }
+        )
+        with self.assertRaisesRegex(ValueError, "invalid claim locations"):
+            _validate_claim_evidence_records(
+                [record],
+                paragraph_locations=paragraph_locations,
+                source_ids_by_batch={"B0001": set(source_ids)},
+                allowed_batch_ids={"B0001"},
+            )
+
     def test_full_book_paragraph_count_must_match_source(self):
         source = {
             **self.provenance["source_files"][0],
@@ -269,14 +320,36 @@ class StorySummaryReviewTests(unittest.TestCase):
             "input_characters": 100,
             "input_character_limit": 500,
         }
+        provenance["producer"] = {
+            "script": "scripts/auto_extract_knowledge.py",
+            "provider_id": "pool-main",
+            "model": "gemini-3.6-flash",
+        }
         provenance["token_budget"] = {
             "tokenizer_sha256": "a" * 64,
+            "tokenizer_compatibility": "approximate",
+            "tokenizer_source_model_id": "gemini-3.5-flash",
+            "tokenizer_artifact_id": (
+                "google/gemma-4-E4B-it@4ecc2ba63bcac23ba4a767fc87025b1450f84c9c/"
+                "tokenizer.json#sha256=91d9cf86906f78e197021fda88214d448e5c120665d0243a8e776e046986c6bc"
+            ),
+            "tokenizer_approximation_opt_in": True,
             "context_window_tokens": 4096,
+            "model_max_input_tokens": 1500,
             "max_output_tokens_per_request": 512,
             "safety_margin_tokens": 256,
             "message_overhead_tokens": 32,
-            "max_input_tokens_per_request": 3328,
+            "max_input_tokens_per_request": 1244,
             "max_provider_calls": 10,
+            "provider_cost_estimate": estimate_knowledge_cost_budget(
+                cost_unit="USD",
+                input_price_per_million_tokens=0.5,
+                output_price_per_million_tokens=2,
+                max_estimated_cost=1,
+                max_input_tokens_per_request=1244,
+                max_output_tokens_per_request=512,
+                max_provider_calls=10,
+            ),
             "provider_call_count": 1,
             "total_estimated_input_tokens": 100,
             "batches": [
@@ -309,6 +382,45 @@ class StorySummaryReviewTests(unittest.TestCase):
                 ],
             }
         ]
+        provenance["batch_excluded_candidates"] = [
+            {
+                "candidate_id": "B0001-glossary-rejected-0001",
+                "batch_id": "B0001",
+                "kind": "glossary",
+                "rejection_code": "term_absent_from_cited_evidence",
+                "src": "Absent synthetic term",
+                "dst": "Absent synthetic translation",
+                "info": "Synthetic rejected candidate",
+                "evidence": [
+                    {
+                        "source_id": "C0001P00002",
+                        "filename": source_filename,
+                        "paragraph_index": 2,
+                    }
+                ],
+            }
+        ]
+        input_only_provenance = copy.deepcopy(provenance)
+        input_only_provenance["token_budget"].update(
+            {
+                "context_window_tokens": None,
+                "model_max_input_tokens": 1500,
+                "max_input_tokens_per_request": 1244,
+            }
+        )
+        _validate_summary_provenance(input_only_provenance)
+        tampered_cost_provenance = copy.deepcopy(input_only_provenance)
+        tampered_cost_provenance["token_budget"]["provider_cost_estimate"][
+            "estimated_cost_at_request_limits"
+        ] += 1
+        with self.assertRaisesRegex(ValueError, "provider cost"):
+            _validate_summary_provenance(tampered_cost_provenance)
+        refused_approximation = copy.deepcopy(input_only_provenance)
+        refused_approximation["token_budget"][
+            "tokenizer_approximation_opt_in"
+        ] = False
+        with self.assertRaisesRegex(ValueError, "Approximate tokenizer"):
+            _validate_summary_provenance(refused_approximation)
         (self.knowledge_root / "KNOWLEDGE_PROVENANCE_draft.json").write_text(
             json.dumps(provenance, ensure_ascii=False, indent=2),
             encoding="utf-8",
@@ -338,6 +450,28 @@ class StorySummaryReviewTests(unittest.TestCase):
             ],
             "C0001P00001",
         )
+        self.assertEqual(
+            bundle["source_provenance"]["token_budget"][
+                "tokenizer_compatibility"
+            ],
+            "approximate",
+        )
+        self.assertEqual(
+            bundle["source_provenance"]["batch_excluded_candidates"][0][
+                "candidate_id"
+            ],
+            "B0001-glossary-rejected-0001",
+        )
+        rejected_term_in_citation = copy.deepcopy(provenance)
+        rejected_term_in_citation["batch_excluded_candidates"][0]["src"] = (
+            "Second paragraph."
+        )
+        with self.assertRaisesRegex(ValueError, "present in its cited evidence"):
+            verify_summary_sources(
+                str(self.archive_root),
+                "source_manifest.json",
+                rejected_term_in_citation,
+            )
 
     def test_synthesized_claim_evidence_survives_summary_approval(self):
         provenance = json.loads(
@@ -374,6 +508,7 @@ class StorySummaryReviewTests(unittest.TestCase):
             "max_input_tokens_per_request": 3328,
             "max_provider_calls": 10,
             "provider_call_count": 3,
+            "provider_attempt_count": 4,
             "total_estimated_input_tokens": 150,
             "extraction_provider_call_count": 2,
             "synthesis_provider_call_count": 1,
@@ -409,6 +544,12 @@ class StorySummaryReviewTests(unittest.TestCase):
                     "batches": [
                         {
                             "batch_id": "R001B0001",
+                            "request_id": (
+                                "synthesis-R001B0001-retry-0001"
+                            ),
+                            "supersedes_request_id": (
+                                "synthesis-R001B0001"
+                            ),
                             "input_candidate_ids": [
                                 "B0001-summary-0001",
                                 "B0002-summary-0001",
@@ -497,6 +638,9 @@ class StorySummaryReviewTests(unittest.TestCase):
         source_provenance = bundle["source_provenance"]
         self.assertEqual(
             source_provenance["token_budget"]["provider_call_count"], 3
+        )
+        self.assertEqual(
+            source_provenance["token_budget"]["provider_attempt_count"], 4
         )
         self.assertEqual(
             source_provenance["claim_evidence"][0]["batch_id"],

@@ -13,11 +13,16 @@ from api_pool_diagnostics import (
     _MAX_PROFILE_BYTES,
     diagnose_api_pool,
     load_api_profile_metadata_routes,
+    load_api_profile_dedicated_model_routes,
     load_api_profile_knowledge_capability,
     load_api_profile_role_capability,
     load_api_profile_routes,
 )
-from model_capability_store import endpoint_fingerprint, save_registry
+from model_capability_store import (
+    endpoint_fingerprint,
+    save_registry,
+    unknown_reasoning_capability,
+)
 
 
 _ROLES = (
@@ -198,6 +203,64 @@ def _write_profile(path, profile):
     )
 
 
+def _tokenizer_identity(
+    model_id,
+    *,
+    tokenizer_path=None,
+    tokenizer_sha256="a" * 64,
+    max_input_tokens=None,
+):
+    return {
+        "tokenizer_path": tokenizer_path
+        or str(Path("C:/synthetic-tokenizers") / f"{model_id}.json"),
+        "tokenizer_sha256": tokenizer_sha256,
+        "tokenizer_source_model_id": model_id,
+        "tokenizer_compatibility": "exact",
+        "tokenizer_artifact_id": f"synthetic:{model_id}:tokenizer.json",
+        "reasoning": unknown_reasoning_capability(),
+        "official_model_id": "",
+        "field_sources": {
+            "tokenizer": None,
+            "context_window_tokens": None,
+            "max_output_tokens": None,
+            "max_input_tokens": None,
+        },
+        "max_input_tokens": max_input_tokens,
+    }
+
+
+def _v5_capability(record):
+    model_id = record["request_model_id"]
+    tokenizer_present = bool(record["tokenizer_path"])
+    return {
+        **record,
+        "reasoning": record.get("reasoning", unknown_reasoning_capability()),
+        "official_model_id": record.get("official_model_id", ""),
+        "field_sources": record.get(
+            "field_sources",
+            {
+                "tokenizer": None,
+                "context_window_tokens": None,
+                "max_output_tokens": None,
+                "max_input_tokens": None,
+            },
+        ),
+        "max_input_tokens": record.get("max_input_tokens"),
+        "tokenizer_source_model_id": record.get(
+            "tokenizer_source_model_id",
+            model_id if tokenizer_present else "",
+        ),
+        "tokenizer_compatibility": record.get(
+            "tokenizer_compatibility",
+            "exact" if tokenizer_present else "unknown",
+        ),
+        "tokenizer_artifact_id": record.get(
+            "tokenizer_artifact_id",
+            f"synthetic:{model_id}:tokenizer.json" if tokenizer_present else "",
+        ),
+    }
+
+
 class ApiPoolDiagnosticsTests(unittest.TestCase):
     def test_v10_profile_reports_rework_route_without_legacy_missing_role(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -234,6 +297,7 @@ class ApiPoolDiagnosticsTests(unittest.TestCase):
                         "source_kind": "unknown",
                         "source_reference": "",
                         "source_checked_at": "",
+                        **_tokenizer_identity("model-sentinel"),
                     }
                 ],
                 path.with_name("model-capabilities.json"),
@@ -273,6 +337,7 @@ class ApiPoolDiagnosticsTests(unittest.TestCase):
                         "source_kind": "unknown",
                         "source_reference": "",
                         "source_checked_at": "",
+                        **_tokenizer_identity("model-sentinel"),
                     }
                 ],
                 path.with_name("model-capabilities.json"),
@@ -311,6 +376,7 @@ class ApiPoolDiagnosticsTests(unittest.TestCase):
                         "source_kind": "unknown",
                         "source_reference": "",
                         "source_checked_at": "",
+                        **_tokenizer_identity("review-model"),
                     }
                 ],
                 path.with_name("model-capabilities.json"),
@@ -373,6 +439,7 @@ class ApiPoolDiagnosticsTests(unittest.TestCase):
                         "source_kind": "unknown",
                         "source_reference": "",
                         "source_checked_at": "",
+                        **_tokenizer_identity("metadata-model"),
                     }
                 ],
                 path.with_name("model-capabilities.json"),
@@ -416,6 +483,7 @@ class ApiPoolDiagnosticsTests(unittest.TestCase):
                         "source_kind": "unknown",
                         "source_reference": "",
                         "source_checked_at": "",
+                        **_tokenizer_identity("complex-model"),
                     }
                 ],
                 path.with_name("model-capabilities.json"),
@@ -455,6 +523,83 @@ class ApiPoolDiagnosticsTests(unittest.TestCase):
         self.assertNotIn("API_DIAG_SCHEMA_UNSUPPORTED", codes)
         self.assertIn("API_DIAG_LEGACY_SCHEMA", codes)
 
+    def test_gemini_diagnostics_show_tier_and_dimension_without_sensitive_fields(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "api-pool.json"
+            profile = _current_gemini_profile()
+            for binding in (profile["decision"], profile["embedding"]):
+                binding["model_origin_class"] = "overseas"
+                binding["model_producer"] = "producer-sentinel"
+                binding["model_origin_verified_at"] = "2026-11-28"
+            profile["decision"]["model_origin_evidence"] = (
+                "origin-evidence-sentinel"
+            )
+            profile["embedding"]["model_origin_evidence"] = (
+                "embedding-evidence-sentinel"
+            )
+            _write_profile(path, profile)
+
+            with (
+                patch("api_pool_store.read_secret") as read_secret,
+                patch("credential_store.read_secret") as credential_read_secret,
+                patch(
+                    "urllib.request.urlopen",
+                    side_effect=AssertionError("network"),
+                ),
+            ):
+                findings = diagnose_api_pool(path)
+
+        output = "\n".join(finding.message for finding in findings)
+        self.assertNotIn(
+            "API_DIAG_GOOGLE_TIER_UNKNOWN",
+            {finding.code for finding in findings},
+        )
+        read_secret.assert_not_called()
+        credential_read_secret.assert_not_called()
+        self.assertIn(
+            "Google 数据层级声明(未远端核验)=paid",
+            output,
+        )
+        self.assertIn("output_dimensionality=768", output)
+        self.assertNotIn("TranslatorAI/Decision/", output)
+        self.assertNotIn("TranslatorAI/Embedding/", output)
+        self.assertNotIn("producer-sentinel", output)
+        self.assertNotIn("origin-evidence-sentinel", output)
+        self.assertNotIn("embedding-evidence-sentinel", output)
+
+        profile["embedding"]["output_dimensionality"] = None
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "api-pool.json"
+            _write_profile(path, profile)
+            findings = diagnose_api_pool(path)
+
+        embedding_message = next(
+            finding.message
+            for finding in findings
+            if finding.code == "API_DIAG_EMBEDDING"
+        )
+        self.assertIn("output_dimensionality=API 默认", embedding_message)
+
+    def test_unknown_google_data_tier_is_reported_as_a_request_blocker(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "api-pool.json"
+            profile = _current_gemini_profile()
+            profile["decision"]["google_data_tier"] = "unknown"
+            profile["embedding"]["google_data_tier"] = "unknown"
+            _write_profile(path, profile)
+
+            findings = diagnose_api_pool(path)
+
+        tier_findings = [
+            finding
+            for finding in findings
+            if finding.code == "API_DIAG_GOOGLE_TIER_UNKNOWN"
+        ]
+        self.assertEqual(len(tier_findings), 1)
+        self.assertIn("Decision", tier_findings[0].message)
+        self.assertIn("Embedding", tier_findings[0].message)
+        self.assertIn("授权预检拒绝", tier_findings[0].message)
+
     def test_route_loader_returns_only_validated_non_secret_fields(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "api-pool.json"
@@ -489,6 +634,69 @@ class ApiPoolDiagnosticsTests(unittest.TestCase):
 
             with self.assertRaisesRegex(ValueError, "API_DIAG_PROFILE_INVALID"):
                 load_api_profile_routes(path)
+
+    def test_dedicated_route_loader_returns_only_safe_gemini_bindings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "api-pool.json"
+            _write_profile(path, _current_gemini_profile())
+
+            with (
+                patch("api_pool_store.read_secret") as read_secret,
+                patch("credential_store.read_secret") as credential_read_secret,
+            ):
+                routes = load_api_profile_dedicated_model_routes(path)
+
+        read_secret.assert_not_called()
+        credential_read_secret.assert_not_called()
+        self.assertEqual(
+            routes,
+            {
+                "@decision": {
+                    "route_id": "decision",
+                    "provider_id": "gemini-decision",
+                    "base_url": "https://generativelanguage.googleapis.com",
+                    "model": "gemini-decision-1",
+                    "protocol": "google-decisions",
+                    "model_origin_class": "unknown",
+                },
+                "@embedding": {
+                    "route_id": "embedding",
+                    "provider_id": "gemini",
+                    "base_url": "https://generativelanguage.googleapis.com",
+                    "model": "gemini-embedding-2",
+                    "protocol": "google-genai",
+                    "model_origin_class": "unknown",
+                },
+            },
+        )
+        self.assertNotIn("credential_ref", json.dumps(routes))
+
+    def test_dedicated_embedding_route_uses_validated_openai_compatible_endpoint(self):
+        profile = _current_gemini_profile()
+        profile["embedding"] = {
+            "provider": "embedder",
+            "protocol": "openai-compatible",
+            "base_url": "https://embed.example/private/v1",
+            "model": "gemini-embedding-2",
+            "credential_ref": (
+                "TranslatorAI/Embedding/00000000000000000000000000000003"
+            ),
+            "grants": ["source_text"],
+            "model_origin_class": "unknown",
+            "model_producer": "",
+            "model_origin_evidence": "",
+            "model_origin_verified_at": "",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "api-pool.json"
+            _write_profile(path, profile)
+            routes = load_api_profile_dedicated_model_routes(path)
+
+        self.assertEqual(
+            routes["@embedding"]["base_url"],
+            "https://embed.example/private/v1",
+        )
+        self.assertEqual(routes["@embedding"]["provider_id"], "embedder")
 
     def test_metadata_routes_are_active_granted_exact_and_secret_free(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -537,6 +745,10 @@ class ApiPoolDiagnosticsTests(unittest.TestCase):
                         "protocol": "openai-compatible-chat",
                         "tokenizer_path": str(Path(directory) / "main.json"),
                         "tokenizer_sha256": "a" * 64,
+                        **_tokenizer_identity(
+                            "model-sentinel",
+                            tokenizer_path=str(Path(directory) / "main.json"),
+                        ),
                         "context_window_tokens": 8192,
                         "max_output_tokens": 2048,
                         "source_kind": "channel_docs",
@@ -619,6 +831,10 @@ class ApiPoolDiagnosticsTests(unittest.TestCase):
                         "protocol": "openai-compatible-chat",
                         "tokenizer_path": tokenizer_path,
                         "tokenizer_sha256": "a" * 64,
+                        **_tokenizer_identity(
+                            "model-sentinel",
+                            tokenizer_path=tokenizer_path,
+                        ),
                         "context_window_tokens": 8192,
                         "max_output_tokens": 2048,
                         "source_kind": "channel_docs",
@@ -657,6 +873,67 @@ class ApiPoolDiagnosticsTests(unittest.TestCase):
         self.assertNotIn("source_reference", capability)
         self.assertNotIn("credential_ref", capability)
 
+    def test_approximate_tokenizer_requires_explicit_opt_in_and_is_returned(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "api-pool.json"
+            profile = _current_profile()
+            profile["pool"]["main"]["model"] = "gemini-3.6-flash"
+            _write_profile(path, profile)
+            record = {
+                "provider_id": "pool-main",
+                "request_model_id": "gemini-3.6-flash",
+                "endpoint_sha256": endpoint_fingerprint(
+                    profile["pool"]["main"]["base_url"]
+                ),
+                "protocol": "openai-compatible-chat",
+                "tokenizer_path": str(Path(directory) / "tokenizer.json"),
+                "tokenizer_sha256": "a" * 64,
+                "tokenizer_source_model_id": "gemini-3.5-flash",
+                "tokenizer_compatibility": "approximate",
+                "tokenizer_artifact_id": (
+                    "google/gemma-4-E4B-it@4ecc2ba63bcac23ba4a767fc87025b1450f84c9c/"
+                    "tokenizer.json#sha256=91d9cf86906f78e197021fda88214d448e5c120665d0243a8e776e046986c6bc"
+                ),
+                "context_window_tokens": 1_000_000,
+                "max_input_tokens": 1_048_576,
+                "max_output_tokens": 65_536,
+                "source_kind": "unknown",
+                "source_reference": "",
+                "source_checked_at": "",
+                "reasoning": unknown_reasoning_capability(),
+                "official_model_id": "gemini-3.6-flash",
+                "field_sources": {
+                    "tokenizer": None,
+                    "context_window_tokens": None,
+                    "max_output_tokens": None,
+                    "max_input_tokens": None,
+                },
+            }
+            save_registry(
+                [record],
+                path.with_name("model-capabilities.json"),
+            )
+            with patch(
+                "api_pool_diagnostics.tokenizer_match_status",
+                return_value="match",
+            ):
+                with self.assertRaisesRegex(
+                    ValueError,
+                    "API_DIAG_TOKENIZER_APPROXIMATE",
+                ):
+                    load_api_profile_knowledge_capability(path)
+                capability = load_api_profile_knowledge_capability(
+                    path,
+                    allow_approximate_tokenizer=True,
+                )
+
+        self.assertEqual(capability["tokenizer_compatibility"], "approximate")
+        self.assertEqual(
+            capability["tokenizer_source_model_id"],
+            "gemini-3.5-flash",
+        )
+        self.assertIn("sha256=", capability["tokenizer_artifact_id"])
+
     def test_knowledge_capability_uses_legacy_proofread_route(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "api-pool.json"
@@ -673,6 +950,7 @@ class ApiPoolDiagnosticsTests(unittest.TestCase):
                         "protocol": "openai-compatible-chat",
                         "tokenizer_path": str(Path(directory) / "tokenizer.json"),
                         "tokenizer_sha256": "b" * 64,
+                        **_tokenizer_identity("model-sentinel"),
                         "context_window_tokens": 8192,
                         "max_output_tokens": 2048,
                         "source_kind": "unknown",
@@ -727,6 +1005,7 @@ class ApiPoolDiagnosticsTests(unittest.TestCase):
                         "protocol": "openai-compatible-chat",
                         "tokenizer_path": str(Path(directory) / "review.json"),
                         "tokenizer_sha256": "e" * 64,
+                        **_tokenizer_identity("review-model"),
                         "context_window_tokens": 64000,
                         "max_output_tokens": 4096,
                         "source_kind": "provider_docs",
@@ -783,6 +1062,7 @@ class ApiPoolDiagnosticsTests(unittest.TestCase):
                         "protocol": "openai-compatible-chat",
                         "tokenizer_path": str(Path(directory) / "tokenizer.json"),
                         "tokenizer_sha256": "c" * 64,
+                        **_tokenizer_identity("model-sentinel"),
                         "context_window_tokens": 8192,
                         "max_output_tokens": 2048,
                         "source_kind": "unknown",
@@ -802,7 +1082,7 @@ class ApiPoolDiagnosticsTests(unittest.TestCase):
                 ):
                     load_api_profile_knowledge_capability(path)
 
-    def test_knowledge_capability_requires_registered_context_and_output_limits(self):
+    def test_knowledge_capability_requires_a_verified_input_bound_and_output_limit(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "api-pool.json"
             profile = _current_profile()
@@ -818,6 +1098,7 @@ class ApiPoolDiagnosticsTests(unittest.TestCase):
                         "protocol": "openai-compatible-chat",
                         "tokenizer_path": str(Path(directory) / "tokenizer.json"),
                         "tokenizer_sha256": "d" * 64,
+                        **_tokenizer_identity("model-sentinel"),
                         "context_window_tokens": None,
                         "max_output_tokens": 2048,
                         "source_kind": "unknown",
@@ -837,6 +1118,52 @@ class ApiPoolDiagnosticsTests(unittest.TestCase):
                     "API_DIAG_CAPABILITY_LIMITS_INCOMPLETE",
                 ):
                     load_api_profile_knowledge_capability(path)
+
+    def test_knowledge_capability_accepts_published_max_input_without_context(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "api-pool.json"
+            profile = _current_profile()
+            _write_profile(path, profile)
+            save_registry(
+                [
+                    {
+                        "provider_id": "pool-main",
+                        "request_model_id": "model-sentinel",
+                        "endpoint_sha256": endpoint_fingerprint(
+                            profile["pool"]["main"]["base_url"]
+                        ),
+                        "protocol": "openai-compatible-chat",
+                        "tokenizer_path": str(Path(directory) / "tokenizer.json"),
+                        "tokenizer_sha256": "d" * 64,
+                        **_tokenizer_identity("model-sentinel"),
+                        "context_window_tokens": None,
+                        "max_input_tokens": 8192,
+                        "max_output_tokens": 2048,
+                        "source_kind": "unknown",
+                        "source_reference": "",
+                        "source_checked_at": "",
+                        "reasoning": unknown_reasoning_capability(),
+                        "official_model_id": "model-sentinel",
+                        "field_sources": {
+                            "tokenizer": None,
+                            "context_window_tokens": None,
+                            "max_output_tokens": None,
+                            "max_input_tokens": None,
+                        },
+                    }
+                ],
+                path.with_name("model-capabilities.json"),
+            )
+
+            with patch(
+                "api_pool_diagnostics.tokenizer_match_status",
+                return_value="match",
+            ):
+                capability = load_api_profile_knowledge_capability(path)
+
+        self.assertIsNone(capability["context_window_tokens"])
+        self.assertEqual(capability["max_input_tokens"], 8192)
+        self.assertEqual(capability["max_output_tokens"], 2048)
 
     def test_current_profile_reports_routes_without_secrets_or_sensitive_url_parts(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -879,7 +1206,10 @@ class ApiPoolDiagnosticsTests(unittest.TestCase):
             root = Path(directory)
             profile_path = root / "TranslatorAI" / "api-pool.json"
             profile_path.parent.mkdir()
-            _write_profile(profile_path, _current_gemini_profile())
+            profile = _current_gemini_profile()
+            profile["decision"]["google_data_tier"] = "unknown"
+            profile["embedding"]["google_data_tier"] = "unknown"
+            _write_profile(profile_path, profile)
             environment = os.environ.copy()
             if sys.platform == "win32":
                 environment["LOCALAPPDATA"] = directory
@@ -909,6 +1239,12 @@ class ApiPoolDiagnosticsTests(unittest.TestCase):
         self.assertNotIn("[API_DIAG_SCHEMA_UNSUPPORTED]", result.stdout)
         self.assertIn("model-sentinel", result.stdout)
         self.assertIn("[API_DIAG_EXTERNAL_UNVERIFIED]", result.stdout)
+        self.assertIn(
+            "Google 数据层级声明(未远端核验)=unknown",
+            result.stdout,
+        )
+        self.assertIn("[API_DIAG_GOOGLE_TIER_UNKNOWN]", result.stdout)
+        self.assertIn("output_dimensionality=768", result.stdout)
 
     def test_legacy_profile_is_reported_and_missing_current_roles_are_named(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1100,8 +1436,41 @@ class ApiPoolDiagnosticsTests(unittest.TestCase):
         self.assertIn("API_DIAG_CAPABILITY_INCOMPLETE", codes)
         self.assertIn("context=8192", output)
         self.assertIn("output=2048", output)
+        self.assertIn("reasoning=unknown, evidence_claim=unknown", output)
         self.assertNotIn("PRIVATE-SOURCE-REFERENCE-SENTINEL", output)
         self.assertNotIn("TranslatorAI/API/", output)
+
+    def test_capability_for_a_different_protocol_is_not_reused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "api-pool.json"
+            profile = _current_profile()
+            _write_profile(path, profile)
+            save_registry(
+                [
+                    {
+                        "provider_id": "pool-main",
+                        "request_model_id": "model-sentinel",
+                        "endpoint_sha256": endpoint_fingerprint(
+                            profile["pool"]["main"]["base_url"]
+                        ),
+                        "protocol": "openai-responses",
+                        "tokenizer_path": "",
+                        "tokenizer_sha256": "",
+                        "context_window_tokens": 8192,
+                        "max_output_tokens": 2048,
+                        "source_kind": "unknown",
+                        "source_reference": "",
+                        "source_checked_at": "",
+                    }
+                ],
+                path.with_name("model-capabilities.json"),
+            )
+
+            findings = diagnose_api_pool(path)
+
+        codes = {finding.code for finding in findings}
+        self.assertIn("API_DIAG_CAPABILITY_UNKNOWN", codes)
+        self.assertNotIn("API_DIAG_CAPABILITY_DECLARED", codes)
 
     def test_capability_for_a_different_endpoint_is_not_reused(self):
         with tempfile.TemporaryDirectory() as directory:

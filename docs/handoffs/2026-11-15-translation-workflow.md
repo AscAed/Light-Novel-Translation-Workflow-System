@@ -1,5 +1,171 @@
 # 翻译工作流续接交接
 
+## 2026-12-01 evidence 审阅组件增量
+
+- `部分实现` `knowledge_evidence_diagnostics.py` 可对调用者已验证的内存数据产生不包含正文的差异报告，绑定综合结果、候选和来源文本摘要；审阅包包含敏感正文，只应在获授权的本地上下文处理。组件可在内存中校验关联候选的证据替换并重新执行综合严格校验；结果不是身份认证、语义审核通过或发布回执。
+- `已实现` 综合校验使用规范化后的证据 ID 进行输入范围判断并输出规范 ID，避免合法简写通过段落解析后被原始 ID 比对误拒绝。
+- `未验证` 当前组件尚未接入真实 checkpoint、CLI、审核 AI 或账本；尚无持久化审阅记录、篡改检测和发布链路。本轮未对 retry-0005/0006 运行新诊断，不能据此认定其可恢复；仍须保留原 checkpoint 和 failure，不发送新 Provider 请求。
+
+## 2026-12-01 当前 checkpoint-only 恢复断点
+
+- `当前状态` 当前 checkout 为 `D:\OWN\Programming\AI\TranslatorAI\Light Novel Translation Workflow System`，branch `codex/translation-workflow-audit-20261117`，HEAD `3d38478334d6dbe37a98ab792fa904efb51c35b5`。混合工作树中有大量既有修改；本次续接保留全部既有修改，仅更新 K5 活动状态文档，未暂存、提交、重置或清理。
+- `K5 checkpoint-only 修复` `api_pool_runtime.py` 新增只读取非秘密 API route 的配置环境加载器；不读 Secret Store，不向子进程暴露懒加载凭据 profile 路径，过滤继承的常见 API credential env。CLI 仅在选择本地 checkpoint 重验时使用。ledger 现能沿已有失败 retry 链找到最新 checkpoint；已本地校验的 checkpoint 会复用，不重复处理，并保留历史 failure。
+- `当前 K5 结果` 对 `k5-jyqf-gemini36-20261130-05` 的 retry-0006 返回 HTTP 200 后以来源词集合校验失败。随后 checkpoint-only 重验通过只读预算预检并复用 18 个抽取 checkpoint；受限恢复在内存补回一项唯一候选后，仍因 evidence ID 超出本轮候选输入而失败。未生成 `.revalidation.json`、知识草稿、provenance 或 `complete.json`，没有改写 Provider checkpoint。retry-0005 的计数诊断仍确认一个越界 evidence ID 不在源段落索引、同一来源词有多个候选证据且无唯一精确文本匹配；retry-0006 响应正文未读取或记录。
+- `用户授权` 跳过 JYQF 旧 `-01..04` 服务端对账；不因此对账或修改旧 run。用户批注“明确授权”已用于发送独立 retry-0006；该授权已消费，retry-0007 或任何新 Provider 请求需要新的明确授权。默认无本地 cap，渠道费率、配额及账单未知。
+- `实现与验证` 相关 Python 文件 `py_compile` 与 `git diff --check` 通过。最终定向命令 `.venv\\Scripts\\python.exe -m unittest tests.test_api_pool_runtime tests.test_knowledge_extraction_execution tests.test_knowledge_extraction_unit tests.test_story_summary_review tests.test_translator_cli -q`：276 项运行、1 项 Windows 能力跳过、其余通过。整仓 `.venv\\Scripts\\python.exe scripts\\run_unit_tests.py`：1,752 项运行、9 项 Windows 能力跳过、其余通过（198.988 秒）；`.venv\\Scripts\\python.exe tests\\run_tests.py`：本机 loopback mock E2E 7 项通过（276.635 秒，退出码 0）。Windows TTY smoke 以隔离合成 profile 调用本机 loopback 一次并通过草稿、provenance 和来源哈希断言；未调用真实 Provider。
+- `下一步` K5-2 仍需有效的综合输出与完整 provenance；当前 retry-0005/0006 都不能通过证据范围校验。保留所有 response checkpoint 和 failure，不放宽 evidence 契约。后续若要改变无效 evidence 的修复/拒绝规则，先形成可审阅的确定性映射与 provenance 方案；若选择真实 Provider retry，须重新授权。只有 K5-2 完整产物才可进入 K5-3 逐证据审核和 K5-4 bundle-bound reviewed 知识发布；88 话正式翻译仍待完整人工计划审批。
+
+## 2026-12-01 状态快照：retry-0004 返回后
+
+本节记录 retry-0004 响应保存后的状态；retry-0005 之后的当前状态以本文顶部 checkpoint-only 恢复断点为准。
+
+- `bundle` run identity 绑定的 `book-ai.json` 位于 `projects/祝福のネトラレラ/RAWs_AI/collections/1eeeb07b599ea6f676e1bd5ec7b9d03a1af9134f47d7ea1c0a08299403d5437d/a18583594b3596270b8655c7c5e6534daab686d3a47defa1fb6f0e1ea7740f27/book-ai.json`；当前 SHA-256 与 identity 记录值一致。后文声称该 bundle 缺失/待找回的诊断为过时结论，以本更正为准。
+- `术语集合` 使用已验证 bundle 和 18 个 batch checkpoint 本地重建，输入有 86 个唯一 glossary `src`。`retry-0003` 输出 76 个唯一来源词；`retry-0004` 输出 85 个唯一来源词，无重复或非字符串项。两者都未通过与 86 项输入集合的严格相等校验；未输出术语值。
+- `本地实现` 综合 prompt 已要求完整保留唯一 `src` 集合、每项只输出一次且仅采用已有候选译名。ledger 仅允许显式创建新关联 request ID 来 supersede lineage/hash 完整且 `response_checkpointed` 的失败请求；成功 checkpoint 仍拒绝 supersede。TUI 显示状态并保留重复费用风险与 Provider 调用两次确认。
+- `代理与请求` 首次 Windows CLI 启动在 OpenAI SDK/httpx 的 SOCKS transport 初始化阶段失败，未创建新 intent、未发送书籍内容。仅设置 `http_proxy`/`https_proxy=http://127.0.0.1:7897` 并清除 `all_proxy` 后，离线 SDK client 初始化成功；预算预检通过。配置端点的未鉴权 GET 经代理返回 HTTP 404，只证明主机返回 HTTP 响应。
+- `retry-0004` 最新批注提供的新授权用于创建 `synthesis-R001B0001-retry-0004`，supersedes `retry-0003`，超时 600 秒。JYQF HTTP 200，response id `msg_01d1FGm0IIa5T3gFRy0444Lz`，SHA-256 `03a2913f7cc934684d3ee5597bb6eb1c64a30b18f397d97a1665b8dbac00c868`，finish reason `stop`，reported prompt tokens 36,414，响应 34,400 bytes。strict validation 仍以 `response_checkpointed`/`ValueError` 失败；没有生成知识草稿、provenance 或 `complete.json`。授权已消费，下一次真实 Provider 请求须再次单独明确授权。
+- `验证与边界` 定向执行/综合/计划/审核/provenance/pipeline/CLI 回归 `.venv\\Scripts\\python.exe -m unittest tests.test_knowledge_extraction_execution tests.test_knowledge_extraction_unit tests.test_knowledge_extraction_plan tests.test_knowledge_ai_review tests.test_knowledge_review tests.test_story_summary_review tests.test_pipeline_contracts tests.test_translator_cli -q`：495 项运行、1 项 Windows 能力跳过，其余通过。Windows TTY smoke 使用隔离 synthetic API profile 完成生成，恰好 1 次 loopback 请求，候选/provenance/complete 与来源哈希核验通过。真实 retry-0004 已返回 HTTP 200 但未通过综合集合校验。未读取或记录响应中的术语值。
+- `旧续接文字` 后文要求“先恢复 bundle 并重算差异”及“不得调用 Provider”的步骤已由本更正完成/取代；跳过 `-01..04` 对账的选择保持有效。
+
+## 2026-12-01 历史断点：retry-0004 综合响应已保存但校验失败
+
+本节记录 retry-0004 时点的状态；其中“下一步/恢复入口”要求新授权的判断已由本文顶部实际执行 retry-0005 的状态取代。
+
+- `用户选择与授权` 跳过 JYQF 对旧 `-01..04` 的对账，旧目录与资料保持原样。此前授权已用于 retry-0003；最新批注作为新的明确授权用于 retry-0004。该授权现已消费。
+- `工作区` checkout `D:\\OWN\\Programming\\AI\\TranslatorAI\\Light Novel Translation Workflow System`，branch `codex/translation-workflow-audit-20261117`，HEAD `3d38478334d6dbe37a98ab792fa904efb51c35b5`。已有大量混合未提交修改；本轮没有暂存、提交、重置或清理。
+- `实现与验证` 已实现有 lineage 的独立 synthesis retry ID、parent 状态检查、账本记录与 CLI 双重确认；独立 retry 超时为 600 秒，常规知识抽取默认 120 秒。K5 定向回归 342 项通过；超时改动后整仓单测 1,742 项运行、9 项 Windows 能力跳过、其余通过（198.191 秒）；loopback mock E2E 7 项通过（262.835 秒）。Windows 知识生成 TTY smoke 已通过，合成 run ID 为 `windows-knowledge-generation-dc84e77a58b54c70bcab6eb9fdfbdde2`，恰有 1 次本机 loopback HTTP 请求。
+- `-05 身份与批次` 候选目录 `projects/祝福のネトラレラ/Knowledge/Candidates/k5-jyqf-gemini36-20261130-05/`；同一 verified 88 话 bundle、8,866 段、18 个 batch intent 和 checkpoint、JYQF pool route、`gemini-3.6-flash`、approximate tokenizer SHA `91d9cf86906f78e197021fda88214d448e5c120665d0243a8e776e046986c6bc`。本地只读预算预检通过，估算 18 批、至少 19/最多 100 次请求；费用未知，无本地 cap。B12 不符合其引文的 glossary 候选已按固定拒绝码保留在审计 provenance 且不纳入综合输入。
+- `综合请求账本` 原请求、`retry-0001`、`retry-0002` 留下 `sent_unknown`/`APITimeoutError`，送达状态及费用未知。`retry-0003` 收到 HTTP 200 后以 `response_checkpointed`/`ValueError` 失败；最新批注授权的 `retry-0004` supersedes `retry-0003`，也收到 HTTP 200 并以 `response_checkpointed`/`ValueError` 失败。五组 intent/failure 与两份响应 checkpoint 均保留。
+- `已保存响应与验证失败` `retry-0003` 原始响应已 checkpoint：Provider response id `msg_01W2cMvyjfrNWYF0GRYeICN5`，SHA-256 `7de777a1f9337620806c53de5b23fbdd4887e727bf1e402cadd512f616cd9cfb`，finish reason `stop`，prompt tokens 36,317，响应 69,181 bytes。严格本地校验在 `_validate_full_book_synthesis_result` 发现输出 glossary 来源术语集合与输入集合不相等，failure 为 `response_checkpointed`/`ValueError`；failure 文件不含 HTTP status。未读取或记录响应正文/术语。
+- `只读结构诊断` checkpoint 中 `response_text` 的 SHA-256 与记录一致；解析到 glossary 76 项、76 个唯一 `src`、0 重复项、0 非字符串项，没有输出术语值。当前 checkout 下 run identity 指定的 verified AI bundle `projects/祝福のネトラレラ/SourceArchive/collections/1eeeb07b599ea6f676e1bd5ec7b9d03a1af9134f47d7ea1c0a08299403d5437d/a18583594b3596270b8655c7c5e6534daab686d3a47defa1fb6f0e1ea7740f27/book-ai.json` 不存在，故无法在不猜测来源版本的情况下计算输入集合的缺项/多项差异。没有修改 checkpoint、源文件或账本。
+- `产物状态` 五组 synthesis intent/failure 与 retry-0003/0004 响应 checkpoint、18 组 batch intent/checkpoint 均保留；没有新增 batch 请求。没有 `complete.json`、`Glossary_draft.json`、`STORY_SUMMARY_draft.md` 或 `KNOWLEDGE_PROVENANCE_draft.json`。响应校验失败未被改写为成功，旧账本与 checkpoint 未手改。
+- `下一步` retry-0004 的本次授权已消费；创建 retry-0005 前需要新的明确授权。继续时沿用 `-05` 的 run/bundle/route/capability/tokenizer/budget，先做预算预检，明确 `retry yes` 后由 Provider 返回一次响应；不得对账 `-01..04` 或静默丢弃术语绕过校验。K5-2 有合法综合产物前，K5-3 逐证据审核和 K5-4 reviewed 知识发布不能开始；真实翻译仍要求 88 话完整人类计划审批。JYQF 费率、最终账单与真实上游模型映射仍未知。
+- `恢复入口` 从仓库根目录运行 `.venv\\Scripts\\python.exe run_translator.py --line-mode`，选择“生成全书知识候选”，run ID 为 `k5-jyqf-gemini36-20261130-05`；输入 `source_manifest.json` 与 `source_editions_manifest.json` 到对应字段。API profile 当前登记 `gemini-3.6-flash`、`openai-compatible-chat` 和 approximate tokenizer SHA `91d9cf86906f78e197021fda88214d448e5c120665d0243a8e776e046986c6bc`。SDK 网络命令在同一个 PowerShell 中设置 `http_proxy`/`https_proxy=http://127.0.0.1:7897` 并清除 `all_proxy`，否则本机缺失的 SOCKS transport 依赖会在 SDK 初始化时报错。真实 retry-0005 需要新的单独授权。
+- `纯合成 TTY smoke` 如需让后续 coding agent 复跑 Windows 输入流程，运行 `.venv\\Scripts\\python.exe tests\\run_windows_knowledge_generation_tui_smoke.py`，在 TTY 中照脚本打印的步骤输入。每次进程会生成新的 `windows-knowledge-generation-<UUID>` run ID，使用隔离的临时 profile 与 `127.0.0.1` loopback mock，不读取真实 API 池/密钥、不请求 JYQF。成功标准是末尾显示 `Windows knowledge-generation TTY smoke passed.`；失败摘要只包含 mock 请求数量，不含请求体。既有失败临时目录按 runner 约定保留。
+
+## 2026-12-01 早前断点：首次综合请求未知（历史快照）
+
+- `用户选择` 跳过 JYQF 对旧 `-01..04` 的对账；这些目录/资料未改。不要将此选择解释为可跳过 `-05` 新请求自己的恢复保护。
+- `checkout` `D:\\OWN\\Programming\\AI\\TranslatorAI\\Light Novel Translation Workflow System`，branch `codex/translation-workflow-audit-20261117`，HEAD `3d38478334d6dbe37a98ab792fa904efb51c35b5`。工作树原有大量混合改动；本轮只追加本任务需要的代码/测试/文档，没有暂存、提交、重置或清理。
+- `代码增量` 抽取批次验证把未出现在其声明引用段落中的 glossary 项作为受限拒绝候选保存在 provenance，不并入接受的 glossary；summary provenance validator 绑定候选 ID、拒绝码、batch 和确切 paragraph IDs，并在已验证来源文本中复查术语确实不在其引用段落中。其它格式、批次归属、重复/越界 evidence 等仍拒绝。
+- `验证` K5 定向单测 108 项通过；`.venv\\Scripts\\python.exe scripts\\run_unit_tests.py` 为 1,735 项运行、9 项 Windows 能力跳过，其余通过；`.venv\\Scripts\\python.exe tests\\run_tests.py` 的 loopback mock E2E 7 项通过。CLI `--help` 和账本 checkpoint/failure 恢复语义已检查。验证不证明 JYQF 费用、上游映射或语义质量。
+- `-05 运行身份` `projects/祝福のネトラレラ/Knowledge/Candidates/k5-jyqf-gemini36-20261130-05/`；provider ID `pool-Gemini-3.6-Flash-JYQF-pg-Gemini-Free`，请求模型 `gemini-3.6-flash`，同一已验证 88 话 bundle，approximate tokenizer SHA `91d9cf86906f78e197021fda88214d448e5c120665d0243a8e776e046986c6bc`，120 秒请求 timeout。预算为 88 话、8,866 段、18 batches、至少 19/最多 100 calls，费率未知且本地 cap 不设。B1–B12 原 checkpoint 重验、B13–B18 新建 checkpoint；没有重复已完成 batch 请求。该次启动命令没有显式注入 `http_proxy`/`https_proxy`；日志中的 HTTP 200 不证明请求经过 `127.0.0.1:7897`，实际网络路径未验证。后续网络操作必须在同一命令注入代理。
+- `未决请求` 综合 `synthesis-R001B0001` 的 intent 创建时间为 2026-12-01 00:32:50（Asia/Shanghai）；00:34:50 产生 failure `status=sent_unknown`、`error_type=APITimeoutError`、无 HTTP 状态。可能送达；是否完成、响应与实际费用未知。18 个批次 checkpoint 齐全，但 `complete.json`、`Glossary_draft.json`、`STORY_SUMMARY_draft.md` 和 `KNOWLEDGE_PROVENANCE_draft.json` 均不存在。不得删除/覆盖 intent/failure、把它标成成功或自动重发相同请求。
+- `继续步骤` 对这条新的综合请求通过 JYQF 查询状态/取回响应，或由用户明确决定生成新 synthesis request 并接受可能的重复处理及费用；此决定独立于跳过 `-01..04` 对账。解决后先重验综合 checkpoint/完整 provenance，再执行 K5-3 逐证据候选审核、K5-4 create-only 发布；K5-5 仍需 88 话人工计划完整内容审批。费用、配额和 JYQF 到 Google 同名模型的实时映射仍未知，后者只是配置所有者声明。
+- `恢复入口` 从仓库根目录运行 `.venv\\Scripts\\python.exe run_translator.py --line-mode`，菜单选择“生成全书知识候选”，使用原 run ID `k5-jyqf-gemini36-20261130-05`、原 source/catalog/checkpoint/bundle/human/AI 根和相同预算/route； approximate tokenizer 与 Provider 动作会各要求确认。由于已有 synthesis intent，未经状态解决前相同 run 应由 ledger 阻止重发；不要使用新 run ID 绕开重复请求保护。
+
+## 2026-11-30 K5 跳过旧 run 对账后的最新断点
+
+本节为 2026-11-30/批次续跑前快照；当前断点已更新为上方 2026-12-01 综合请求状态。
+
+- `用户决策` 用户已选择跳过 JYQF 对 `-01..04` 的服务端对账。旧运行、intent、截图和本地诊断全部保留；不依赖截图推断 checkpoint，也不再把旧 run 对账当作启动新独立 run 的前置。
+- `新运行` `k5-jyqf-gemini36-20261130-05` 保持原 run identity：verified bundle、route `pool-Gemini-3.6-Flash-JYQF-pg-Gemini-Free`、请求模型 `gemini-3.6-flash`、120 秒请求超时、approximate tokenizer SHA `91d9cf86906f78e197021fda88214d448e5c120665d0243a8e776e046986c6bc`。统一 CLI 在同一 PowerShell 进程配置 HTTP/HTTPS Clash 代理后续跑；SOCKS 环境变量留空。来源预算仍为 88 话、8,866 段、18 批；费率/账单未知，无本地 cap。
+- `checkpoint 状态` B1–B12 均有原始响应 checkpoint。重开 CLI 后 B1–B11 已在本地复验通过；其中 B11 的同章 55 段 evidence range 由当前 100 段共享上限接受。B12 于 2026-11-30 23:37:40 收到 HTTP 200，finish reason `stop`，响应 hash/checkpoint 已保存；本地 JSON/schema 验证在 glossary 第 4 项失败，原因是该日文 `src` 不存在于其两段引用原文中，NFC/NFKC 检查也不匹配。failure 状态 `response_checkpointed`。未输出候选草稿、综合结果或 `complete.json`。
+- `改动与验证` 新增共享 `knowledge_contracts.py` 上限 100，抽取器、AI 审核与 summary provenance 同步；input refs 仍最多 50，范围必须同章、唯一且完全处于当前批次，术语来源检查保持严格。四模块定向单测 107 项通过，所改 Python 源/测试 `py_compile` 及 `git diff --check` 通过。整仓单测与 mock E2E 尚未在本增量后运行。
+- `最新集成验证` 后续已完成整仓 `.venv\\Scripts\\python.exe scripts\\run_unit_tests.py`：1,734 项运行、9 项 Windows 能力跳过，其余通过（181.670 秒）；`.venv\\Scripts\\python.exe tests\\run_tests.py`：本机 mock E2E 7 项通过（238.450 秒，退出码 0）。之前“尚未运行”是写入时状态，以此条为准。
+- `下一步决策` 不得覆盖或手改 B12 checkpoint。要继续完成 K5-2，需给该批安排新的显式纠错请求（独立 request ID、账本与 provenance），或制定有审阅依据的拒绝/排除记录；选择前保留 `-05` 全部现场。确认 B12 且 18 批均有效、完成综合后，才进入 K5-3 候选逐证据审核。88 话人类翻译计划审批仍阻止真实翻译。
+
+## 2026-11-30 K5 请求时限与响应校验断点
+
+- `基线` checkout `D:\OWN\Programming\AI\TranslatorAI\Light Novel Translation Workflow System`，branch `codex/translation-workflow-audit-20261117`，HEAD `3d38478334d6dbe37a98ab792fa904efb51c35b5`。工作区已有大量混合未提交修改；保留全部既有修改，不暂存、提交、重置或清理。
+- `授权与费用` 用户明确授权本次向 JYQF 发送书籍原文，并指定默认不设本地费用上限。费率、配额、账单和中转实时模型映射仍未知；JYQF 到 Google 同名模型是配置所有者声明，不是独立运行时证明。
+- `输入预检` Windows PowerShell 参数数组使用 bundle 实际绑定的 `source_catalog.raw-html-2026-11-17.json` 和 `source_checkpoint.raw-html-refresh-2026-11-17.json` 复跑通过：88 话、8,866 段、284,171 字符、18 批，approximate 估算 1,484,692 tokens，最大批次 85,118 tokens，至少 19 次、最多 100 次调用，费用未知；Provider 调用和文件写入均为 0。tokenizer SHA-256 为 `91d9cf86906f78e197021fda88214d448e5c120665d0243a8e776e046986c6bc`，来自 `gemini-3.5-flash`，仅用于 approximate 预算估算。
+- `-03 超时` 运行目录 `projects/祝福のネトラレラ/Knowledge/Candidates/k5-jyqf-gemini36-20261130-03/` 的 intent 于 2026-11-30 20:05:50（Asia/Shanghai）创建，20:06:01 记为 `APITimeoutError`。当时运行时 `API_TIMEOUT=10` 秒；不确定是否送达，没有 checkpoint 或候选。保留原目录，不自动重发。
+- `时限修正` 新增 `KNOWLEDGE_EXTRACTION_API_TIMEOUT`，默认 120 秒，可由环境变量或项目 JSON 设置；仅用于有预算的全书知识抽取，普通 API 时限不变。`get_openai_client` 接受经正数校验的显式时限，K5 run identity 绑定实际值，SDK `max_retries=0` 仍有效。
+- `-04 Provider 结果` 新 run identity 实际记录 120 秒。于 20:30:28 创建首批 intent，20:30:54 CLI 收到 `/v1/chat/completions` HTTP 200；该命令未显式注入仓库要求的 Clash 代理变量，实际请求路径是否经过 `127.0.0.1:7897` 未验证。随后 `auto_extract_knowledge.py:validate_response` 的 `json.loads` 校验失败。该版本只在校验成功后落盘，因此目录没有 `extract-B0001.checkpoint.json`、候选或完成标记；failure 摘要只留 `ValueError`，响应正文未保存。状态不能由 HTTP 200 提升为知识候选成功；费用未知。不要重用 `-04` 发送请求。
+- `恢复性修正` 执行账本现在在响应大小上限校验后，先原子保存响应、响应 SHA、finish reason 和 prompt token 元数据，再运行严格内容/schema 校验。响应对象如提供符合长度与字符集限制的 `id`，新 checkpoint 同时保存；无效 ID 忽略，旧 checkpoint 不要求该字段。坏 JSON 或 schema 无效时仍失败关闭，但 checkpoint 保留；再次执行会从 checkpoint 重新验证，不会重新调用 Provider。failure 状态按是否收到响应及是否写入 checkpoint 分类，`sent_unknown` 不再用于已有响应证据的执行；三类 failure 都阻止自动重发。response ID 仅帮助服务端对账，不能单独恢复响应或证明模型映射；此修正不能补回 `-04` 已丢失的响应。
+- `验证` `.venv\Scripts\python.exe -m unittest tests.test_pipeline_contracts tests.test_knowledge_extraction_unit tests.test_knowledge_extraction_execution -q`：244 项通过；checkpoint 修正后 `.venv\Scripts\python.exe -m unittest tests.test_knowledge_extraction_execution tests.test_knowledge_extraction_unit -q`：57 项通过。随后整仓 `.venv\Scripts\python.exe scripts\run_unit_tests.py` 为 1,727 项运行、9 项 Windows 能力跳过、其余通过（210.357 秒）；`.venv\Scripts\python.exe tests\run_tests.py` 为本机 loopback mock E2E 7 项通过（249.950 秒，退出码 0）。相关 Python `py_compile` 与 `git diff --check` 通过。
+- `JYQF 日志截图续接` 新截图增加 18:12:28 和 20:06:44 两条 70,063 输入 token 调用，分别紧随 `-02`、`-03` intent/超时，强相关但没有唯一 request ID 或响应；不能恢复本地状态。20:31:30 的 2,052-token 输入行暂不与 `-04` 绑定。明细和费用字段解释见[项目现状](../project-status.md#2026-11-30-k5-当前执行状态与本地费用策略)。
+- `下一步` 请由配置所有者核对 JYQF 2026-11-30 20:30:54 附近该调用的 finish reason、响应格式状态及是否支持取回完整响应；不需要复制响应正文或小说内容。此次命令未显式注入仓库要求的代理变量，实际请求路径未验证；后续网络命令需在同一次调用中配置 Clash 代理。确认是否为服务安全拒绝/格式能力问题后，再选恢复办法。当前没有可恢复的 `-04` 响应；继续发书籍正文前应先解决响应歧义并确认网络配置。有效响应完成全书抽取后，仍须逐证据审核、处理升级项、create-only 发布 bundle-bound 知识。88 话正式人类计划审批仍是实际翻译前置。
+- `本续接验证` `.venv\Scripts\python.exe -m unittest tests.test_knowledge_extraction_execution tests.test_knowledge_extraction_unit -q`：58 项通过，覆盖新 ID 保存、异常 ID 丢弃及旧 checkpoint 兼容；response ID 不改变现有 `-01` 至 `-04` 证据等级或恢复状态。
+
+## 2026-11-30 K5 审批范围修正断点
+
+- `基线` checkout `D:\OWN\Programming\AI\TranslatorAI\Light Novel Translation Workflow System`，branch `codex/translation-workflow-audit-20261117`，HEAD `3d38478334d6dbe37a98ab792fa904efb51c35b5`。工作区有既存未提交混合修改；没有覆盖、暂存、提交、回滚或清理。
+- `发现与修正` 原自动结构审阅只验证映射、来源 lineage、双版本字节/profile，却将 `mapping_decision`、`ai_edition_decision`、`human_edition_decision` 全部写为 `pass`；此前 schema v2 AI 计划回执仅检查 review hash，不要求明确完整内容范围。现在 review schema v2 强制 `review_scope`：`machine_structural` 只允许机器通过 mapping，另两类必须 `pending`；`full_content_review` 才可在三类都通过且无 issue 时签发。AI 版执行回执使用 schema v3，要求完整审阅 scope。旧 schema v2 回执不能再批准 AI 版计划。
+- `原件保护` `Workflow/Approvals/translation_plan_review_ai_raw_html_schema2_2026-11-19.codex-structural-2026-11-21.json` 与其旧结构审阅文件均未改写；回执 SHA-256 仍为 `57e2eb4d9da0c43827b070c8f49dba4341813fabfe88c237c8f1b2d6af769a25`。当前运行时只读验证旧回执，结果为 `AI edition plans require a full content review approval receipt.`。
+- `新材料` 已 create-only 建立机器审阅件 `Workflow/Plans/translation_plan_review_ai_raw_html_schema2_2026-11-19.machine-structural-v2-2026-11-30.json`（88 项 mapping pass，AI/人读 semantic decisions pending，SHA-256 `ece2f8723119784215e53a6920e879c7c9f1474acc788233ef008cf2c25e286e`）及完整内容模板 `Workflow/Plans/translation_plan_review_ai_raw_html_schema2_2026-11-19.full-content-review-v2-2026-11-30.json`（三类合计 264 项均 pending，SHA-256 `048f15f9f5e248a94f1d41f5234912e7c90b786bfaa5be7dd66a1c608cc52814`）。两份文件绑定计划 SHA `63b286ca64e506e467239035c779f834acdc699c5765b4988e8b2088c013a329`，没有章节正文。
+- `验证` `tests.test_translation_plan_approval` 23 项、`tests.test_kakuyomu_workflow tests.test_kakuyomu_translation_plan tests.test_pipeline_contracts` 218 项通过；本地 loopback mock E2E 7/7 通过（242.185 秒）；Windows `tests/run_windows_translation_plan_tui_smoke.py` 完成合成计划保存、pending 模板创建和 schema v3 回执验证。真实项目旧回执拒绝验证通过。完整整仓单测未重跑。
+- `下一步人审` 获授权审核者需审阅 88 话计划映射及 AI/人读两版的语义与阅读呈现，在上述 full-content-review 模板中记录真实结论。只有所有项都有证据且三类决定均为 `pass`、无 issue 后，才运行审批 CLI：
+
+```powershell
+.venv\Scripts\python.exe scripts\approve_translation_plan.py `
+  --plan projects\祝福のネトラレラ\Workflow\Plans\translation_plan_review_ai_raw_html_schema2_2026-11-19.json `
+  --review projects\祝福のネトラレラ\Workflow\Plans\translation_plan_review_ai_raw_html_schema2_2026-11-19.full-content-review-v2-2026-11-30.json `
+  --human-index '..\祝福のネトラレラ(祝福的寝取系女主)\生肉\SOURCE_MAP.json' `
+  --receipt projects\祝福のネトラレラ\Workflow\Approvals\translation_plan_review_ai_raw_html_schema2_2026-11-19.full-content-v3-2026-11-30.json `
+  --reviewer <审核者标签>
+```
+
+- `审批身份边界` 审批 CLI 会要求输入当前计划 SHA 并核验完整审阅材料，但 `--reviewer` 仍是未认证标签，schema/hash 不能证明提交者或读者身份。不要用机器结构审阅代填语义判断，也不要覆盖旧计划、旧回执或两份原始 review。
+- `独立 K5 阻塞` 用户提供的 2026-11-30 16:49:16 JYQF 日志行与 `-01` 请求时间/模型/token 规模相符，但没有唯一 request ID 或响应正文，仍不能严格绑定或恢复本地 checkpoint；`-02` 仍 `sent_unknown`。依旧先由配置所有者对账两个请求并核对是否可取回响应；不自动重发、不删除 intent、不复用 run。书籍原文外发授权与默认无本地预算上限已由用户明确给出，实际渠道费用仍以 JYQF 记录为准。
+
+## 2026-11-30 用户授权后 K5 执行断点
+
+- 当前基线：checkout `D:\OWN\Programming\AI\TranslatorAI\Light Novel Translation Workflow System`、branch `codex/translation-workflow-audit-20261117`、HEAD `3d38478334d6dbe37a98ab792fa904efb51c35b5`。工作树已有大量用户未提交改动；全部保留，不暂存、提交、重置或清理。
+- `费用策略` K5 计划、生成和审核入口默认不设本地费用上限。费率留空表示费用估算为 `null`/未知且无本地 cap；提供费率但不提供 cap 时估算但不拦截；显式 cap 才进行本地门禁。每次 Provider 调用数仍限制在最多 100 次。价格表的“免费”标签不代表 JYQF 实际零费率。
+- `用户授权` 用户已确认本次将书籍原文发往 JYQF，并指定系统默认无预算上限。此授权用于当前 JYQF `gemini-3.6-flash` 知识抽取；执行仍由 CLI 重新核验 route、能力登记、来源包和 `source_text`/`book_knowledge` 类别。没有实时中转身份、价格或实际账单证据。
+- `K5 输入` 当前 verified AI bundle 绑定 bundle-set SHA-256 `4b051e6b8f0ece9dee951b1c00f0a64db4f31582746bd94f88b5d9b82ba36f38`，覆盖 88 话、8,866 段、284,171 字符。该阶段较早预检报告 18 批、1,553,812 approximate 输入 tokens、至少 19 次/最多 100 次 Provider 调用；顶部当前断点按 bundle 实际绑定的 catalog/checkpoint 复核为 1,484,692 tokens。tokenizer 源模型 `gemini-3.5-flash`、artifact SHA-256 `91d9cf86906f78e197021fda88214d448e5c120665d0243a8e776e046986c6bc`；strict/exact 仍关闭。
+- `审批边界` 88 话翻译计划尚无正式人类审批回执，仍阻止后续实际翻译执行。当前 K5 抽取器绑定已验证来源包，不消费该计划审批；抽取后还必须完成知识逐证据审核、升级项人工处理和 bundle-bound 发布。
+- `已修复并验证` 执行器分开核验来源 manifest 与项目 edition manifest；bundle-to-chapter map 按 AI-edition ID/hash、normalized-source ID、raw-parent ID/hash、input path 和话序绑定。候选审核、发布和 provenance audit 使用相同身份分层，不再把 raw-source lineage 当作 AI-edition lineage 或把 raw hash 比作 normalized artifact hash。聚焦 103 项通过；整仓 1,720 项运行、9 项 Windows 能力跳过，其余通过；loopback mock E2E 7 项通过。
+- `本次状态` 当前 verified AI bundle 的只读预检通过：88 话、8,866 段、18 批、至少 19/最多 100 次调用；近似 tokenizer SHA-256=`91d9cf86906f78e197021fda88214d448e5c120665d0243a8e776e046986c6bc`。本次限制为 300,000 输入字符、8,192 safety tokens、256 message-overhead tokens、最多 100 次调用；未提供费率或本地 cap，费用未知。用户已授权本次向 JYQF 发送原文并指定默认无预算上限。
+- `网络与 Provider 尝试` 代理 GET `https://jyqf.me/v1/models` 已完成 TLS/HTTP 握手并返回 401；该无凭据探测不证明生成路由认证或可用。Windows 统一 CLI `/knowledge-generate` 随后开始 18 批真实执行。运行目录为 `projects/祝福のネトラレラ/Knowledge/Candidates/k5-jyqf-gemini36-20261130-01/`；运行 ID `k5-jyqf-gemini36-20261130-01` 的 `extract-B0001.intent.json` 在 2026-11-30 16:48:04（Asia/Shanghai）记为 `sent_unknown`。本轮只读重查确认目录仍只有 `run.json`、该 intent 和锁文件，三项最后写入时间均为 2026-11-30 08:48:04 UTC；没有响应 checkpoint、`complete.json`、failure 诊断或候选草稿。第一批原文可能已发送并可能产生费用，但当前没有 Provider 回执、传输或账单证据。不得自动重发。
+- `诊断能力更新` 后续 execution exception 会新增内容受限的 `extract-*.failure.json`（错误类型/可识别 HTTP 状态，不含异常消息、请求或响应内容、headers、Key）；没有响应证据时保留 `sent_unknown`，收到响应但未 checkpoint 时记为 `response_received_uncheckpointed`，已 checkpoint 时记为 `response_checkpointed`。所有状态仍拒绝自动重发。当前 16:48 运行早于该改动，目录中仍无 failure 摘要；这项实现不能补证旧请求是否到达。
+- `下一步` 核对 JYQF 在 2026-11-30 16:48:04（Asia/Shanghai）附近的 `gemini-3.6-flash` 首批请求及计费状态。没有确认前保留原运行目录、停止 K5 重试；不得删除 intent 或复用该 run ID。状态明确后，再决定是否按可验证回执恢复；完成生成后还需逐证据审核、人工处理升级项和 create-only 发布 bundle-bound reviewed 知识。88 话翻译仍需正式人类计划审批，才可开展真实试译与质量验收。
+
+## 2026-11-30 K5 JYQF 日志与超时续接更新
+
+- `-01 服务端证据` 用户提供的通用日志截图显示 `gemini-3.6-flash` 非流式调用于 2026-11-30 16:49:16 完成，输入/输出 70,063/6,597 tokens，耗时 34.0 秒，该行费用为 0。它与 `-01` 首批 intent 的时间、模型和 token 量相符，但截图不含唯一 Provider request ID 或响应正文；无法恢复本地响应字节或严格绑定该 intent。
+- `-01 本地现场` 目录仍只有 `run.json`、`extract-B0001.intent.json` 和锁文件；没有响应 checkpoint、complete 标记或候选。服务端截图不能补造本地 checkpoint。
+- `-02 代理初始化` 额外设置 `all_proxy=socks5://127.0.0.1:7897` 时，本机 `httpx2` 缺少可选 `socksio`，SDK 在 `_init_proxy_transport` 抛出 `ImportError`。该阶段没有创建候选目录/intent，也没有发送 POST。移除额外 SOCKS 变量并保留 Windows 要求的 HTTP/HTTPS 代理后，本地客户端初始化成功。
+- `-02 Provider 结果` 新候选目录 `projects/祝福のネトラレラ/Knowledge/Candidates/k5-jyqf-gemini36-20261130-02/` 的首批 intent 创建于 2026-11-30 18:11:25（Asia/Shanghai），18:11:36 抛出 `APITimeoutError`。目录包含 intent 与安全 failure 摘要，不含 checkpoint、complete 或知识草稿；请求可能已送达。
+- `停止与恢复` `-01` 和 `-02` 均保留；两者都没有本地响应。不要自动重试、删除 intent 或复用 run。先用 JYQF 请求/用量记录核对两次调用，并确认是否能取回 `-01` 响应或 `-02` 结果；无法取回时再明确决定是否用新 run 重做。用户已授权 JYQF 外发且指定默认无本地 cap；实际账单以渠道记录为准。正式翻译仍受计划审批门禁约束。
+- `诊断改进` CLI 异常显示只含白名单化类型与源码位置（文件名/函数/行号）；不显示异常正文、局部变量、请求/响应、headers 或 Key。知识抽取 execution/unit 定向回归 56 项通过；脚本与测试 `py_compile`、`git diff --check` 通过。本轮未重跑整仓或 mock E2E；完整记录见[开发与验证](../development.md#2026-11-30-k5-来源谱系修复与首次真实请求)。
+- `当前集成验证` API 池、四协议、Gemini Decision/Embedding、Google catalog 定向回归 611 项通过、1 项 Windows 能力跳过；Windows Gemini API 配置 TTY smoke 通过；整仓单测 1,723 项运行、9 项 Windows 能力跳过，其余通过；本机 mock E2E 7 项通过（228.237 秒）。命令和隔离边界见[开发与验证](../development.md#2026-11-30-api-配置与-gemini-windows-交互验证)。这些测试不解决 `-01`/`-02` 响应对账，也没有请求真实 Provider。
+
+## 2026-11-30 当前工作树整仓复验续接点
+
+本节保留此前状态复核快照；其 K5 授权、费用前置条件和测试计数已由本页顶部更新，当前续接以顶部“用户授权后 K5 执行断点”为准。
+
+- 当前基线：checkout `D:\OWN\Programming\AI\TranslatorAI\Light Novel Translation Workflow System`，branch `codex/translation-workflow-audit-20261117`，HEAD `3d38478334d6dbe37a98ab792fa904efb51c35b5`。已有混合未提交代码、测试与文档改动全部保留；本轮未暂存、提交、重置或清理。
+- `2026-11-30 K5 人审状态复核` 只读枚举当前 `Workflow/Plans`、`Workflow/Approvals`、`Workflow/Runs` 和 reviewed 知识文件状态；人审模板 88 话的 `mapping_decision`、`ai_edition_decision`、`human_edition_decision` 仍各 88 项 `pending`，审批目录仍只有 1 个结构审阅回执，`Runs/` 与 reviewed summary/glossary/provenance 均不存在。检查只输出文件名/状态计数，没有显示标题、正文或注释，也未读取密钥。旧 `.human-review.json` 不能视为审批。
+- `已验证` `.venv\Scripts\python.exe scripts\run_unit_tests.py`：1,717 项运行、9 项 Windows 能力跳过，其余通过（173.343 秒）。`.venv\Scripts\python.exe tests\run_tests.py`：本机 loopback mock E2E 7 项通过（211.896 秒，退出码 0）。没有读取凭据、调用真实 Provider 或发送试点正文。详见[开发验证](../development.md#2026-11-30-当前工作树整仓复验)。
+- `已验证` 本次续接又运行能力登记、知识计划/批处理和统一 CLI 定向回归：`.venv\Scripts\python.exe -m unittest tests.test_model_capability_store tests.test_knowledge_extraction_plan tests.test_knowledge_batching tests.test_translator_cli -q` 为 200 项运行、1 项 Windows 能力跳过、其余通过；相关 Python `py_compile` 与 `git diff --check` 通过。仅修正文档中的旧测试计数，没有读取密钥、访问外部 Provider 或改变 API profile。
+- `文档一致性` `docs/project-status.md` 的较早 tokenizer/目录阶段计数已明确作为历史快照，与最新 1,717 项整仓运行结果区分；`docs/model-provider-configuration-plan.md` 的 11 月 29 日“3.5 tokenizer 不用于预算”结论已标成当时状态，并记录 11 月 30 日用户选择后只用于 approximate 本地估算。Strict/exact 仍关闭，外发授权边界不变。
+- `已实现/待外部验收` Gemini 3.5 Flash 的 SDK loader 映射所指 Gemma 4 tokenizer 已固定为本机 artifact，并登记到 Google Gemini 3.6 route 作 `approximate` 预算估算；用户选择、来源、SHA 和 opt-in 边界见[项目现状](../project-status.md#2026-11-30-gemini-35-sdk-tokenizer-近似路径)。这不构成 tokenizer 等价或 strict K5 放行。
+- `历史断点（已被本页顶部更新）` 本快照撰写时曾将计划审批、渠道费率/额度与外发确认列为候选生成前置；用户之后明确授权本次向 JYQF 发送原文并指定默认无本地费用上限，且已产生 `-01` 服务端日志与 `-02` 本地超时记录。当前不能把旧前置条件当作状态；以本页顶部“用户授权后 K5 执行断点”和其下“JYQF 日志与超时续接更新”为准。
+- `历史继续顺序（已被当前断点取代）` 本快照中“审批/报价后重新生成”的顺序已失效。当前先对账 `-01` 与 `-02` 的 Provider 请求/用量记录并尝试恢复响应；两次 `sent_unknown` 结果未确认前不得自动重试、审核或发布。候选阶段完成后仍须逐证据审核和 create-only 发布；实际翻译仍需正式人类计划审批。Google Cloud 生命周期通知对 JYQF 上游的适用性仍未知。
+
+## 2026-11-30 官方模型目录修复后续接点
+
+- 当前基线仍为 checkout `D:\OWN\Programming\AI\TranslatorAI\Light Novel Translation Workflow System`、branch `codex/translation-workflow-audit-20261117`、HEAD `3d38478334d6dbe37a98ab792fa904efb51c35b5`；工作区已有大量混合修改，全部保留，未暂存、提交、重置或清理。本轮只更新与官方目录现状相关的 Markdown。
+- `已实现并验证` `official_model_catalog.py` 对详情页被拦截的跨域跳转，在原始 URL 上最多重试 3 次；不会请求跳转目标。`tests.test_official_model_catalog` 37 项通过；整仓 `.venv\Scripts\python.exe scripts\run_unit_tests.py` 为 1,717 项运行、9 项 Windows 能力跳过，其余通过（162.801 秒）；`.venv\Scripts\python.exe tests\run_tests.py` 的本地 mock E2E 为 7 项通过（209.843 秒，退出码 0）。
+- `已验证` 最新全目录正式缓存 `2026-11-30T04:02:51+00:00`：265 模型、278 文档、262 parsed/1 unavailable/2 unrecognized。正式 route binding 为 4 条，登记时间 `2026-11-30T04:06:29+00:00`，来源 hash 均存在。未解决项为 Mistral Codestral 2405 的 404、Google Lyria 3 Pro Preview 和智谱 GLM-5.4 的详情身份未确认；均未猜测补齐。
+- `边界` 本轮没有访问 Provider、读取 Key 或修改 API profile/grant/凭据。E2E 只验证本机 loopback/mock，不构成真实 API 验收。完整单测和目录抓取记录见[开发验证](../development.md#2026-11-30-官方模型目录重定向重试修复)。
+- `下一步` 官方来源复查未找到 Gemini 3.6 的本地 tokenizer artifact；`google-genai v3.6.1` 只将 Gemini 3.5 Flash 映射到 Gemma 4。继续按[精确 tokenizer 获取方案](../model-provider-configuration-plan.md#2026-11-30-k5-精确-tokenizer-artifact-获取与验收方案)等待/核验精确发布来源，并保持 Gemma 4 为 approximate、strict K5 gate 关闭。若找到候选，先固定原始 artifact、版本/revision、大小与 SHA，再补加载、短样本计数、预算和报告来源测试。若评估 Google 远端 `countTokens`，先解决不同接收方、数据类别/用途和预算授权；当前 JYQF OpenAI-compatible-chat route 不证明该 API 可用。
+- `生命周期门槛` Google Cloud 官方页称 Gemini 3.6 Flash 新建/不活跃项目自 2026-11-19 起被阻止，活跃项目计划于 2027-01-28 永久下线。该政策对 JYQF 中转上游的适用性未验证；任何真实试译前由 route 所有者确认。未经用户决策，不将 API 池静默切换到其他型号。
+- `仍待外部验收` K5 候选生成与知识审核/发布、受控真实 Provider 单话试译仍未执行；配置所有者尚未提供当前 JYQF 费率/配额及本次执行预算。计划/内容审批和数据外发确认不能由公开目录结果替代。
+
+## 2026-11-30 K5 预算预检与人工审批断点
+
+本节的“待外发授权、费率/配额和人类计划审批”状态早于顶部授权断点；其中计划审批仅是实际翻译门禁，候选生成不消费此审批。当前以本页顶部“用户授权后 K5 执行断点”为准。
+
+- 当前基线：checkout `D:\OWN\Programming\AI\TranslatorAI\Light Novel Translation Workflow System`，分支 `codex/translation-workflow-audit-20261117`，HEAD `3d38478334d6dbe37a98ab792fa904efb51c35b5`。工作区有大量未提交代码、测试和文档修改；全部保留，未暂存、提交、重置或清理。API 密钥、`.env`、Credential Manager 和书籍正文没有被复制到文档或本轮验证输出。
+- `已验证：输入来源` 当前 source manifest 为 356/356、edition manifest 为 532/532；双版本清洗校验器返回 `verified`、88 话。`RAWs_AI` 有 88 个章节文件；人读根有 88 话加 `SOURCE_MAP.json`。AI 默认翻译 `--plan-only` 返回 `ready_for_review`、88/88、0 issue，plan SHA 为 `63b286ca64e506e467239035c779f834acdc699c5765b4988e8b2088c013a329`；网络/Provider/文件写入均为 0。
+- `已验证：K5 预算` 该阶段 bundle-set 为 `4b051e6b8f0ece9dee951b1c00f0a64db4f31582746bd94f88b5d9b82ba36f38`。用登记 capability 限额和固定 Gemma 4 artifact 显式 opt-in 后，预算状态 `ready_for_extraction`：88 话、8,866 段、284,171 字符、18 批、估算 1,553,812 输入 tokens；最大批次 88,958 tokens、最大请求输入 868,928 tokens、至少 19 次调用/100 上限。tokenizer compatibility=`approximate`、SHA-256=`91d9cf86906f78e197021fda88214d448e5c120665d0243a8e776e046986c6bc`。费用估算为 null；0 Provider calls、0 文件写入、报告不含原文。顶部最新断点按 bundle 绑定 catalog/checkpoint 复核为 1,484,692 approximate tokens。
+- `未通过：执行前置` `Workflow/Approvals` 只有 Codex structural review receipt，没有正式人类计划审批回执。Knowledge 根不存在 `STORY_SUMMARY_reviewed.json`、`Glossary_reviewed.json`、`KNOWLEDGE_PROVENANCE_draft.json` 或 summary/glossary draft。不得把 `ready_for_review` / `ready_for_extraction` 写成已批准或可直接翻译。
+- `费率与渠道状态` 上级 `目前可以使用的AI API 模型及价格表.md` 将 JYQF `gemini-3.6-flash` 列为免费，但明确实际收费与配额未知。不要因此把输入/输出费率填为零或声称实际调用免费。用户确认的 JYQF→Google model ID 映射是配置所有者声明，不是 runtime route 探测；此轮没有向 JYQF 或 Google 发送请求。
+- `已实现：本地门禁` `/knowledge-review-plan` 与 `/knowledge-review` 已纳入同计价单位的输入/输出报价和本地费用上限；审核报告、provenance 和恢复 identity 绑定预算。执行前超预算/缺费率会失败关闭。验证：`tests.test_translator_cli` 148 项运行、1 项 Windows 能力跳过；审核/费用模块 21 项通过；全仓最新单测为 1,717 项运行、9 项 Windows 能力跳过，其余通过；本地 mock E2E 7 项通过，详见本断点上方记录。最新验证详情见[开发记录](../development.md#2026-11-30-k5-本地费用预算门禁)。
+- `历史继续顺序` 本条记录时曾要求计划审批、渠道费率/额度与外发确认；用户后来已授权外发并指定默认无本地 cap，费率未知不是本地预检的阻塞。原先“恢复代理 TLS 后用同一 run 生成”的步骤已被顶部两个 Provider 记录取代：先对账 `-01` 截图所示响应与 `-02` 超时 intent，不自动重发。实际翻译前仍须正式人工计划审批。
+
+### 2026-11-30 断点只读复核
+
+- 本机非秘密 API profile 安全读取成功（schema v14）；知识职责解析到 `gemini-3.6-flash` / `openai-compatible-chat`，tokenizer source 为 `gemini-3.5-flash`、compatibility 为 `approximate`、artifact SHA-256 为 `91d9cf86906f78e197021fda88214d448e5c120665d0243a8e776e046986c6bc`。该 route 的授权类别含 `source_text`、`book_knowledge`、`translation_text`。
+- 当前计划仍为 SHA-256 `63b286ca64e506e467239035c779f834acdc699c5765b4988e8b2088c013a329`、88 话 `ready_for_review`；人类 review 有 264 项 `pending`，Codex structural review 的 264 项为 `pass`。schema v2 回执的 `plan_sha256` 与当前计划一致，`review_sha256` 与结构 review 文件一致；`approved_by` 标签不是已认证的人类身份或语义批准。
+- 本次只读复核仅读取非秘密 profile 元数据和计划/回执状态。随后另外执行的 Windows TTY smoke 仅使用隔离 synthetic profile、临时项目和本机 loopback；没有读取真实密钥、发送章节内容或调用 Google/JYQF。具体验证见[开发记录](../development.md#2026-11-30-gemini-35-sdk-tokenizer-近似应用)。
+- `3.5→3.6 tokenizer 近似路径已验证` line mode 和 keyboard TUI 均通过 `tests\run_windows_knowledge_generation_tui_smoke.py`；交互中显式接受 approximate，完成费用预检后只产生一次合成 loopback 请求。runner 核对 provenance source model、artifact ID、SHA 和 opt-in，未发布 reviewed 知识。定向回归 238 项运行、237 项通过、1 项 Windows 能力跳过。
+- `残留` 一次失败的手工 TTY 输入只运行到临时 synthetic profile 的配置向导；未触发 Provider 请求，目录 `%TEMP%\translatorai-knowledge-generation-tty-kjdlgek7` 仅含 synthetic fixture。清理请求被执行策略拒绝，暂留本机 Temp；后续可在确认该目录仍为此精确测试 fixture 后清理。它不属于项目数据或真实 API profile。
+
 ## 2026-11-22 K5 输入复核与当前阻塞
 
 - 当前基线：分支 `codex/translation-workflow-audit-20261117`、HEAD `006b1c5cf4b32b49a4b74cbf1e096be60b95e39c`；保留当前混合未提交工作树和受保护 freshness JSON，未暂存、提交、重置或清理。未读取受保护 JSON、根 `.env` 内容、API pool profile/Key、Credential Manager、试点知识值或章节正文。

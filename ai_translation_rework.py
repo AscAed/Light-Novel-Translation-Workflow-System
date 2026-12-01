@@ -579,6 +579,15 @@ async def _generate_translation_rework_candidate_locked(
                 top_p=0.7,
                 data_categories=FULL_TRANSLATION_CATEGORIES,
                 allow_fallback=False,
+                reasoning_role=(
+                    "REWORK_MODEL"
+                    if Config.REWORK_MODEL and model == Config.REWORK_MODEL
+                    else (
+                        "PROOFREAD_MODEL"
+                        if model == Config.PROOFREAD_MODEL
+                        else None
+                    )
+                ),
             )
 
             async def generator(prompt_text, _revision):

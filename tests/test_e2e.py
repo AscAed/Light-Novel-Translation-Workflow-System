@@ -462,7 +462,7 @@ class E2ETestSuite(unittest.TestCase):
                 episode["ai_edition_decision"] = "pass"
                 episode["human_edition_decision"] = "pass"
             write_new_json(review_path, review_template)
-            _, review_sha256 = verify_plan_review_template(
+            verified_review = verify_plan_review_template(
                 review_path,
                 preview_report["plan"],
                 human_index_path,
@@ -472,7 +472,7 @@ class E2ETestSuite(unittest.TestCase):
                 create_approval_receipt(
                     preview_report["plan"],
                     "synthetic reviewer",
-                    review_sha256=review_sha256,
+                    verified_review=verified_review,
                 ),
             )
             bundle_report = run_workflow(

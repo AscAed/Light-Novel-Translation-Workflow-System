@@ -386,6 +386,7 @@ def rerank_translation_memory(
 
     latency_ms = _elapsed_request_ms(request_started)
     provider_input_tokens = _reported_input_tokens(response)
+    provider_cached_input_tokens = _reported_cached_input_tokens(response)
     if _prompt_was_blocked(response):
         emit_observation(
             observation_callback,
@@ -404,6 +405,7 @@ def rerank_translation_memory(
                 if include_score_experiment
                 else None
             ),
+            provider_cached_input_tokens=provider_cached_input_tokens,
         )
         return None
 
@@ -437,6 +439,7 @@ def rerank_translation_memory(
                 if include_score_experiment
                 else None
             ),
+            provider_cached_input_tokens=provider_cached_input_tokens,
         )
         return None
     candidate_scores = []
@@ -475,6 +478,7 @@ def rerank_translation_memory(
                         if include_score_experiment
                         else None
                     ),
+                    provider_cached_input_tokens=provider_cached_input_tokens,
                 )
                 return None
             if dimension == "relevance":
@@ -535,6 +539,7 @@ def rerank_translation_memory(
             provider_input_tokens,
             choice_experiment,
             score_experiment,
+            provider_cached_input_tokens=provider_cached_input_tokens,
         )
         return None
     if best_index == 0:
@@ -547,6 +552,7 @@ def rerank_translation_memory(
             provider_input_tokens,
             choice_experiment,
             score_experiment,
+            provider_cached_input_tokens=provider_cached_input_tokens,
         )
         return None
     decision_order = [
@@ -562,6 +568,7 @@ def rerank_translation_memory(
         provider_input_tokens,
         choice_experiment,
         score_experiment,
+        provider_cached_input_tokens=provider_cached_input_tokens,
     )
     return decision_order
 
@@ -1058,12 +1065,12 @@ def _is_prompt_blocked_error(error):
     )
 
 
-def _reported_input_tokens(response):
+def _reported_usage_tokens(response, field_name):
     usage = getattr(response, "usage", None)
     if isinstance(usage, dict):
-        token_count = usage.get("total_input_tokens")
+        token_count = usage.get(field_name)
     else:
-        token_count = getattr(usage, "total_input_tokens", None)
+        token_count = getattr(usage, field_name, None)
     if (
         isinstance(token_count, bool)
         or not isinstance(token_count, int)
@@ -1071,6 +1078,22 @@ def _reported_input_tokens(response):
     ):
         return None
     return token_count
+
+
+def _reported_input_tokens(response):
+    return _reported_usage_tokens(response, "total_input_tokens")
+
+
+def _reported_cached_input_tokens(response):
+    cached_tokens = _reported_usage_tokens(response, "total_cached_tokens")
+    input_tokens = _reported_input_tokens(response)
+    if (
+        cached_tokens is not None
+        and input_tokens is not None
+        and cached_tokens > input_tokens
+    ):
+        return None
+    return cached_tokens
 
 
 def _emit_observation(
@@ -1086,6 +1109,7 @@ def _emit_observation(
     request_count=1,
     request_intent_callback=None,
     request_sha256=None,
+    provider_cached_input_tokens=None,
 ):
     observation = {
         "request_count": request_count,
@@ -1094,6 +1118,7 @@ def _emit_observation(
         "candidate_scores": candidate_scores,
         "decision_order": decision_order,
         "provider_input_tokens": provider_input_tokens,
+        "provider_cached_input_tokens": provider_cached_input_tokens,
     }
     if choice_experiment is not None:
         observation["choice_experiment"] = choice_experiment

@@ -12,7 +12,12 @@ from scripts.evaluate_tm_decision import main
 import translator_cli
 from tm_decision_evaluation import (
     DATASET_SCHEMA,
+    DATASET_SCHEMA_WITH_CACHED_USAGE,
     REPORT_SCHEMA,
+    REPORT_SCHEMA_WITH_CACHED_USAGE,
+    REPORT_SCHEMA_WITH_CACHED_USAGE_AND_HUMAN_LABELS,
+    REPORT_SCHEMA_WITH_CACHED_USAGE_AND_HUMAN_LABELS_AND_QUERY_GROUPS,
+    REPORT_SCHEMA_WITH_CACHED_USAGE_AND_QUERY_GROUPS,
     REPORT_SCHEMA_WITH_HUMAN_SCORE_LABELS,
     REPORT_SCHEMA_WITH_HUMAN_LABELS_AND_QUERY_GROUPS,
     REPORT_SCHEMA_WITH_QUERY_GROUPS,
@@ -239,6 +244,15 @@ def _dataset():
             ),
         ],
     }
+
+
+def _dataset_with_cached_usage():
+    dataset = _dataset()
+    dataset["schema"] = DATASET_SCHEMA_WITH_CACHED_USAGE
+    cached_tokens = (47, 5, 8, None)
+    for record, cached_count in zip(dataset["records"], cached_tokens):
+        record["provider_cached_input_tokens"] = cached_count
+    return dataset
 
 
 def _human_score_labels(dataset, *, split="development", ratings=None):
@@ -500,6 +514,90 @@ class TranslationMemoryDecisionEvaluationTests(unittest.TestCase):
             requests["provider_input_token_observation_count"],
             2,
         )
+
+    def test_v6_reports_cached_input_token_usage_without_cost_inference(self):
+        dataset = _dataset_with_cached_usage()
+        dataset["records"][1]["provider_input_tokens"] = 80
+
+        report = evaluate_dataset(dataset)
+        requests = report["splits"]["development"]["requests"]
+
+        self.assertEqual(report["schema"], REPORT_SCHEMA_WITH_CACHED_USAGE)
+        self.assertTrue(requests["provider_cached_input_tokens_complete"])
+        self.assertEqual(requests["provider_cached_input_token_total"], 52)
+        self.assertEqual(
+            requests["provider_cached_input_token_observation_count"],
+            2,
+        )
+        self.assertNotIn("cached_input_cost", json.dumps(report))
+        self.assertNotIn("provider_cached_input_tokens", requests)
+
+    def test_v6_cached_token_coverage_is_explicit_and_v5_stays_compatible(self):
+        dataset = _dataset_with_cached_usage()
+        dataset["records"][1]["provider_cached_input_tokens"] = None
+        requests = evaluate_dataset(dataset)["splits"]["development"]["requests"]
+
+        self.assertFalse(requests["provider_cached_input_tokens_complete"])
+        self.assertEqual(requests["provider_cached_input_token_total"], 47)
+        self.assertEqual(
+            requests["provider_cached_input_token_observation_count"],
+            1,
+        )
+
+        legacy_report = evaluate_dataset(_dataset())
+        legacy_requests = legacy_report["splits"]["development"]["requests"]
+        self.assertEqual(legacy_report["schema"], REPORT_SCHEMA)
+        self.assertNotIn(
+            "provider_cached_input_tokens_complete",
+            legacy_requests,
+        )
+
+    def test_v6_report_schema_versions_include_optional_sidecars(self):
+        dataset = _dataset_with_cached_usage()
+        dataset["records"] = [dataset["records"][0]]
+        score_labels = _human_score_labels(
+            dataset,
+            ratings={"q-dev-1": {"a": 1, "b": 4}},
+        )
+        query_groups = _query_groups(dataset)
+
+        self.assertEqual(
+            evaluate_dataset(dataset)["schema"],
+            REPORT_SCHEMA_WITH_CACHED_USAGE,
+        )
+        self.assertEqual(
+            evaluate_dataset(dataset, human_score_labels=score_labels)["schema"],
+            REPORT_SCHEMA_WITH_CACHED_USAGE_AND_HUMAN_LABELS,
+        )
+        self.assertEqual(
+            evaluate_dataset(dataset, query_groups=query_groups)["schema"],
+            REPORT_SCHEMA_WITH_CACHED_USAGE_AND_QUERY_GROUPS,
+        )
+        report = evaluate_dataset(
+            dataset,
+            query_groups=query_groups,
+            human_score_labels=score_labels,
+        )
+        self.assertEqual(
+            report["schema"],
+            REPORT_SCHEMA_WITH_CACHED_USAGE_AND_HUMAN_LABELS_AND_QUERY_GROUPS,
+        )
+
+    def test_rejects_invalid_v6_cached_input_token_counts(self):
+        for invalid in (True, -1, 1.5, "7", 2**63, 121):
+            dataset = _dataset_with_cached_usage()
+            dataset["records"][0]["provider_cached_input_tokens"] = invalid
+            with self.subTest(value=invalid):
+                with self.assertRaisesRegex(
+                    ValueError,
+                    "provider_cached_input_tokens",
+                ):
+                    validate_dataset(dataset)
+
+        dataset = _dataset_with_cached_usage()
+        dataset["records"][3]["provider_cached_input_tokens"] = 1
+        with self.assertRaisesRegex(ValueError, "without a request"):
+            validate_dataset(dataset)
 
     def test_rejects_invalid_provider_input_token_counts(self):
         for invalid in (True, -1, 1.5, "12", 2**63):

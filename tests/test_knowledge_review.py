@@ -184,6 +184,9 @@ class KnowledgeReviewTests(unittest.TestCase):
         verified_episode = {
             "source_file": self.artifact["relative_path"],
             "source_version_id": self.artifact["version_id"],
+            "source_edition_version_id": "ai-edition-version",
+            "raw_source_version_id": "raw-version",
+            "raw_source_sha256": "a" * 64,
             "source_input_file": "chapters/episode.md",
             "source_sha256": "e" * 64,
         }
@@ -240,12 +243,17 @@ class KnowledgeReviewTests(unittest.TestCase):
         self.assertEqual(
             call.kwargs["source_input_map"],
             {
-                self.artifact["relative_path"]: {
-                    "source_version_id": self.artifact["version_id"],
+                "chapters/episode.md": {
+                    "source_file": self.artifact["relative_path"],
+                    "source_version_id": "ai-edition-version",
+                    "normalized_source_version_id": self.artifact[
+                        "version_id"
+                    ],
+                    "raw_source_version_id": "raw-version",
                     "source_input_file": "chapters/episode.md",
                     "source_sha256": "e" * 64,
                     "source_edition_sha256": "e" * 64,
-                    "raw_source_sha256": None,
+                    "raw_source_sha256": "a" * 64,
                 }
             },
         )

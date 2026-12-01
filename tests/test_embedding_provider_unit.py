@@ -11,6 +11,7 @@ from embedding_provider import (
     embedding_identity_for_vector,
     generate_embeddings,
     is_compatible_embedding,
+    validate_gemini_embedding_2_input_tokens,
 )
 
 
@@ -42,6 +43,36 @@ class EmbeddingProviderTests(unittest.TestCase):
                 for index, vector in enumerate(vectors)
             ]
         )
+
+    def test_gemini_embedding_2_custom_dimensions_cover_the_documented_range(self):
+        from embedding_provider import is_valid_gemini_embedding_dimensionality
+
+        for dimensions in (128, 768, 1024, 3072):
+            with self.subTest(dimensions=dimensions):
+                self.assertTrue(
+                    is_valid_gemini_embedding_dimensionality(dimensions)
+                )
+        for dimensions in (True, 127, 3073, 768.0, "1024"):
+            with self.subTest(dimensions=dimensions):
+                self.assertFalse(
+                    is_valid_gemini_embedding_dimensionality(dimensions)
+                )
+
+    def test_gemini_token_preflight_returns_exact_total_after_split_validation(self):
+        client = MagicMock()
+        client.models.count_tokens.side_effect = (
+            SimpleNamespace(total_tokens=8193),
+            SimpleNamespace(total_tokens=4000),
+            SimpleNamespace(total_tokens=4193),
+        )
+
+        result = validate_gemini_embedding_2_input_tokens(
+            client,
+            [{"text": "first"}, {"text": "second"}],
+        )
+
+        self.assertEqual(result, 8193)
+        self.assertEqual(client.models.count_tokens.call_count, 3)
 
     def test_openai_compatible_embeddings_are_ordered_and_identity_bound(self):
         client = MagicMock()
@@ -632,7 +663,7 @@ class EmbeddingProviderTests(unittest.TestCase):
 
     def test_gemini_embedding_2_sdk_loopback_sends_output_dimensions(self):
         requests = []
-        requested_dimensions = 768
+        requested_dimensions = 1024
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *_):
@@ -720,7 +751,7 @@ class EmbeddingProviderTests(unittest.TestCase):
         self.assertEqual(identity["dimensions"], requested_dimensions)
 
     def test_gemini_embedding_2_rejects_invalid_output_dimensions(self):
-        for dimensions in (True, 512, 3073, "768"):
+        for dimensions in (True, 127, 3073, "768"):
             with self.subTest(dimensions=dimensions):
                 config = {
                     "provider": "gemini",

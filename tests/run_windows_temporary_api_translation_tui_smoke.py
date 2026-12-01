@@ -99,7 +99,7 @@ def _prepare_approved_plan(project: dict[str, Path]) -> dict:
         episode["human_edition_decision"] = "pass"
         episode["notes"] = "Synthetic fixture approval only."
     _write_json(project["review"], review)
-    _, review_digest = verify_plan_review_template(
+    verified_review = verify_plan_review_template(
         project["review"],
         plan,
         project["human_index"],
@@ -109,7 +109,7 @@ def _prepare_approved_plan(project: dict[str, Path]) -> dict:
         create_approval_receipt(
             plan,
             "synthetic-tty-reviewer",
-            review_sha256=review_digest,
+            verified_review=verified_review,
         ),
     )
     verify_approval_receipt(project["receipt"], plan)

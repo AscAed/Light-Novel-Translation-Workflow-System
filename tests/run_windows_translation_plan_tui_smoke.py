@@ -151,7 +151,7 @@ def _run_cli(environment: dict[str, str], step: str) -> int:
     ).returncode
 
 
-def _complete_synthetic_review(project: dict[str, Path]) -> str:
+def _complete_synthetic_review(project: dict[str, Path]) -> tuple[dict, str]:
     plan = load_translation_plan(project["plan"])
     expected = create_plan_review_template(plan, project["human_index"])
     review = json.loads(project["review"].read_text(encoding="utf-8"))
@@ -167,12 +167,12 @@ def _complete_synthetic_review(project: dict[str, Path]) -> str:
         json.dumps(review, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
-    _, review_digest = verify_plan_review_template(
+    verified_review = verify_plan_review_template(
         project["review"],
         plan,
         project["human_index"],
     )
-    return review_digest
+    return verified_review
 
 
 def main() -> int:
@@ -218,7 +218,8 @@ def main() -> int:
             print("The pending dual-edition review template was not created.")
             return 1
 
-        review_digest = _complete_synthetic_review(project)
+        verified_review = _complete_synthetic_review(project)
+        review_digest = verified_review[1]
         print(
             "\nThe review template now contains synthetic pass decisions; "
             "this fixture does not represent a human content review."
@@ -231,8 +232,9 @@ def main() -> int:
 
         receipt = verify_approval_receipt(project["receipt"], plan)
         if (
-            receipt.get("schema_version") != 2
+            receipt.get("schema_version") != 3
             or receipt.get("review_sha256") != review_digest
+            or receipt.get("review_scope") != "full_content_review"
             or receipt.get("approved_by") != "synthetic-tty-reviewer"
         ):
             print("The approval receipt does not match the synthetic review.")

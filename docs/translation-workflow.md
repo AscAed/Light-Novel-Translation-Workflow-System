@@ -130,11 +130,11 @@ python scripts/approve_translation_plan.py `
   --reviewer <审核者标签>
 ```
 
-`create_verified_translation_plan_review.py` 在本地重验完整 raw/catalog/manifest、AI/人读索引与两版文件，只有 88/88 等全量计数、索引摘要和计划摘要一致时才 create-only 写入审阅文件。它不调用模型/API、不输出章节正文、不创建审批回执或启动翻译；每话 `pass` 的范围限于映射、来源 lineage、文件字节和清洗 profile，不表示语义保真或第三方阅读器视觉效果通过。若此结构审阅范围不适合项目验收标准，应继续使用 `prepare_translation_plan_review.py` 生成的 `pending` 模板，由审核者作出更广范围的决定。审批 CLI 仍会校验 review 和当前人读索引，并要求操作者确认完整计划 SHA-256。
+`create_verified_translation_plan_review.py` 在本地重验完整 raw/catalog/manifest、AI/人读索引与两版文件，只有全量计数、索引摘要和计划摘要均匹配时才 create-only 写入 `review_scope=machine_structural` 的审阅文件。它不调用模型/API、不输出章节正文、不创建审批回执或启动翻译；机器审阅只把每话 `mapping_decision` 设为 `pass`，AI 版与人读版决定保持 `pending`。`prepare_translation_plan_review.py` 创建 `review_scope=full_content_review` 的待审模板。审批 CLI 只接受该范围且三类决定全为 `pass`、无未解决 issue 的审阅，并要求操作者确认完整计划 SHA-256。结构审阅不能替代语义保真或第三方阅读器视觉验收。
 
 计划核对 catalog 与 manifest 的作品/章节元数据，验证最新 raw 与 normalized artifact 文件哈希及父版本关系，并标记已存在的译文目标。默认 AI 版模式要求索引完整覆盖 catalog 的 episode ID/位置/标题；每个 AI 输出须同时匹配版本归档清单和 `RAWs_AI` 镜像哈希，且清洗版本必须以当前 raw 为父版本。指定 `--source-edition normalized_source` 才改用采集器规范化版本。stdout JSON 只含章节 ID、位置、标题、来源相对路径/版本、目标路径、TM 键和问题代码，不包含原文/译文/知识内容。`--plan-output` 会排他新建一个 JSON 文件；目标已存在时拒绝覆盖。`ready_for_review` 只表示本地来源与映射检查通过，尚不表示人工批准；存在来源缺失、过期、损坏、元数据错配或目标冲突时计划为 `blocked`。
 
-审批 CLI 展示每条映射并要求操作者输入计划的完整 SHA-256。摘要绑定作品 ID、解析后的原文/译文根目录、catalog/manifest 路径，以及逐话 ID、位置、标题、来源文件与版本、译文目标和 TM 键；AI 模式还绑定 profile、AI 索引根/路径/hash 与版本清单路径/hash。使用结构化模板时，回执 schema v2 另绑定 `review_sha256`，验证时会重算当前人读索引、逐话映射和索引指向的实际文件摘要，拒绝 pending/failed 决定、未解决 issues、缺话、文件哈希不符或索引变化。审核者标签与时间一并写入新回执。回执是本地普通 JSON 文件，未签名、未认证审核者身份；它记录人工声明，不证明审核者身份或判断质量。计划或来源身份变化会使旧摘要/回执失效。schema v1 回执仍可读取，但不包含双版本人工审阅证明。
+审批 CLI 展示每条映射并要求操作者输入计划的完整 SHA-256。摘要绑定作品 ID、解析后的原文/译文根目录、catalog/manifest 路径，以及逐话 ID、位置、标题、来源文件与版本、译文目标和 TM 键；AI 模式还绑定 profile、AI 索引根/路径/hash 与版本清单路径/hash。生成 AI 版计划回执前，审批 CLI 会重算当前人读索引、逐话映射和索引指向的实际文件摘要，并拒绝 machine-only 审阅、pending/failed 决定、未解决 issues、缺话、文件哈希不符或索引变化。AI 版计划的 schema v3 回执绑定完整内容审阅的 `review_sha256` 与 `review_scope=full_content_review`；schema v1/v2 回执不再满足 AI 版计划的执行门禁，非 AI 版 schema v1 兼容行为保留。审核者标签与时间一并写入新回执。回执是本地普通 JSON 文件，未签名、未认证审核者身份；它记录人工声明，不证明审核者身份或判断质量。计划或来源身份变化会使旧摘要/回执失效。
 
 `main` 经 Kakuyomu 编排入口执行翻译时要求 `--approval-receipt`。无回执时工作流在创建 `TranslationPipeline` 和调用 Provider 前返回 `approval_required`。同一映射因已存在译文目标而重新计划时，可继续使用匹配的旧回执；该例外仅适用于计划没有其他问题且全部来源仍通过核验的情况。执行前还会检查既有译文和 TM 是否与本次来源及事务状态一致，不一致则停止。此门禁由 PR #62 合并；验证记录见[开发与验证](development.md#2026-11-16-翻译计划审批门禁pr-62-已合并)。
 

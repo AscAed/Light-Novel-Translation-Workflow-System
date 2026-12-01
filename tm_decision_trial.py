@@ -21,7 +21,10 @@ from gemini_decision import (
     is_valid_noul_yes_probability,
     noul_confidence_matches_probability,
 )
-from tm_decision_evaluation import DATASET_SCHEMA, reject_duplicate_json_keys
+from tm_decision_evaluation import (
+    DATASET_SCHEMA_WITH_CACHED_USAGE,
+    reject_duplicate_json_keys,
+)
 from utils import (
     parse_api_timeout,
     parse_provider_data_policy,
@@ -34,11 +37,12 @@ from utils import (
 TRIAL_SCHEMA = "translatorai.tm-decision-trial-input.v1"
 TRIAL_SCHEMA_V2 = "translatorai.tm-decision-trial-input.v2"
 LABEL_REVIEW_RECEIPT_SCHEMA = "translatorai.tm-decision-label-review.v1"
-TRIAL_CHECKPOINT_SCHEMA = "translatorai.tm-decision-trial-checkpoint.v3"
+TRIAL_CHECKPOINT_SCHEMA_V3 = "translatorai.tm-decision-trial-checkpoint.v3"
+TRIAL_CHECKPOINT_SCHEMA = "translatorai.tm-decision-trial-checkpoint.v4"
 TRIAL_MANIFEST_SCHEMA = "translatorai.tm-decision-trial-manifest.v4"
 _IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
-_CAPTURED_RECORD_FIELDS = {
+_CAPTURED_RECORD_FIELDS_V5 = {
     "split",
     "query_id",
     "candidate_ids",
@@ -59,6 +63,9 @@ _CAPTURED_RECORD_FIELDS = {
     "latency_ms",
     "provider_input_tokens",
     "reported_cost",
+}
+_CAPTURED_RECORD_FIELDS = _CAPTURED_RECORD_FIELDS_V5 | {
+    "provider_cached_input_tokens",
 }
 _DECISION_SCORE_FIELDS = {
     "relevance_yes_probability",
@@ -425,9 +432,13 @@ def _load_json_artifact(path: Path):
 
 
 def _validate_captured_record(record, split: str, query_id: str):
+    record_fields = set(record) if isinstance(record, dict) else set()
     if (
         not isinstance(record, dict)
-        or set(record) != _CAPTURED_RECORD_FIELDS
+        or (
+            record_fields != _CAPTURED_RECORD_FIELDS_V5
+            and record_fields != _CAPTURED_RECORD_FIELDS
+        )
         or record.get("split") != split
         or record.get("query_id") != query_id
     ):
@@ -720,9 +731,22 @@ def _validate_captured_record(record, split: str, query_id: str):
     if input_tokens is not None and (
         isinstance(input_tokens, bool)
         or not isinstance(input_tokens, int)
-        or input_tokens < 0
+        or not 0 <= input_tokens <= 2**63 - 1
     ):
         raise TrialStateError("Trial checkpoint token metadata is invalid.")
+    cached_input_tokens = record.get("provider_cached_input_tokens")
+    if cached_input_tokens is not None and (
+        isinstance(cached_input_tokens, bool)
+        or not isinstance(cached_input_tokens, int)
+        or not 0 <= cached_input_tokens <= 2**63 - 1
+        or (
+            input_tokens is not None
+            and cached_input_tokens > input_tokens
+        )
+    ):
+        raise TrialStateError(
+            "Trial checkpoint cached-token metadata is invalid."
+        )
 
 
 def _write_new_artifact(output_directory: Path, name: str, payload: dict):
@@ -811,8 +835,14 @@ def _checkpoint_records(output_directory: Path, dataset_id: str) -> dict:
             "record",
         }:
             raise TrialStateError("Trial checkpoint fields are invalid.")
+        expected_record_fields = (
+            _CAPTURED_RECORD_FIELDS_V5
+            if checkpoint.get("schema") == TRIAL_CHECKPOINT_SCHEMA_V3
+            else _CAPTURED_RECORD_FIELDS
+        )
         if (
-            checkpoint["schema"] != TRIAL_CHECKPOINT_SCHEMA
+            checkpoint["schema"]
+            not in {TRIAL_CHECKPOINT_SCHEMA_V3, TRIAL_CHECKPOINT_SCHEMA}
             or checkpoint["dataset_id"] != dataset_id
             or not isinstance(checkpoint["split"], str)
             or checkpoint["split"] not in {"development", "held_out"}
@@ -827,6 +857,7 @@ def _checkpoint_records(output_directory: Path, dataset_id: str) -> dict:
                 checkpoint["query_id"],
             )
             or not isinstance(checkpoint["record"], dict)
+            or set(checkpoint["record"]) != expected_record_fields
             or checkpoint["record"].get("split") != checkpoint["split"]
             or checkpoint["record"].get("query_id") != checkpoint["query_id"]
         ):
@@ -858,7 +889,8 @@ def _load_intents(output_directory: Path, dataset_id: str) -> dict:
         }:
             raise TrialStateError("Trial request intent fields are invalid.")
         if (
-            intent["schema"] != TRIAL_CHECKPOINT_SCHEMA
+            intent["schema"]
+            not in {TRIAL_CHECKPOINT_SCHEMA_V3, TRIAL_CHECKPOINT_SCHEMA}
             or intent["dataset_id"] != dataset_id
             or not isinstance(intent["split"], str)
             or intent["split"] not in {"development", "held_out"}
@@ -902,7 +934,7 @@ def _validate_existing_dataset(
     if (
         not isinstance(existing, dict)
         or set(existing) != {"schema", "experiment", "records"}
-        or existing.get("schema") != DATASET_SCHEMA
+        or existing.get("schema") != DATASET_SCHEMA_WITH_CACHED_USAGE
         or existing.get("experiment") != _output_experiment(trial)
         or not isinstance(existing.get("records"), list)
         or not existing["records"]
@@ -923,13 +955,15 @@ def _validate_existing_dataset(
             or not _IDENTIFIER.fullmatch(query_id)
         ):
             raise TrialStateError("Existing trial result identity is invalid.")
+        if set(record) != _CAPTURED_RECORD_FIELDS:
+            raise TrialStateError("Existing trial result records are invalid.")
         _validate_captured_record(record, split, query_id)
         key = (split, query_id)
         checkpoint = checkpoints.get(key)
         if (
             key in seen
             or checkpoint is None
-            or checkpoint["record"] != record
+            or _captured_record_with_cached_usage(checkpoint["record"]) != record
         ):
             raise TrialStateError(
                 "Existing trial result does not match its checkpoints."
@@ -939,11 +973,11 @@ def _validate_existing_dataset(
 
 def _write_dataset(output_directory: Path, trial: dict, checkpoints: dict) -> Path:
     records = [
-        checkpoint["record"]
+        _captured_record_with_cached_usage(checkpoint["record"])
         for (_, _), checkpoint in sorted(checkpoints.items())
     ]
     dataset = {
-        "schema": DATASET_SCHEMA,
+        "schema": DATASET_SCHEMA_WITH_CACHED_USAGE,
         "experiment": _output_experiment(trial),
         "records": records,
     }
@@ -951,7 +985,7 @@ def _write_dataset(output_directory: Path, trial: dict, checkpoints: dict) -> Pa
         from tm_decision_evaluation import validate_dataset
 
         validate_dataset(dataset)
-    target = output_directory / "tm-decision-gold-v5.json"
+    target = output_directory / "tm-decision-gold-v6.json"
     if _is_reparse_point(target):
         raise TrialStateError("Trial dataset output cannot be a link.")
     _validate_existing_dataset(target, trial, checkpoints)
@@ -965,6 +999,12 @@ def _write_dataset(output_directory: Path, trial: dict, checkpoints: dict) -> Pa
             serialized,
         )
     return target
+
+
+def _captured_record_with_cached_usage(record: dict) -> dict:
+    normalized = dict(record)
+    normalized.setdefault("provider_cached_input_tokens", None)
+    return normalized
 
 
 def _validate_held_out_freeze(
@@ -1340,6 +1380,17 @@ def _record_from_observation(trial: dict, source: dict, observation: dict) -> di
         or not 0 <= input_tokens <= 2**63 - 1
     ):
         input_tokens = None
+    cached_input_tokens = observation.get("provider_cached_input_tokens")
+    if cached_input_tokens is not None and (
+        isinstance(cached_input_tokens, bool)
+        or not isinstance(cached_input_tokens, int)
+        or not 0 <= cached_input_tokens <= 2**63 - 1
+        or (
+            input_tokens is not None
+            and cached_input_tokens > input_tokens
+        )
+    ):
+        cached_input_tokens = None
     return {
         "split": trial["split"],
         "query_id": source["query_id"],
@@ -1360,6 +1411,7 @@ def _record_from_observation(trial: dict, source: dict, observation: dict) -> di
         "request_count": 1,
         "latency_ms": latency_ms,
         "provider_input_tokens": input_tokens,
+        "provider_cached_input_tokens": cached_input_tokens,
         "reported_cost": None,
     }
 
@@ -1475,7 +1527,7 @@ def execute_trial(
     with TrialRunLock(output / _OUTPUT_LOCK_NAME):
         checkpoints = _checkpoint_records(output, dataset_id)
         _validate_existing_dataset(
-            output / "tm-decision-gold-v5.json",
+            output / "tm-decision-gold-v6.json",
             trial,
             checkpoints,
         )
@@ -1803,7 +1855,7 @@ def freeze_development(trial: dict, input_sha256: str, output_directory):
         )
         marker_path = output / marker_name
         _validate_existing_dataset(
-            output / "tm-decision-gold-v5.json",
+            output / "tm-decision-gold-v6.json",
             trial,
             checkpoints,
         )
@@ -1881,6 +1933,7 @@ def resolve_unknown_request(
             "request_count": 1,
             "latency_ms": None,
             "provider_input_tokens": None,
+            "provider_cached_input_tokens": None,
             "reported_cost": None,
         }
         checkpoint = {

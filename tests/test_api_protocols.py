@@ -190,6 +190,7 @@ class ApiProtocolContractTests(unittest.TestCase):
 
         responses = build_generation_request("openai-responses", **options)
         self.assertEqual(responses["instructions"], "Translate faithfully.")
+        self.assertNotIn("reasoning", responses)
         self.assertEqual(
             responses["input"],
             [
@@ -229,7 +230,94 @@ class ApiProtocolContractTests(unittest.TestCase):
             google["generation_config"]["max_output_tokens"],
             256,
         )
+        self.assertNotIn("thinking_level", google["generation_config"])
         self.assertEqual(google["response_format"]["schema"], _SCHEMA)
+
+    def test_native_reasoning_effort_maps_to_protocol_specific_fields(self):
+        messages = [{"role": "user", "content": "Translate this."}]
+        for protocol, field, expected in (
+            (
+                "openai-compatible-chat",
+                "reasoning_effort",
+                "high",
+            ),
+            (
+                "openai-responses",
+                "reasoning",
+                {"effort": "high"},
+            ),
+        ):
+            with self.subTest(protocol=protocol):
+                payload = build_generation_request(
+                    protocol,
+                    model="synthetic-model",
+                    messages=messages,
+                    native_reasoning_effort="high",
+                )
+                self.assertEqual(payload[field], expected)
+
+        anthropic = build_generation_request(
+            "anthropic-messages",
+            model="synthetic-model",
+            messages=messages,
+            response_format={"type": "json_object"},
+            response_schema=_SCHEMA,
+            native_reasoning_effort="high",
+        )
+        self.assertEqual(
+            anthropic["output_config"],
+            {
+                "format": {"type": "json_schema", "schema": _SCHEMA},
+                "effort": "high",
+            },
+        )
+
+        google = build_generation_request(
+            "google-interactions",
+            model="synthetic-model",
+            messages=messages,
+            max_tokens=32,
+            native_reasoning_effort="high",
+        )
+        self.assertEqual(
+            google["generation_config"],
+            {"max_output_tokens": 32, "thinking_level": "high"},
+        )
+
+    def test_native_reasoning_effort_rejects_unvalidated_values(self):
+        for value in ("", " high", "high\n", "x" * 33, 1, True):
+            with self.subTest(value=value), self.assertRaisesRegex(
+                ValueError,
+                "Native reasoning effort",
+            ):
+                build_generation_request(
+                    "google-interactions",
+                    model="synthetic-model",
+                    messages=[{"role": "user", "content": "synthetic"}],
+                    native_reasoning_effort=value,
+                )
+
+    def test_google_interactions_rejects_non_native_thinking_level(self):
+        with self.assertRaisesRegex(ValueError, "Google thinking level"):
+            build_generation_request(
+                "google-interactions",
+                model="synthetic-model",
+                messages=[{"role": "user", "content": "synthetic"}],
+                native_reasoning_effort="extra_high",
+            )
+
+    def test_google_interactions_accepts_xhigh_thinking_level(self):
+        payload = build_generation_request(
+            "google-interactions",
+            model="synthetic-model",
+            messages=[{"role": "user", "content": "synthetic"}],
+            native_reasoning_effort="xhigh",
+        )
+
+        self.assertEqual(
+            payload["generation_config"]["thinking_level"],
+            "xhigh",
+        )
 
     def test_google_model_catalog_normalizes_names_and_pagination(self):
         ids, has_more = extract_model_ids(
@@ -647,6 +735,7 @@ class ApiProtocolClientTests(unittest.IsolatedAsyncioTestCase):
                             max_tokens=12,
                             response_format={"type": "json_object"},
                             response_schema=_SCHEMA,
+                            native_reasoning_effort="high",
                         )
                         request = server.requests[-1]
                         self.assertEqual(request["path"], expected_path)
@@ -663,10 +752,23 @@ class ApiProtocolClientTests(unittest.IsolatedAsyncioTestCase):
                         )
                         if protocol == "google-interactions":
                             self.assertFalse(body["store"])
+                            self.assertEqual(
+                                body["generation_config"]["thinking_level"],
+                                "high",
+                            )
+                        if protocol == "openai-responses":
+                            self.assertEqual(
+                                body["reasoning"],
+                                {"effort": "high"},
+                            )
                         if protocol == "anthropic-messages":
                             self.assertEqual(
                                 request["headers"]["anthropic-version"],
                                 ANTHROPIC_API_VERSION,
+                            )
+                            self.assertEqual(
+                                body["output_config"]["effort"],
+                                "high",
                             )
 
     async def test_status_and_invalid_json_errors_are_bounded_and_sanitized(self):

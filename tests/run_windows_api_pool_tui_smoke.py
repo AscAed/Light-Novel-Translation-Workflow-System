@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import contextmanager, nullcontext
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import os
@@ -21,6 +22,11 @@ import api_pool_store
 import api_protocols
 import credential_store
 from model_capability_store import capability_registry_path, load_registry
+from official_model_catalog import catalog_cache_path
+from public_model_binding_store import (
+    load_public_model_bindings,
+    public_model_bindings_path,
+)
 from pipeline import validate_provider_base_url
 from scripts import configure_api_pool
 
@@ -56,18 +62,27 @@ class _LoopbackProbeHandler(BaseHTTPRequestHandler):
         )
         if gemini_probe_service is not None:
             expected_paths = {
-                "decision": "/v1beta/decisions",
-                "embedding": (
-                    "/v1beta/models/gemini-embedding-2:batchEmbedContents"
-                ),
+                "decision": {"/v1beta/decisions"},
+                "embedding": {
+                    "/v1beta/models/gemini-embedding-2:countTokens",
+                    "/v1beta/models/gemini-embedding-2:batchEmbedContents",
+                },
             }
             if (
                 self.command != "POST"
-                or self.path != expected_paths[gemini_probe_service]
+                or self.path not in expected_paths[gemini_probe_service]
             ):
                 self.send_error(404)
                 return
-            status = getattr(self.server, "gemini_probe_status", 200)
+            token_preflight = (
+                gemini_probe_service == "embedding"
+                and self.path.endswith(":countTokens")
+            )
+            status = (
+                getattr(self.server, "gemini_count_tokens_status", 200)
+                if token_preflight
+                else getattr(self.server, "gemini_probe_status", 200)
+            )
             self.server.responses.append(status)
             if status != 200:
                 payload = {
@@ -76,12 +91,42 @@ class _LoopbackProbeHandler(BaseHTTPRequestHandler):
                         "message": "synthetic provider error",
                     }
                 }
+            elif token_preflight:
+                payload = {"totalTokens": 8}
             elif gemini_probe_service == "decision":
                 payload = {
+                    "usage": {
+                        "total_input_tokens": 37,
+                        "total_cached_tokens": 7,
+                    },
                     "answers": {
-                        "synthetic_probe": {
+                        "synthetic_noul": {
                             "type": "noul",
                             "noul": 0.95,
+                            "confidence": 0.95,
+                        },
+                        "synthetic_choice": {
+                            "type": "choice",
+                            "choice": "correct",
+                            "probabilities": {
+                                "correct": 0.95,
+                                "incorrect": 0.05,
+                            },
+                            "confidence": 0.95,
+                        },
+                        "synthetic_score": {
+                            "type": "score",
+                            "legend": {
+                                "0": "The arithmetic statement is incorrect.",
+                                "1": "The arithmetic statement is uncertain.",
+                                "2": "The arithmetic statement is correct.",
+                            },
+                            "probabilities": {
+                                "0": 0.01,
+                                "1": 0.04,
+                                "2": 0.95,
+                            },
+                            "score": 1.94,
                             "confidence": 0.95,
                         }
                     }
@@ -243,6 +288,10 @@ def _parse_args(argv=None):
         "--endpoint-edit": "endpoint_edit",
         "--capabilities": "capabilities",
         "--capabilities-line-mode": "capabilities_line_mode",
+        "--catalog-import": "catalog_import",
+        "--profile-catalog-scan": "profile_catalog_scan",
+        "--decision-catalog-import": "decision_catalog_import",
+        "--embedding-catalog-import": "embedding_catalog_import",
         "--new-profile": "new_profile",
         "--new-profile-complex": "new_profile_complex",
         "--new-profile-google": "new_profile_google",
@@ -259,6 +308,7 @@ def _parse_args(argv=None):
         "--loopback-decision-probe-429": "loopback_decision_probe_429",
         "--loopback-embedding-probe": "loopback_embedding_probe",
         "--loopback-embedding-probe-429": "loopback_embedding_probe_429",
+        "--loopback-embedding-count-tokens-429": "loopback_embedding_count_tokens_429",
         "--loopback-probe": "loopback_probe",
         "--loopback-probe-responses": "loopback_probe_responses",
         "--loopback-probe-anthropic": "loopback_probe_anthropic",
@@ -268,6 +318,8 @@ def _parse_args(argv=None):
         "--unified-temporary-probe": "unified_temporary_probe",
         "--unified-keyboard-temporary-probe": "unified_keyboard_temporary_probe",
         "--unified-keyboard-save-profile": "unified_keyboard_save_profile",
+        "--unified-keyboard-reasoning-intents": "unified_keyboard_reasoning_intents",
+        "--unified-keyboard-api-diagnose": "unified_keyboard_api_diagnose",
         "--migrate-v5": "migrate_v5",
         "--remove-api": "remove_api",
         "--clear-all": "clear_all",
@@ -303,13 +355,211 @@ def _run_api_pool_wizard(*args):
         return configure_api_pool.main(list(args))
 
 
+def _seed_official_model_catalog_cache(profile_path):
+    fetched_at = "2026-11-29T08:00:00+00:00"
+    documents = (
+        (
+            "index",
+            "https://developers.openai.com/api/docs/models/all.md",
+            "# All models\n## Flagship models\n"
+            "- [GPT-4.1](/api/docs/models/gpt-4.1.md): Synthetic model fixture.\n",
+        ),
+        (
+            "detail",
+            "https://developers.openai.com/api/docs/models/gpt-4.1.md",
+            "# GPT-4.1\nModel ID: `gpt-4.1`\n\n## Model details\n"
+            "- Input modalities: text, image\n"
+            "- Output modalities: text\n"
+            "- 1,047,576 context window\n"
+            "- Maximum input tokens: 1,000,000\n"
+            "- 32,768 max output tokens\n",
+        ),
+    )
+    snapshot = {
+        "version": 1,
+        "refreshed_at": fetched_at,
+        "documents": [
+            {
+                "provider": "openai",
+                "kind": kind,
+                "url": url,
+                "fetched_at": fetched_at,
+                "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+                "content": content,
+            }
+            for kind, url, content in documents
+        ],
+    }
+    cache_path = catalog_cache_path(profile_path)
+    cache_path.write_text(
+        json.dumps(snapshot, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return cache_path
+
+
+def _seed_google_model_catalog_cache(profile_path, model_id):
+    fetched_at = "2026-11-29T08:00:00+00:00"
+    detail_pages = {
+        "gemini-decision-1": """# Gemini Decision 1
+Returns calibrated outcomes with zero output tokens for shared input up to 262,144 tokens.
+
+## Model code
+`gemini-decision-1`
+""",
+        "gemini-embedding-2": """# Gemini Embedding 2
+## gemini-embedding-2
+* **Model code**
+  `gemini-embedding-2`
+* **Inputs** Text, image, video, audio, PDF
+  **Output** Text embeddings
+* **Input token limit** 8,192
+* **Output dimension size** Flexible, supports: 128 - 3072, Recommended: 768, 1536, 3072
+""",
+    }
+    index_url = "https://aistudio.google.com/docs/models.md"
+    detail_url = f"https://aistudio.google.com/docs/models/{model_id}.md"
+    index = (
+        "# Gemini models\n"
+        "* [Gemini Decision 1](/docs/models/gemini-decision-1)\n"
+        "* Calibrated decisions.\n"
+        "* `gemini-decision-1`\n"
+        "* [Gemini Embedding 2](/docs/models/gemini-embedding-2)\n"
+        "* Multimodal embeddings.\n"
+        "* `gemini-embedding-2`\n"
+    )
+    documents = (
+        ("index", index_url, index),
+        ("detail", detail_url, detail_pages[model_id]),
+    )
+    snapshot = {
+        "version": 1,
+        "refreshed_at": fetched_at,
+        "documents": [
+            {
+                "provider": "google",
+                "kind": kind,
+                "url": url,
+                "fetched_at": fetched_at,
+                "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+                "content": content,
+            }
+            for kind, url, content in documents
+        ],
+    }
+    cache_path = catalog_cache_path(profile_path)
+    cache_path.write_text(
+        json.dumps(snapshot, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return cache_path
+
+
+def _seed_profile_route_catalog_cache(profile_path):
+    fetched_at = "2026-11-29T08:00:00+00:00"
+    documents = (
+        (
+            "openai",
+            "index",
+            "https://developers.openai.com/api/docs/models/all.md",
+            "# All models\n## Flagship models\n"
+            "- [GPT-4.1](/api/docs/models/gpt-4.1.md): Synthetic model fixture.\n",
+        ),
+        (
+            "openai",
+            "detail",
+            "https://developers.openai.com/api/docs/models/gpt-4.1.md",
+            "# GPT-4.1\nModel ID: `gpt-4.1`\n\n## Model details\n"
+            "- Input modalities: text, image\n"
+            "- Output modalities: text\n"
+            "- 1,047,576 context window\n"
+            "- Maximum input tokens: 1,000,000\n"
+            "- 32,768 max output tokens\n",
+        ),
+        (
+            "anthropic",
+            "index",
+            "https://platform.claude.com/docs/en/models/overview.md",
+            "| Feature | Claude Sonnet 5.5 |\n"
+            "| :---- | :---- |\n"
+            "| Description | Synthetic model fixture |\n"
+            "| Model page | [Sonnet](https://platform.claude.com/docs/en/models/sonnet-5-5/overview) |\n"
+            "| Claude API ID | `claude-sonnet-5-5-20251101` |\n",
+        ),
+        (
+            "google",
+            "index",
+            "https://aistudio.google.com/docs/models.md",
+            "# Gemini models\n"
+            "* [Gemini Decision 1](/docs/models/gemini-decision-1)\n"
+            "* Calibrated decisions.\n"
+            "* `gemini-decision-1`\n"
+            "* [Gemini Embedding 2](/docs/models/gemini-embedding-2)\n"
+            "* Multimodal embeddings.\n"
+            "* `gemini-embedding-2`\n",
+        ),
+        (
+            "google",
+            "detail",
+            "https://aistudio.google.com/docs/models/gemini-decision-1.md",
+            """# Gemini Decision 1
+Returns calibrated outcomes with zero output tokens for shared input up to 262,144 tokens.
+
+## Model code
+`gemini-decision-1`
+""",
+        ),
+        (
+            "google",
+            "detail",
+            "https://aistudio.google.com/docs/models/gemini-embedding-2.md",
+            """# Gemini Embedding 2
+## gemini-embedding-2
+* **Model code**
+  `gemini-embedding-2`
+* **Inputs** Text, image, video, audio, PDF
+  **Output** Text embeddings
+* **Input token limit** 8,192
+* **Output dimension size** Flexible, supports: 128 - 3072, Recommended: 768, 1536, 3072
+""",
+        ),
+    )
+    snapshot = {
+        "version": 1,
+        "refreshed_at": fetched_at,
+        "documents": [
+            {
+                "provider": provider,
+                "kind": kind,
+                "url": url,
+                "fetched_at": fetched_at,
+                "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+                "content": content,
+            }
+            for provider, kind, url, content in documents
+        ],
+    }
+    cache_path = catalog_cache_path(profile_path)
+    cache_path.write_text(
+        json.dumps(snapshot, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return cache_path
+
+
 def main():
     args = _parse_args()
     vault = {}
+    credential_reads = []
     api_pool_store.write_secret = lambda ref, value: vault.update(
         {ref: value}
     )
-    api_pool_store.read_secret = lambda ref: vault[ref]
+
+    def read_synthetic_secret(reference):
+        credential_reads.append(reference)
+        return vault[reference]
+
+    api_pool_store.read_secret = read_synthetic_secret
     api_pool_store.delete_secret = lambda ref: vault.pop(ref, None)
 
     protocol_edit_protocol = args.protocol_edit or "openai-responses"
@@ -319,6 +569,10 @@ def main():
             "endpoint_edit",
             "capabilities",
             "capabilities_line_mode",
+            "catalog_import",
+            "profile_catalog_scan",
+            "decision_catalog_import",
+            "embedding_catalog_import",
             "new_profile",
             "new_profile_complex",
             "new_profile_google",
@@ -335,6 +589,7 @@ def main():
             "loopback_decision_probe_429",
             "loopback_embedding_probe",
             "loopback_embedding_probe_429",
+            "loopback_embedding_count_tokens_429",
             "loopback_probe",
             "loopback_probe_responses",
             "loopback_probe_anthropic",
@@ -344,6 +599,8 @@ def main():
             "unified_temporary_probe",
             "unified_keyboard_temporary_probe",
             "unified_keyboard_save_profile",
+            "unified_keyboard_reasoning_intents",
+            "unified_keyboard_api_diagnose",
             "migrate_v5",
             "remove_api",
             "clear_all",
@@ -357,9 +614,14 @@ def main():
         if protocol_edit_protocol == "openai-compatible-chat"
         else "openai-compatible-chat"
     )
-    capabilities = scenarios["capabilities"] or scenarios[
-        "capabilities_line_mode"
-    ]
+    capabilities = (
+        scenarios["capabilities"]
+        or scenarios["capabilities_line_mode"]
+        or scenarios["catalog_import"]
+        or scenarios["profile_catalog_scan"]
+        or scenarios["decision_catalog_import"]
+        or scenarios["embedding_catalog_import"]
+    )
     capabilities_line_mode = scenarios["capabilities_line_mode"]
     new_profile_protocols = {
         "new_profile_responses": "openai-responses",
@@ -406,12 +668,19 @@ def main():
         if (
             scenarios["loopback_embedding_probe"]
             or scenarios["loopback_embedding_probe_429"]
+            or scenarios["loopback_embedding_count_tokens_429"]
         )
         else None
     )
+    gemini_probe_count_tokens_failure = scenarios[
+        "loopback_embedding_count_tokens_429"
+    ]
     gemini_probe_failure = (
         scenarios["loopback_decision_probe_429"]
         or scenarios["loopback_embedding_probe_429"]
+    )
+    gemini_probe_has_failure = (
+        gemini_probe_failure or gemini_probe_count_tokens_failure
     )
     unified_keyboard_temporary_probe = scenarios[
         "unified_keyboard_temporary_probe"
@@ -419,15 +688,27 @@ def main():
     unified_keyboard_save_profile = scenarios[
         "unified_keyboard_save_profile"
     ]
+    unified_keyboard_reasoning_intents = scenarios[
+        "unified_keyboard_reasoning_intents"
+    ]
+    unified_keyboard_api_diagnose = scenarios[
+        "unified_keyboard_api_diagnose"
+    ]
     unified_temporary_probe = (
         scenarios["unified_temporary_probe"]
         or unified_keyboard_temporary_probe
     )
     unified_dispatch = (
-        unified_temporary_probe or unified_keyboard_save_profile
+        unified_temporary_probe
+        or unified_keyboard_save_profile
+        or unified_keyboard_reasoning_intents
+        or unified_keyboard_api_diagnose
     )
-    if unified_keyboard_save_profile and os.name != "nt":
-        print("--unified-keyboard-save-profile requires Windows Credential Manager.")
+    if (
+        unified_keyboard_save_profile
+        or unified_keyboard_reasoning_intents
+    ) and os.name != "nt":
+        print("The selected keyboard profile scenario requires Windows Credential Manager.")
         return 2
     migrate_v5 = scenarios["migrate_v5"]
     remove_api = scenarios["remove_api"]
@@ -466,7 +747,15 @@ def main():
     for slot in slots:
         pool[slot] = {
             "base_url": f"https://{slot}.test/v1",
-            "model": f"synthetic-{slot}-model",
+            "model": (
+                "gpt-4.1"
+                if (
+                    scenarios["catalog_import"]
+                    or scenarios["profile_catalog_scan"]
+                )
+                and slot == "main"
+                else f"synthetic-{slot}-model"
+            ),
             "protocol": (
                 protocol_edit_initial_protocol
                 if protocol_edit
@@ -494,8 +783,11 @@ def main():
     keys = {slot: f"synthetic-{slot}-key" for slot in slots}
     initial_decision = None
     if (
-        scenarios["decision_rotation"]
+        unified_keyboard_api_diagnose
+        or scenarios["decision_rotation"]
         or scenarios["decision_disable"]
+        or scenarios["decision_catalog_import"]
+        or scenarios["profile_catalog_scan"]
         or scenarios["loopback_decision_probe"]
         or scenarios["loopback_decision_probe_429"]
         or scenarios["embedding_disable"]
@@ -504,6 +796,7 @@ def main():
             "provider": "gemini-decision",
             "protocol": "google-decisions",
             "model": "gemini-decision-1",
+            "google_data_tier": "paid",
             "grants": ["source_text", "translation_text"],
             "model_origin_class": "overseas",
             "model_producer": "Synthetic Google",
@@ -513,9 +806,13 @@ def main():
         }
     initial_embedding = None
     if (
-        scenarios["embedding_disable"]
+        unified_keyboard_api_diagnose
+        or scenarios["embedding_disable"]
+        or scenarios["embedding_catalog_import"]
+        or scenarios["profile_catalog_scan"]
         or scenarios["loopback_embedding_probe"]
         or scenarios["loopback_embedding_probe_429"]
+        or scenarios["loopback_embedding_count_tokens_429"]
     ):
         initial_embedding = {
             "provider": "gemini",
@@ -559,6 +856,8 @@ def main():
             probe_server.gemini_probe_service = gemini_probe_service
             if gemini_probe_failure:
                 probe_server.gemini_probe_status = 429
+            if gemini_probe_count_tokens_failure:
+                probe_server.gemini_count_tokens_status = 429
         profile_path = (
             Path(directory) / "TranslatorAI" / "api-pool.json"
             if capabilities or unified_dispatch
@@ -612,6 +911,48 @@ def main():
                     else 6
                 ),
             )
+            original_profile_bytes = profile_path.read_bytes()
+        elif unified_keyboard_api_diagnose:
+            grants = configure_api_pool._minimum_grants(
+                assignments,
+                "",
+                version=api_pool_store.CURRENT_PROFILE_VERSION,
+            )
+            api_pool_store.save_profile(
+                pool,
+                assignments,
+                "",
+                grants,
+                keys,
+                validate_provider_base_url,
+                embedding=initial_embedding,
+                decision=initial_decision,
+                path=profile_path,
+                profile_version=api_pool_store.CURRENT_PROFILE_VERSION,
+            )
+            original_profile_bytes = profile_path.read_bytes()
+            decision_binding = api_pool_store.load_decision_binding(
+                validate_provider_base_url,
+                path=profile_path,
+                include_credential=False,
+            )
+            embedding_binding = api_pool_store.load_embedding_binding(
+                validate_provider_base_url,
+                path=profile_path,
+                include_credential=False,
+            )
+            if (
+                decision_binding is None
+                or decision_binding.get("google_data_tier") != "paid"
+                or embedding_binding is None
+                or embedding_binding.get("google_data_tier") != "paid"
+                or embedding_binding.get("output_dimensionality") != 768
+                or credential_reads
+            ):
+                raise AssertionError(
+                    "The synthetic diagnostic profile is missing a Google "
+                    "binding."
+                )
             if initial_decision is not None:
                 initial_profile = json.loads(
                     profile_path.read_text(encoding="utf-8")
@@ -633,11 +974,69 @@ def main():
                 or scenarios["embedding_disable"]
             ):
                 original_profile_bytes = profile_path.read_bytes()
+        catalog_path = None
+        catalog_cache_bytes = None
+        if scenarios["catalog_import"]:
+            catalog_path = _seed_official_model_catalog_cache(profile_path)
+            catalog_cache_bytes = catalog_path.read_bytes()
+        elif scenarios["decision_catalog_import"]:
+            catalog_path = _seed_google_model_catalog_cache(
+                profile_path,
+                "gemini-decision-1",
+            )
+            catalog_cache_bytes = catalog_path.read_bytes()
+        elif scenarios["embedding_catalog_import"]:
+            catalog_path = _seed_google_model_catalog_cache(
+                profile_path,
+                "gemini-embedding-2",
+            )
+            catalog_cache_bytes = catalog_path.read_bytes()
+        elif scenarios["profile_catalog_scan"]:
+            catalog_path = _seed_profile_route_catalog_cache(profile_path)
+            catalog_cache_bytes = catalog_path.read_bytes()
+        if (
+            scenarios["decision_catalog_import"]
+            or scenarios["embedding_catalog_import"]
+            or scenarios["profile_catalog_scan"]
+        ):
+            registry_path.write_bytes(registry_bytes)
         if clear_all:
             registry_path.write_bytes(registry_bytes)
 
         if capabilities:
-            if capabilities_line_mode:
+            if scenarios["catalog_import"]:
+                print(
+                    "A synthetic gpt-4.1 profile and official-document cache "
+                    "are ready. In the capability TUI, select main, choose "
+                    "the local cache, review the exact official match, enter "
+                    "`yes`, then return. No network request should be made."
+                )
+            elif scenarios["decision_catalog_import"]:
+                print(
+                    "A synthetic Gemini Decision 1 profile and Google "
+                    "official-document cache are ready. In the capability "
+                    "TUI, select `@decision`, choose the local cache, review "
+                    "the exact Decision match, enter `yes`, then return. "
+                    "No network request should be made."
+                )
+            elif scenarios["embedding_catalog_import"]:
+                print(
+                    "A synthetic Gemini Embedding 2 profile and Google "
+                    "official-document cache are ready. In the capability "
+                    "TUI, select `@embedding`, choose the local cache, review "
+                    "the exact Embedding match, enter `yes`, then return. "
+                    "No network request should be made."
+                )
+            elif scenarios["profile_catalog_scan"]:
+                print(
+                    "A synthetic API pool with generation, Decision, and "
+                    "Embedding routes plus a validated public-doc cache are "
+                    "ready. In the capability TUI, scan all configured route "
+                    "IDs using the cache, review the full route preview, "
+                    "confirm the batch once, then return. No network request "
+                    "should be made."
+                )
+            elif capabilities_line_mode:
                 print(
                     "Synthetic profile and in-memory credentials are ready. "
                     "The unified CLI dispatch will force numbered line mode "
@@ -649,10 +1048,27 @@ def main():
                     "The unified CLI dispatch will open keyboard TUI "
                     "selectors for API and source type."
                 )
+            if not (
+                scenarios["catalog_import"]
+                or scenarios["profile_catalog_scan"]
+                or scenarios["decision_catalog_import"]
+                or scenarios["embedding_catalog_import"]
+            ):
+                print(
+                    "Select main and unknown source, leave tokenizer/context "
+                    "blank, enter output limit 1024, confirm the non-secret "
+                    "declaration, then verify the profile is unchanged."
+                )
+        elif unified_keyboard_api_diagnose:
             print(
-                "Select main and unknown source, leave tokenizer/context "
-                "blank, enter output limit 1024, confirm the non-secret "
-                "declaration, then verify the profile is unchanged."
+                "An isolated synthetic v"
+                f"{api_pool_store.CURRENT_PROFILE_VERSION} profile is ready "
+                "with Gemini Decision 1 and Gemini Embedding 2 paid-tier "
+                "bindings. In the unified keyboard menu, select "
+                "`诊断本地 API 配置`, verify both Google bindings and the "
+                "768 output dimension are displayed, then press Ctrl-C at "
+                "the returned menu. The profile must remain byte-for-byte "
+                "unchanged; no endpoint request or credential read is expected."
             )
         elif new_profile:
             if scenarios["new_profile_complex"]:
@@ -833,12 +1249,17 @@ def main():
         elif (
             scenarios["loopback_embedding_probe"]
             or scenarios["loopback_embedding_probe_429"]
+            or scenarios["loopback_embedding_count_tokens_429"]
         ):
-            expected_outcome = (
-                "a fixed rate-limit failure with no retry"
-                if gemini_probe_failure
-                else "one successful synthetic vector"
-            )
+            if gemini_probe_count_tokens_failure:
+                expected_outcome = (
+                    "a countTokens HTTP 429 failure, reported as "
+                    "`rate_limited`, with no embedding request"
+                )
+            elif gemini_probe_failure:
+                expected_outcome = "a fixed embedding rate-limit failure with no retry"
+            else:
+                expected_outcome = "one successful synthetic vector"
             print(
                 "A synthetic saved Gemini Embedding 2 profile is ready. "
                 "Accept the saved pool and manage it; open text embedding "
@@ -919,6 +1340,25 @@ def main():
                 "Choose Continue in the offline endpoint-check menu, save the "
                 "profile, and continue to the workflow menu. Use End/Enter to "
                 "exit that menu and End/Enter again to exit the outer menu. "
+                "No endpoint request should be made."
+            )
+        elif unified_keyboard_reasoning_intents:
+            print(
+                "Use only this runner's isolated synthetic profile. In the "
+                "keyboard TUI, create API `main` at https://main.test/v1 "
+                "with model `synthetic-unified-reasoning-model`; keep the "
+                "default API for every role, decline optional reviewer, "
+                "complex review, fallback, and embedding, confirm the "
+                "displayed grant, and enter "
+                "`synthetic-unified-reasoning-key` at the hidden Key prompt. "
+                "Continue through the offline endpoint-check menu, save, "
+                "and continue to the workflow menu. Reopen `/api`, accept "
+                "and manage the saved pool, select `配置职责推理意图`, set "
+                "`初译` to High and leave every other role unset, then "
+                "confirm. Reopen the same action and press Enter through "
+                "each role to read back the saved defaults without changing "
+                "them. Return to API management, choose use-current-pool, "
+                "decline entering the workflow, and quit the unified menu. "
                 "No endpoint request should be made."
             )
         elif migrate_v5:
@@ -1005,12 +1445,140 @@ def main():
                 raise AssertionError(
                     "Capability registration changed the API profile."
                 )
+            if (
+                scenarios["decision_catalog_import"]
+                or scenarios["embedding_catalog_import"]
+            ):
+                route_id = (
+                    "decision"
+                    if scenarios["decision_catalog_import"]
+                    else "embedding"
+                )
+                model_id = (
+                    "gemini-decision-1"
+                    if route_id == "decision"
+                    else "gemini-embedding-2"
+                )
+                binding_path = public_model_bindings_path(profile_path)
+                binding_records = load_public_model_bindings(binding_path)
+                if (
+                    len(binding_records) != 1
+                    or binding_records[0]["route_id"] != route_id
+                    or binding_records[0]["request_model_id"] != model_id
+                    or binding_records[0]["official_provider"] != "google"
+                    or binding_records[0]["official_model_id"] != model_id
+                    or binding_records[0]["model"]["model_kind"] != route_id
+                    or credential_reads
+                    or catalog_path.read_bytes() != catalog_cache_bytes
+                    or registry_path.read_bytes() != registry_bytes
+                ):
+                    raise AssertionError(
+                        "Dedicated public model import did not preserve its "
+                        "route, cache, generation registry, or credential boundary."
+                    )
+                if route_id == "decision" and (
+                    binding_records[0]["model"]["max_output_tokens"] != 0
+                    or binding_records[0]["model"]["max_input_tokens"] != 262_144
+                ):
+                    raise AssertionError(
+                        "Decision public model fields were not imported exactly."
+                    )
+                if route_id == "embedding" and (
+                    binding_records[0]["model"]["max_input_tokens"] != 8192
+                    or binding_records[0]["model"]["output_dimension_min"] != 128
+                    or binding_records[0]["model"]["output_dimension_max"] != 3072
+                ):
+                    raise AssertionError(
+                        "Embedding public model fields were not imported exactly."
+                    )
+                registry_text = binding_path.read_text(encoding="utf-8")
+                if "credential_ref" in registry_text or any(
+                    key in registry_text for key in keys.values()
+                ):
+                    raise AssertionError(
+                        "Credential material leaked into the public model registry."
+                    )
+                print(
+                    f"Windows API {route_id} public catalog TUI smoke passed."
+                )
+                return 0
             records = load_registry(registry_path)
             if len(records) != 1:
                 raise AssertionError(
                     "Capability registration did not save exactly one record."
                 )
             record = records[0]
+            if scenarios["catalog_import"] or scenarios["profile_catalog_scan"]:
+                if (
+                    record["provider_id"] != "pool-main"
+                    or record["request_model_id"] != "gpt-4.1"
+                    or record["official_model_id"] != "gpt-4.1"
+                    or record["context_window_tokens"] != 1_047_576
+                    or record.get("max_input_tokens") != 1_000_000
+                    or record["max_output_tokens"] != 32_768
+                    or record["source_kind"] != "unknown"
+                    or record["tokenizer_path"]
+                    or record["tokenizer_sha256"]
+                    or not record["field_sources"]["context_window_tokens"]
+                    or not record["field_sources"]["max_input_tokens"]
+                    or not record["field_sources"]["max_output_tokens"]
+                    or credential_reads
+                    or catalog_path.read_bytes() != catalog_cache_bytes
+                ):
+                    raise AssertionError(
+                        "Official catalog import did not preserve its route, "
+                        "field provenance, cache, or credential boundary."
+                    )
+                registry_text = registry_path.read_text(encoding="utf-8")
+                if "credential_ref" in registry_text or any(
+                    key in registry_text for key in keys.values()
+                ):
+                    raise AssertionError(
+                        "Credential material leaked into the capability registry."
+                    )
+                if scenarios["profile_catalog_scan"]:
+                    binding_path = public_model_bindings_path(profile_path)
+                    binding_records = load_public_model_bindings(binding_path)
+                    by_route = {
+                        binding["route_id"]: binding
+                        for binding in binding_records
+                    }
+                    if (
+                        set(by_route) != {"main", "decision", "embedding"}
+                        or by_route["main"]["official_model_id"] != "gpt-4.1"
+                        or by_route["main"]["model"]["model_kind"]
+                        != "generation"
+                        or len(by_route["main"]["source_documents"]) < 2
+                        or by_route["decision"]["official_model_id"]
+                        != "gemini-decision-1"
+                        or by_route["decision"]["model"]["max_output_tokens"]
+                        != 0
+                        or by_route["embedding"]["official_model_id"]
+                        != "gemini-embedding-2"
+                        or by_route["embedding"]["model"]["output_dimension_min"]
+                        != 128
+                        or by_route["embedding"]["model"]["output_dimension_max"]
+                        != 3072
+                    ):
+                        raise AssertionError(
+                            "Profile route scan did not register both "
+                            "dedicated models with their separate model data."
+                        )
+                    binding_text = binding_path.read_text(encoding="utf-8")
+                    if "credential_ref" in binding_text or any(
+                        key in binding_text for key in keys.values()
+                    ):
+                        raise AssertionError(
+                            "Credential material leaked into a public binding."
+                        )
+                    print(
+                        "Windows API profile route catalog scan TUI smoke passed."
+                    )
+                else:
+                    print(
+                        "Windows API official catalog cache import TUI smoke passed."
+                    )
+                return 0
             if (
                 record["provider_id"] != "pool-main"
                 or record["request_model_id"] != "synthetic-main-model"
@@ -1053,6 +1621,8 @@ def main():
                 if not (
                     unified_keyboard_temporary_probe
                     or unified_keyboard_save_profile
+                    or unified_keyboard_reasoning_intents
+                    or unified_keyboard_api_diagnose
                 ):
                     command.append("--line-mode")
                 result = subprocess.run(
@@ -1125,6 +1695,88 @@ def main():
                         "cleaned."
                     )
                     return 0
+                if unified_keyboard_reasoning_intents:
+                    api_pool_store.read_secret = credential_store.read_secret
+                    updated = api_pool_store.load_profile(
+                        validate_provider_base_url,
+                        path=profile_path,
+                    )
+                    expected_assignments = {
+                        role: "main" for role, _, _ in configure_api_pool.ROLES
+                    }
+                    expected_grants = configure_api_pool._minimum_grants(
+                        expected_assignments,
+                        "",
+                        version=api_pool_store.CURRENT_PROFILE_VERSION,
+                    )
+                    expected_pool = {
+                        "main": {
+                            "base_url": "https://main.test/v1",
+                            "model": "synthetic-unified-reasoning-model",
+                            "protocol": "openai-compatible-chat",
+                            "model_origin_class": "unknown",
+                            "model_producer": "",
+                            "model_origin_evidence": "",
+                            "model_origin_verified_at": "",
+                        }
+                    }
+                    if (
+                        api_pool_store.get_profile_version(path=profile_path)
+                        != 15
+                        or updated[:4]
+                        != (
+                            expected_pool,
+                            expected_assignments,
+                            "",
+                            expected_grants,
+                        )
+                        or updated[4]
+                        != {"main": "synthetic-unified-reasoning-key"}
+                        or updated[5] is not None
+                        or api_pool_store.get_profile_reasoning_intents(
+                            path=profile_path
+                        )
+                        != {"INITIAL_MODEL": "high"}
+                        or probe_server is not None
+                        or capability_registry_path(profile_path).exists()
+                    ):
+                        raise AssertionError(
+                            "The unified keyboard reasoning TUI did not "
+                            "persist the confirmed intent in the isolated "
+                            "profile."
+                        )
+                    profile_text = profile_path.read_text(encoding="utf-8")
+                    if "synthetic-unified-reasoning-key" in profile_text:
+                        raise AssertionError(
+                            "The synthetic Key leaked into the saved profile."
+                        )
+                    print(
+                        "Windows unified keyboard reasoning-intent TUI "
+                        "smoke passed: explicit v15 save, readback, "
+                        "synthetic credential isolation, and no endpoint "
+                        "request."
+                    )
+                    return 0
+                if unified_keyboard_api_diagnose:
+                    if (
+                        not profile_path.is_file()
+                        or profile_path.read_bytes() != original_profile_bytes
+                        or capability_registry_path(profile_path).exists()
+                        or probe_server is not None
+                        or credential_reads
+                    ):
+                        raise AssertionError(
+                            "The unified API diagnosis changed the synthetic "
+                            "profile, created capability data, or enabled an "
+                            "endpoint probe."
+                        )
+                    print(
+                        "Windows unified keyboard API diagnosis TUI smoke "
+                        "passed: Gemini Decision 1 and Embedding 2 were "
+                        "diagnosed from an isolated profile; profile bytes "
+                        "were unchanged and no endpoint probe was configured."
+                    )
+                    return 0
                 if (
                     profile_path.exists()
                     or capability_registry_path(profile_path).exists()
@@ -1170,7 +1822,10 @@ def main():
                 )
                 return 0
             finally:
-                if profile_path.is_file():
+                if (
+                    profile_path.is_file()
+                    and not unified_keyboard_api_diagnose
+                ):
                     profile = json.loads(
                         profile_path.read_text(encoding="utf-8")
                     )
@@ -1322,10 +1977,24 @@ def main():
             path=profile_path,
         )
         if gemini_probe_service is not None:
-            expected_status = 429 if gemini_probe_failure else 200
+            expected_statuses = (
+                [429]
+                if (
+                    gemini_probe_service == "embedding"
+                    and gemini_probe_count_tokens_failure
+                )
+                else
+                [200, 429]
+                if gemini_probe_service == "embedding" and gemini_probe_failure
+                else [200, 200]
+                if gemini_probe_service == "embedding"
+                else [429]
+                if gemini_probe_failure
+                else [200]
+            )
             if (
-                len(probe_server.requests) != 1
-                or probe_server.responses != [expected_status]
+                len(probe_server.requests) != len(expected_statuses)
+                or probe_server.responses != expected_statuses
                 or profile_path.read_bytes() != original_profile_bytes
                 or updated[:5] != (pool, assignments, "", grants, keys)
             ):
@@ -1333,17 +2002,24 @@ def main():
                     "The Gemini TTY probe made an unexpected number/status "
                     "of loopback requests or changed the profile."
                 )
-            method, path, api_key, body, _ = probe_server.requests[0]
             expected_key = (
                 "synthetic-decision-key"
                 if gemini_probe_service == "decision"
                 else "synthetic-embedding-key"
             )
-            payload = json.loads(body)
-            if method != "POST" or api_key != expected_key:
+            if any(
+                method != "POST" or api_key != expected_key
+                for method, _path, api_key, _body, _version
+                in probe_server.requests
+            ):
                 raise AssertionError(
                     "The Gemini TTY probe used an unexpected method or Key."
                 )
+            parsed_requests = [
+                (path, json.loads(body))
+                for _method, path, _api_key, body, _version
+                in probe_server.requests
+            ]
             profile_text = profile_path.read_text(encoding="utf-8")
             if any(
                 secret in profile_text
@@ -1356,6 +2032,7 @@ def main():
                 raise AssertionError("A synthetic Key leaked into the profile.")
 
             if gemini_probe_service == "decision":
+                path, payload = parsed_requests[0]
                 decision_binding = api_pool_store.load_decision_binding(
                     validate_provider_base_url,
                     path=profile_path,
@@ -1368,10 +2045,18 @@ def main():
                         "TranslatorAI synthetic API probe. "
                         "Statement: 2 + 2 = 4."
                     )
-                    or payload.get("questions", {}).get(
-                        "synthetic_probe", {}
-                    ).get("type")
-                    != "noul"
+                    or {
+                        name: question.get("type")
+                        for name, question in payload.get(
+                            "questions",
+                            {},
+                        ).items()
+                    }
+                    != {
+                        "synthetic_noul": "noul",
+                        "synthetic_choice": "choice",
+                        "synthetic_score": "score",
+                    }
                     or decision_binding is None
                     or decision_binding.get("api_key") != expected_key
                 ):
@@ -1385,39 +2070,57 @@ def main():
                     validate_provider_base_url,
                     path=profile_path,
                 )
-                requests = payload.get("requests", [])
-                content_text = json.dumps(
-                    requests[0].get("content", {})
-                    if requests
-                    else {}
-                )
+                count_path, count_payload = parsed_requests[0]
+                contents = count_payload.get("contents", [])
+                content_text = json.dumps(contents)
                 if (
-                    path
-                    != (
-                        "/v1beta/models/gemini-embedding-2:batchEmbedContents"
-                    )
-                    or len(requests) != 1
+                    count_path
+                    != "/v1beta/models/gemini-embedding-2:countTokens"
+                    or len(contents) != 1
                     or "TranslatorAI synthetic embedding probe."
                     not in content_text
-                    or requests[0].get(
-                        "outputDimensionality",
-                        requests[0].get("output_dimensionality"),
-                    )
-                    != 768
                     or embedding_binding is None
                     or embedding_binding.get("api_key") != expected_key
                     or embedding_binding.get("output_dimensionality") != 768
                 ):
                     raise AssertionError(
                         "The Gemini Embedding TTY probe did not preserve its "
-                        "binding or send the fixed request."
+                        "binding or send the fixed countTokens request."
                     )
+                if gemini_probe_count_tokens_failure:
+                    if len(parsed_requests) != 1:
+                        raise AssertionError(
+                            "The countTokens rate-limit path sent a request "
+                            "after preflight failed."
+                        )
+                else:
+                    embed_path, embed_payload = parsed_requests[1]
+                    requests = embed_payload.get("requests", [])
+                    embedding_text = json.dumps(
+                        requests[0].get("content", {}) if requests else {}
+                    )
+                    if (
+                        embed_path
+                        != "/v1beta/models/gemini-embedding-2:batchEmbedContents"
+                        or len(requests) != 1
+                        or "TranslatorAI synthetic embedding probe."
+                        not in embedding_text
+                        or requests[0].get(
+                            "outputDimensionality",
+                            requests[0].get("output_dimensionality"),
+                        )
+                        != 768
+                    ):
+                        raise AssertionError(
+                            "The Gemini Embedding TTY probe did not send the "
+                            "fixed embedding request."
+                        )
                 service_label = "Gemini Embedding 2"
 
             print(
                 f"Windows {service_label} saved-binding TTY probe "
-                f"{'429 failure' if gemini_probe_failure else 'success'} "
-                "passed: one SDK request to local loopback; saved profile "
+                f"{'429 failure' if gemini_probe_has_failure else 'success'} "
+                "passed: SDK request order verified on local loopback; saved profile "
                 "unchanged; synthetic credentials isolated."
             )
             return 0

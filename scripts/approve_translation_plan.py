@@ -60,9 +60,9 @@ def main(argv=None) -> int:
             raise ValueError(
                 "AI edition plans require --review and --human-index."
             )
-        review_sha256 = None
+        verified_review = None
         if args.review:
-            _, review_sha256 = verify_plan_review_template(
+            verified_review = verify_plan_review_template(
                 args.review,
                 plan,
                 args.human_index,
@@ -70,12 +70,17 @@ def main(argv=None) -> int:
         receipt = create_approval_receipt(
             plan,
             args.reviewer,
-            review_sha256=review_sha256,
+            verified_review=verified_review,
         )
     except (OSError, UnicodeError, ValueError) as exc:
         safe_messages = {
             "--review and --human-index must be supplied together.",
             "AI edition plans require --review and --human-index.",
+            "AI edition plans require a verified full content review.",
+            "Translation plan review scope is not authorized here.",
+            "Translation plan review is not fully approved.",
+            "Translation plan review contains unresolved issues.",
+            "Machine structural review cannot decide edition semantics.",
         }
         if str(exc) in safe_messages:
             print(str(exc), file=sys.stderr)

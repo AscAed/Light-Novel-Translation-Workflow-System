@@ -20,6 +20,14 @@ class CharacterTokenizer:
     def encode(self, text):
         return SimpleNamespace(ids=list(text))
 
+class CountingCharacterTokenizer(CharacterTokenizer):
+    def __init__(self):
+        self.encode_calls = 0
+
+    def encode(self, text):
+        self.encode_calls += 1
+        return super().encode(text)
+
 
 class TestKnowledgeBatching(unittest.TestCase):
     def test_loads_and_hashes_a_bounded_local_tokenizer_json(self):
@@ -74,6 +82,46 @@ class TestKnowledgeBatching(unittest.TestCase):
                 message_overhead_tokens=1,
             )
 
+    def test_budget_accepts_a_published_input_limit_without_total_context(self):
+        limit = validate_batch_budget(
+            max_input_tokens=1000,
+            max_output_tokens=100,
+            safety_margin_tokens=50,
+            message_overhead_tokens=10,
+        )
+
+        self.assertEqual(limit, 950)
+
+    def test_budget_uses_the_tightest_published_input_bound(self):
+        limit = validate_batch_budget(
+            context_window_tokens=1200,
+            max_input_tokens=1000,
+            max_output_tokens=100,
+            safety_margin_tokens=50,
+            message_overhead_tokens=10,
+        )
+
+        self.assertEqual(limit, 950)
+
+    def test_budget_uses_context_when_rounded_context_is_below_input_limit(self):
+        limit = validate_batch_budget(
+            context_window_tokens=1_000_000,
+            max_input_tokens=1_048_576,
+            max_output_tokens=65_536,
+            safety_margin_tokens=256,
+            message_overhead_tokens=64,
+        )
+
+        self.assertEqual(limit, 934_208)
+
+    def test_budget_requires_at_least_one_input_bound(self):
+        with self.assertRaisesRegex(BatchBudgetError, "context window"):
+            validate_batch_budget(
+                max_output_tokens=100,
+                safety_margin_tokens=50,
+                message_overhead_tokens=10,
+            )
+
     def test_paragraph_batches_cover_order_once_under_token_and_call_limits(self):
         paragraphs = [
             SourceParagraph(
@@ -104,6 +152,45 @@ class TestKnowledgeBatching(unittest.TestCase):
         self.assertEqual(source_ids, [row.source_id for row in paragraphs])
         self.assertEqual(len(batches), 3)
         self.assertTrue(all(batch["input_tokens"] <= 1500 for batch in batches))
+
+    def test_batch_boundary_search_tokenizes_logarithmic_prefixes(self):
+        paragraphs = [
+            SourceParagraph(
+                f"C0001P{index:05d}",
+                "chapter.md",
+                index,
+                "x",
+            )
+            for index in range(1, 1001)
+        ]
+        tokenizer = CountingCharacterTokenizer()
+        render = lambda rows: "|".join(row.source_id for row in rows)
+        batches = plan_paragraph_batches(
+            paragraphs,
+            tokenizer=tokenizer,
+            system_text="system",
+            render_user_text=render,
+            input_token_limit=100000,
+            message_overhead_tokens=10,
+            max_provider_calls=2,
+        )
+
+        self.assertEqual(len(batches), 2)
+        self.assertEqual(
+            [len(batch["paragraphs"]) for batch in batches],
+            [500, 500],
+        )
+        self.assertLessEqual(tokenizer.encode_calls, 50)
+        for batch in batches:
+            self.assertEqual(
+                batch["input_tokens"],
+                count_message_tokens(
+                    tokenizer,
+                    "system",
+                    render(batch["paragraphs"]),
+                )
+                + 10,
+            )
 
     def test_rejects_an_oversized_paragraph_and_excess_provider_calls(self):
         oversized = [

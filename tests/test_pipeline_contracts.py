@@ -733,6 +733,56 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
 
         get_key.assert_not_called()
 
+    def test_translation_rework_rejects_unknown_origin_before_reading_key(self):
+        """Reject an explicitly routed rework call before resolving its key."""
+        rework_route = SimpleNamespace(
+            provider_id="reworker",
+            api_key_env="REWORKER_API_KEY",
+        )
+        reviewer_route = SimpleNamespace(provider_id="reviewer")
+        with (
+            patch(
+                "pipeline._resolve_provider_route_identity",
+                side_effect=[
+                    (
+                        rework_route,
+                        "https://reworker.example/v1",
+                        ("https", "reworker.example", 443, "/v1", "rework"),
+                    ),
+                    (
+                        reviewer_route,
+                        "https://reviewer.example/v1",
+                        ("https", "reviewer.example", 443, "/v1", "reviewer"),
+                    ),
+                ],
+            ),
+            patch.object(Config, "FINAL_REVIEW_MODEL", "pool:reviewer"),
+            patch.object(
+                Config,
+                "PROVIDER_DATA_POLICY",
+                {
+                    "reworker": frozenset(
+                        {"source_text", "translation_text", "book_knowledge"}
+                    )
+                },
+            ),
+            patch("pipeline.get_api_key") as get_key,
+            patch(
+                "api_pool.model_origin_class_for_provider",
+                return_value="unknown",
+            ) as origin_class,
+        ):
+            with self.assertRaisesRegex(
+                PermissionError,
+                "configured model origin is unknown",
+            ):
+                validate_translation_rework_provider_configuration(
+                    "pool:rework-override"
+                )
+
+        origin_class.assert_called_once_with("reworker", "pool:rework-override")
+        get_key.assert_not_called()
+
     async def test_local_http_base_url_is_allowed(self):
         with patch.object(Config, "API_TIMEOUT", 2.0):
             with patch("pipeline.AsyncOpenAI") as client_factory:
@@ -1146,6 +1196,25 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
             },
         )
         self.assertFalse(client_kwargs["http_client"].follow_redirects)
+        await client_kwargs["http_client"].aclose()
+
+    async def test_openai_client_accepts_a_validated_timeout_override(self):
+        with patch.object(
+            Config,
+            "PROVIDER_DATA_POLICY",
+            {"deepseek": frozenset({"source_text"})},
+        ), patch("pipeline.AsyncOpenAI") as client_factory:
+            get_openai_client(
+                "https://provider.example/v1",
+                "test-key",
+                provider_id="deepseek",
+                data_categories={"source_text"},
+                api_timeout=47.0,
+            )
+
+        client_kwargs = client_factory.call_args.kwargs
+        self.assertEqual(client_kwargs["timeout"], 47.0)
+        self.assertEqual(client_kwargs["http_client"].timeout.read, 47.0)
         await client_kwargs["http_client"].aclose()
 
     def test_openai_client_blocks_ungranted_categories_before_client_creation(self):
@@ -2774,6 +2843,9 @@ class TestTestWorkspaceConfiguration(unittest.TestCase):
                         "ai_relative_path": "episodes/0002-102.md",
                         "output_sha256": "2" * 64,
                         "ai_edition_version_id": "ai-version-2",
+                        "source_version_id": "normalized-version-2",
+                        "raw_source_version_id": "raw-version-2",
+                        "raw_source_sha256": "b" * 64,
                     },
                     {
                         "episode_id": "101",
@@ -2783,6 +2855,9 @@ class TestTestWorkspaceConfiguration(unittest.TestCase):
                         "ai_relative_path": "episodes/0001-101.md",
                         "output_sha256": "1" * 64,
                         "ai_edition_version_id": "ai-version-1",
+                        "source_version_id": "normalized-version-1",
+                        "raw_source_version_id": "raw-version-1",
+                        "raw_source_sha256": "a" * 64,
                     },
                 ],
             }
@@ -3583,6 +3658,89 @@ class TestTestWorkspaceConfiguration(unittest.TestCase):
 
         self.assertEqual(Config.API_TIMEOUT, 4.25)
 
+    def test_knowledge_extraction_timeout_configuration_and_default(self):
+        self.addCleanup(
+            setattr,
+            Config,
+            "KNOWLEDGE_EXTRACTION_API_TIMEOUT",
+            Config.DEFAULT_KNOWLEDGE_EXTRACTION_API_TIMEOUT,
+        )
+        self.addCleanup(
+            setattr,
+            Config,
+            "KNOWLEDGE_SYNTHESIS_RETRY_API_TIMEOUT",
+            Config.DEFAULT_KNOWLEDGE_SYNTHESIS_RETRY_API_TIMEOUT,
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = Path(temp_dir) / "config.json"
+            config_path.write_text(
+                json.dumps(
+                    {
+                        "KNOWLEDGE_EXTRACTION_API_TIMEOUT": 47.5,
+                        "KNOWLEDGE_SYNTHESIS_RETRY_API_TIMEOUT": 75.5,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {}, clear=True):
+                with patch("pipeline.os.path.exists", return_value=False):
+                    Config.load_config(config_file=str(config_path))
+
+            self.assertEqual(Config.KNOWLEDGE_EXTRACTION_API_TIMEOUT, 47.5)
+            self.assertEqual(
+                Config.KNOWLEDGE_SYNTHESIS_RETRY_API_TIMEOUT,
+                75.5,
+            )
+
+            with patch.dict(
+                os.environ,
+                {
+                    "KNOWLEDGE_EXTRACTION_API_TIMEOUT": "31",
+                    "KNOWLEDGE_SYNTHESIS_RETRY_API_TIMEOUT": "65",
+                },
+                clear=True,
+            ):
+                with patch("pipeline.os.path.exists", return_value=False):
+                    Config.load_config(config_file=str(config_path))
+            self.assertEqual(Config.KNOWLEDGE_EXTRACTION_API_TIMEOUT, 31.0)
+            self.assertEqual(
+                Config.KNOWLEDGE_SYNTHESIS_RETRY_API_TIMEOUT,
+                65.0,
+            )
+
+        with patch.dict(
+            os.environ,
+            {"TEST_WORKSPACE_DIR": "isolated-test-workspace"},
+            clear=True,
+        ):
+            Config.load_config()
+        self.assertEqual(
+            Config.KNOWLEDGE_EXTRACTION_API_TIMEOUT,
+            Config.DEFAULT_KNOWLEDGE_EXTRACTION_API_TIMEOUT,
+        )
+        self.assertEqual(
+            Config.KNOWLEDGE_SYNTHESIS_RETRY_API_TIMEOUT,
+            Config.DEFAULT_KNOWLEDGE_SYNTHESIS_RETRY_API_TIMEOUT,
+        )
+
+    def test_knowledge_extraction_timeout_rejects_invalid_values(self):
+        for name in (
+            "KNOWLEDGE_EXTRACTION_API_TIMEOUT",
+            "KNOWLEDGE_SYNTHESIS_RETRY_API_TIMEOUT",
+        ):
+            for value in ("0", "-1", "nan", "inf", "invalid"):
+                with self.subTest(name=name, value=value):
+                    with patch.dict(
+                        os.environ,
+                        {
+                            "TEST_WORKSPACE_DIR": "isolated-test-workspace",
+                            name: value,
+                        },
+                        clear=True,
+                    ):
+                        with self.assertRaisesRegex(ValueError, "API_TIMEOUT"):
+                            Config.load_config()
+
     def test_reviewed_tm_path_uses_json_configuration_and_environment_override(self):
         self.addCleanup(setattr, Config, "TM_REVIEWED_PATH", None)
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -4034,7 +4192,7 @@ class TestParagraphContracts(unittest.IsolatedAsyncioTestCase):
                     "chapter_position": 1,
                     "source_input_file": "episodes/episode.md",
                     "raw_source_sha256": hashlib.sha256(
-                        archived_text.encode("utf-8")
+                        b"archived raw source"
                     ).hexdigest(),
                     "source_edition_sha256": hashlib.sha256(
                         ai_text.encode("utf-8")
@@ -4064,7 +4222,7 @@ class TestParagraphContracts(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(
                     specs[0].raw_source_sha256,
-                    hashlib.sha256(archived_text.encode("utf-8")).hexdigest(),
+                    hashlib.sha256(b"archived raw source").hexdigest(),
                 )
                 self.assertEqual(
                     specs[0].source_edition_sha256,
@@ -4189,7 +4347,10 @@ class TestParagraphContracts(unittest.IsolatedAsyncioTestCase):
             }
             decision_response = SimpleNamespace(
                 answers=answers,
-                usage=SimpleNamespace(total_input_tokens=97),
+                usage=SimpleNamespace(
+                    total_input_tokens=97,
+                    total_cached_tokens=41,
+                ),
             )
             decision_client = SimpleNamespace(
                 decisions=SimpleNamespace(
@@ -4323,11 +4484,15 @@ class TestParagraphContracts(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(observations[0]["decision_status"], "promoted")
         self.assertGreaterEqual(observations[0]["latency_ms"], 0)
         self.assertEqual(observations[0]["provider_input_tokens"], 97)
+        self.assertEqual(observations[0]["provider_cached_input_tokens"], 41)
         self.assertEqual(observations[1]["request_count"], 0)
         self.assertEqual(observations[1]["decision_status"], "reused")
         self.assertEqual(intent["status"], "completed")
+        self.assertEqual(intent["schema_version"], 2)
         self.assertEqual(intent["decision_status"], "promoted")
         self.assertEqual(intent["promoted_index"], 1)
+        self.assertEqual(intent["provider_input_tokens"], 97)
+        self.assertEqual(intent["provider_cached_input_tokens"], 41)
         recorded_observations = stage_report["attempts"][0]["stages"][
             "translation_memory_decision"
         ]["metadata"]["observations"]
@@ -4401,7 +4566,33 @@ class TestParagraphContracts(unittest.IsolatedAsyncioTestCase):
             intent_text = intent_path.read_text(encoding="utf-8")
             intent = json.loads(intent_text)
             self.assertEqual(intent["status"], "sent_unknown")
+            self.assertEqual(intent["schema_version"], 2)
+            self.assertIsNone(intent["provider_cached_input_tokens"])
             self.assertNotIn("synthetic", intent_text)
+            legacy_intent = dict(intent)
+            legacy_intent["schema_version"] = 1
+            legacy_intent.pop("provider_cached_input_tokens")
+            intent_path.write_text(
+                json.dumps(legacy_intent),
+                encoding="utf-8",
+            )
+            with (
+                patch.object(Config, "REQUIRE_REVIEWED_PUBLICATION", True),
+                patch.object(Config, "OUTPUT_DIR", str(output_dir)),
+                patch.object(Config, "TRANSLATION_RUN_ID", run_id),
+            ):
+                legacy_retry = pipeline._record_decision_request_intent(
+                    spec,
+                    "lookup",
+                    request,
+                )
+            self.assertEqual(
+                legacy_retry,
+                {
+                    "decision_status": "prior_request_unknown",
+                    "decision_order": None,
+                },
+            )
             intent_path.write_text("{broken", encoding="utf-8")
             with (
                 patch.object(Config, "REQUIRE_REVIEWED_PUBLICATION", True),
@@ -5006,6 +5197,7 @@ class TestParagraphContracts(unittest.IsolatedAsyncioTestCase):
                     "decision_status": "promoted",
                     "latency_ms": 25.5,
                     "provider_input_tokens": 64,
+                    "provider_cached_input_tokens": 7,
                     "candidate_scores": [{"relevance_yes_probability": 0.99}],
                     "decision_order": [1, 0],
                     "query": "private query sentinel",
@@ -5025,6 +5217,15 @@ class TestParagraphContracts(unittest.IsolatedAsyncioTestCase):
                     "decision_status": "unchanged",
                     "latency_ms": 1,
                     "provider_input_tokens": 10**10000,
+                }
+            )
+            pipeline._record_decision_observation(
+                {
+                    "request_count": 1,
+                    "decision_status": "unchanged",
+                    "latency_ms": 1,
+                    "provider_input_tokens": 64,
+                    "provider_cached_input_tokens": True,
                 }
             )
             pipeline._record_decision_observation(
@@ -5079,6 +5280,7 @@ class TestParagraphContracts(unittest.IsolatedAsyncioTestCase):
                         "decision_status": "promoted",
                         "latency_ms": 25.5,
                         "provider_input_tokens": 64,
+                        "provider_cached_input_tokens": 7,
                     }
                 ],
             )

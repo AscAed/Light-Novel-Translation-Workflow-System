@@ -18,6 +18,7 @@ from api_protocols import (
     SUPPORTED_GENERATION_PROTOCOLS,
 )
 from credential_store import CredentialStoreError, delete_secret, read_secret, write_secret
+from embedding_provider import is_valid_gemini_embedding_dimensionality
 
 _SLOT = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,63}\Z")
 _PROVIDER = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
@@ -25,7 +26,7 @@ _API_TARGET = re.compile(r"TranslatorAI/API/[0-9a-f]{32}\Z")
 _EMBEDDING_TARGET = re.compile(r"TranslatorAI/Embedding/[0-9a-f]{32}\Z")
 _DECISION_TARGET = re.compile(r"TranslatorAI/Decision/[0-9a-f]{32}\Z")
 _CLEANUP_RECORD_KIND = "api-pool-credential-cleanup"
-CURRENT_PROFILE_VERSION = 14
+CURRENT_PROFILE_VERSION = 15
 SUPPORTED_PROFILE_VERSIONS = tuple(range(1, CURRENT_PROFILE_VERSION + 1))
 _LEGACY_ROLES = {"INITIAL_MODEL", "PROOFREAD_MODEL", "STYLE_MODEL"}
 _FINAL_REVIEW_ROLE = "FINAL_REVIEW_MODEL"
@@ -49,7 +50,10 @@ _CATEGORIES = {"source_text", "translation_text", "book_knowledge"}
 _V1_FIELDS = {"version", "pool", "assignments", "fallback", "grants"}
 _V2_FIELDS = _V1_FIELDS | {"embedding"}
 _V3_FIELDS = _V2_FIELDS | {"decision"}
+_V15_FIELDS = _V3_FIELDS | {"reasoning_intents"}
 _UNSET_DECISION = object()
+_UNSET_REASONING_INTENTS = object()
+_REASONING_INTENTS = {"light", "medium", "high", "extra_high"}
 _ORIGIN_CLASSES = {"domestic", "overseas", "unknown"}
 _GOOGLE_DATA_TIERS = {"paid", "free_approved", "unknown"}
 _GENERATION_PROTOCOL = DEFAULT_GENERATION_PROTOCOL
@@ -137,7 +141,7 @@ def required_categories_for_role(role, *, version=4):
         role_categories = _V12_ROLE_CATEGORIES
     elif version == 13:
         role_categories = _V13_ROLE_CATEGORIES
-    elif version == 14:
+    elif version >= 14:
         role_categories = _V14_ROLE_CATEGORIES
     else:
         raise ValueError("不支持的 API 池版本。")
@@ -420,13 +424,11 @@ def _validate_embedding(
         and version >= 9
     ):
         dimensions = embedding.get("output_dimensionality")
-        if dimensions is not None and (
-            isinstance(dimensions, bool)
-            or not isinstance(dimensions, int)
-            or dimensions not in {768, 1536, 3072}
+        if dimensions is not None and not is_valid_gemini_embedding_dimensionality(
+            dimensions
         ):
             raise ValueError(
-                "Gemini Embedding 2 输出维度必须是 API 默认值、768、1536 或 3072。"
+                "Gemini Embedding 2 输出维度必须是 API 默认值或 128 到 3072 的整数。"
             )
     if not isinstance(embedding.get("credential_ref"), str) or not _EMBEDDING_TARGET.fullmatch(
         embedding["credential_ref"]
@@ -495,6 +497,8 @@ def _validate(
         or set(profile) != (
             _V1_FIELDS
             if version == 1
+            else _V15_FIELDS
+            if version >= 15
             else _V3_FIELDS
             if version >= 7
             else _V2_FIELDS
@@ -622,6 +626,19 @@ def _validate(
         raise ValueError("职责分配无效。")
     if any(not isinstance(v, str) or v not in pool for v in assignments.values()):
         raise ValueError("职责引用了不存在的 API。")
+    if version >= 15:
+        reasoning_intents = profile["reasoning_intents"]
+        if (
+            not isinstance(reasoning_intents, dict)
+            or not set(reasoning_intents) <= set(assignments)
+            or any(
+                not isinstance(role, str)
+                or not isinstance(intent, str)
+                or intent not in _REASONING_INTENTS
+                for role, intent in reasoning_intents.items()
+            )
+        ):
+            raise ValueError("职责推理意图无效。")
     if version >= 13 and _COMPLEX_PROOFREAD_ROLE in assignments:
         complex_entry = pool[assignments[_COMPLEX_PROOFREAD_ROLE]]
         if complex_entry.get("model_origin_class") != "overseas":
@@ -848,6 +865,7 @@ def save_profile(
     *,
     embedding=None,
     decision=None,
+    reasoning_intents=None,
     path=None,
     profile_version=None,
 ):
@@ -926,6 +944,8 @@ def save_profile(
         grants,
     ):
         version = max(version, 14)
+    if reasoning_intents is not None:
+        version = max(version, 15)
     allowed_http_slots = set()
     entries = {}
     for slot, entry in pool.items():
@@ -1015,6 +1035,10 @@ def save_profile(
     }
     if version >= 7:
         profile["decision"] = decision_entry
+    if version >= 15:
+        profile["reasoning_intents"] = (
+            {} if reasoning_intents is None else dict(reasoning_intents)
+        )
     allow_insecure_http_embedding = (
         embedding.get("allow_insecure_http", False)
         if embedding is not None
@@ -1105,6 +1129,7 @@ def replace_profile(
     *,
     embedding=None,
     decision=_UNSET_DECISION,
+    reasoning_intents=_UNSET_REASONING_INTENTS,
     path=None,
     profile_version=None,
     allow_insecure_http_slots=(),
@@ -1116,7 +1141,7 @@ def replace_profile(
     with path.open(encoding="utf-8") as stream:
         previous = json.load(stream)
     old_refs = set(_credential_refs(previous))
-    version = profile_version or previous["version"]
+    version = max(profile_version or previous["version"], previous["version"])
     if version == 1:
         version = 2
     if _METADATA_TRANSLATION_ROLE in assignments:
@@ -1132,6 +1157,17 @@ def replace_profile(
         grants,
     ):
         version = max(version, 14)
+    if reasoning_intents is _UNSET_REASONING_INTENTS:
+        if previous["version"] >= 15:
+            reasoning_intents = {
+                role: intent
+                for role, intent in previous["reasoning_intents"].items()
+                if role in assignments
+            }
+        else:
+            reasoning_intents = None
+    if reasoning_intents is not None:
+        version = max(version, 15)
     if decision is _UNSET_DECISION:
         decision = _decision_binding_from_profile(previous)
     requires_google_data_tier = decision is not None or (
@@ -1160,6 +1196,7 @@ def replace_profile(
             validate_url,
             embedding=embedding,
             decision=decision,
+            reasoning_intents=reasoning_intents,
             path=path,
             profile_version=version,
         )
@@ -1618,6 +1655,17 @@ def get_profile_version(*, path=None):
         profile = json.load(stream)
     _validate(profile, lambda _: None)
     return profile["version"]
+
+
+def get_profile_reasoning_intents(*, path=None):
+    """Load optional role intents without reading or validating credentials."""
+    path = Path(path) if path is not None else default_profile_path()
+    with path.open(encoding="utf-8") as stream:
+        profile = json.load(stream)
+    _validate(profile, lambda _: None)
+    if profile["version"] < 15:
+        return {}
+    return dict(profile["reasoning_intents"])
 
 
 def get_profile_http_consent_targets(*, path=None, active_pool_only=False):

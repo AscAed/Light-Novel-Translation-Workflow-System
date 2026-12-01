@@ -13,6 +13,7 @@ from api_pool_runtime import (
     get_runtime_pool_api_key,
     get_runtime_profile_credential,
     load_saved_decision_environment,
+    load_saved_provider_configuration_environment,
     load_saved_provider_environment,
     load_saved_embedding_environment,
 )
@@ -34,6 +35,7 @@ class ApiPoolRuntimeTests(unittest.TestCase):
         complex_proofread=False,
         unused_api=False,
         unused_api_base_url="https://unused.example/v1",
+        reasoning_intents=None,
     ):
         pool = {
             "main": {
@@ -133,7 +135,9 @@ class ApiPoolRuntimeTests(unittest.TestCase):
                 decision=decision,
                 path=path,
                 profile_version=(
-                    13
+                    15
+                    if reasoning_intents is not None
+                    else 13
                     if complex_proofread
                     else 12
                     if metadata_translation
@@ -141,8 +145,34 @@ class ApiPoolRuntimeTests(unittest.TestCase):
                     if knowledge_review
                     else 7 if decision is not None else 6
                 ),
+                reasoning_intents=reasoning_intents,
             )
         return vault
+
+    def test_saved_provider_configuration_environment_never_loads_credentials(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "api-pool.json"
+            self._save_profile(path)
+            with patch(
+                "api_pool_store.read_secret",
+                side_effect=AssertionError("credential access is forbidden"),
+            ) as read_secret:
+                environment = load_saved_provider_configuration_environment(
+                    path=path,
+                    base_environment={
+                        "PATH": "C:\\Windows\\System32",
+                        "OPENAI_API_KEY": "synthetic-direct-key",
+                        "TRANSLATORAI_POOL_KEY_MAIN": "synthetic-pool-key",
+                    },
+                )
+
+        read_secret.assert_not_called()
+        self.assertEqual(environment["KNOWLEDGE_MODEL"], "pool:main")
+        self.assertEqual(environment["PATH"], "C:\\Windows\\System32")
+        self.assertNotIn("OPENAI_API_KEY", environment)
+        self.assertNotIn("TRANSLATORAI_POOL_KEY_MAIN", environment)
+        self.assertNotIn("TRANSLATORAI_API_PROFILE_PATH", environment)
+        self.assertNotIn("TRANSLATORAI_API_PROFILE_SHA256", environment)
 
     def test_saved_rework_role_is_loaded_into_child_environment(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -160,6 +190,35 @@ class ApiPoolRuntimeTests(unittest.TestCase):
 
         self.assertEqual(profile["version"], 10)
         self.assertEqual(environment["REWORK_MODEL"], "pool:main")
+
+    def test_saved_role_reasoning_intents_are_loaded_without_key_values(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "api-pool.json"
+            vault = self._save_profile(
+                path,
+                reasoning_intents={"INITIAL_MODEL": "high"},
+            )
+            profile_text = path.read_text(encoding="utf-8")
+            with patch(
+                "api_pool_store.read_secret",
+                side_effect=lambda ref: vault[ref],
+            ):
+                environment = load_saved_provider_environment(
+                    path=path,
+                    base_environment={},
+                )
+
+        self.assertEqual(
+            json.loads(
+                environment["TRANSLATORAI_REASONING_INTENTS"]
+            ),
+            {"INITIAL_MODEL": "high"},
+        )
+        self.assertEqual(
+            environment["INITIAL_MODEL"],
+            "pool:main",
+        )
+        self.assertNotIn("synthetic-api-key", profile_text)
 
     def test_saved_knowledge_review_role_is_loaded_into_child_environment(self):
         with tempfile.TemporaryDirectory() as directory:

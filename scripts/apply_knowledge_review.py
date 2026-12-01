@@ -12,6 +12,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from book_bundles import load_verified_ai_book_bundle
 from scripts.validate_knowledge_provenance import audit_knowledge_provenance
 from source_manifest import (
+    latest_raw_parent_for_normalized,
     load_manifest,
     verify_current_normalized_source,
     verify_current_normalized_source_metadata,
@@ -247,15 +248,27 @@ def _verify_source_evidence(
     for source in provenance["source_files"]:
         filename = source["filename"]
         source_input = (
-            (source_input_map or {}).get(filename)
+            (source_input_map or {}).get(source.get("source_input_file"))
             if source_input_root is not None
             else None
         )
+        if source_input_root is not None and source_input is None:
+            source_input = (source_input_map or {}).get(filename)
         if source_input_root is not None:
             if (
                 not isinstance(source_input, dict)
                 or source_input.get("source_version_id")
                 != source["source_version_id"]
+                or (
+                    source.get("normalized_source_version_id") is not None
+                    and source_input.get("normalized_source_version_id")
+                    != source.get("normalized_source_version_id")
+                )
+                or (
+                    source.get("raw_source_version_id") is not None
+                    and source_input.get("raw_source_version_id")
+                    != source.get("raw_source_version_id")
+                )
                 or source_input.get("source_input_file")
                 != source.get("source_input_file")
                 or (
@@ -282,10 +295,37 @@ def _verify_source_evidence(
                 or source_input.get("source_sha256"),
                 max_bytes=_MAX_SOURCE_BYTES,
             )
+            manifest_version_id = (
+                source.get("normalized_source_version_id")
+                or source["source_version_id"]
+            )
             version = verify_current_normalized_source_metadata(
                 manifest,
-                source["source_version_id"],
+                manifest_version_id,
             )
+            if version["relative_path"] != source_input.get(
+                "source_file",
+                filename,
+            ):
+                raise ValueError(
+                    "Knowledge normalized source does not match its current bundle."
+                )
+            latest_raw = latest_raw_parent_for_normalized(manifest, version)
+            if (
+                source.get("raw_source_version_id") is not None
+                and source["raw_source_version_id"] != latest_raw["version_id"]
+            ):
+                raise ValueError(
+                    "Knowledge raw source version does not match its normalized source."
+                )
+            if (
+                source.get("raw_source_sha256") is not None
+                and source["raw_source_sha256"]
+                != latest_raw["content_sha256"]
+            ):
+                raise ValueError(
+                    "Knowledge raw source hash does not match its version."
+                )
         else:
             if source.get("source_input_file") is not None:
                 raise ValueError(
@@ -301,9 +341,8 @@ def _verify_source_evidence(
                 source_bytes = stream.read(_MAX_SOURCE_BYTES + 1)
             if len(source_bytes) > _MAX_SOURCE_BYTES:
                 raise ValueError("Source chapter exceeds the review size limit.")
-        if (
-            version["kind"] != "normalized_source"
-            or version["relative_path"] != filename
+        if version["kind"] != "normalized_source" or (
+            source_input is None and version["relative_path"] != filename
         ):
             raise ValueError("Knowledge source version does not match its path.")
         raw_source_digest = source.get("raw_source_sha256")
@@ -311,10 +350,15 @@ def _verify_source_evidence(
             raw_source_digest is None
             and source_input is not None
         ):
-            raw_source_digest = source_input.get("raw_source_sha256")
+            raw_source_digest = latest_raw["content_sha256"]
         if (
             raw_source_digest is not None
-            and raw_source_digest != version["content_sha256"]
+            and raw_source_digest
+            != (
+                latest_raw["content_sha256"]
+                if source_input is not None
+                else version["content_sha256"]
+            )
         ):
             raise ValueError("Knowledge raw source hash does not match its version.")
         total_source_bytes += len(source_bytes)
@@ -599,8 +643,16 @@ def apply_knowledge_review(
             or not isinstance(source_input_root, str)
             or not source_input_root
             or not isinstance(source_input_map, dict)
-            or set(source_input_map)
-            != {source["filename"] for source in source_files}
+            or {
+                item.get("source_input_file")
+                for item in source_input_map.values()
+                if isinstance(item, dict)
+            }
+            != {
+                source.get("source_input_file") or source["filename"]
+                for source in source_files
+            }
+            or len(source_input_map) != len(source_files)
         ):
             raise ValueError(
                 "Full-book glossary does not cover the current AI chapter map."
@@ -849,14 +901,26 @@ def main(argv=None) -> int:
                         raise ValueError(
                             "Verified AI book bundle has an invalid source record."
                         )
-                    filename = episode.get("source_file")
-                    if not isinstance(filename, str) or filename in source_input_map:
+                    source_input_file = episode.get("source_input_file")
+                    if (
+                        not isinstance(source_input_file, str)
+                        or source_input_file in source_input_map
+                    ):
                         raise ValueError(
                             "Verified AI book bundle has a duplicate source map."
                         )
-                    source_input_map[filename] = {
-                        "source_version_id": episode.get("source_version_id"),
-                        "source_input_file": episode.get("source_input_file"),
+                    source_input_map[source_input_file] = {
+                        "source_file": episode.get("source_file"),
+                        "source_version_id": episode.get(
+                            "source_edition_version_id"
+                        ),
+                        "normalized_source_version_id": episode.get(
+                            "source_version_id"
+                        ),
+                        "raw_source_version_id": episode.get(
+                            "raw_source_version_id"
+                        ),
+                        "source_input_file": source_input_file,
                         "source_sha256": episode.get("source_sha256"),
                         "source_edition_sha256": episode.get(
                             "source_edition_sha256",

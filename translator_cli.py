@@ -17,6 +17,7 @@ from typing import Callable, TextIO
 from api_pool_runtime import (
     ProfileActivationCancelled,
     load_saved_embedding_environment,
+    load_saved_provider_configuration_environment,
     load_saved_provider_environment,
 )
 from api_pool_diagnostics import (
@@ -30,6 +31,12 @@ from api_pool_store import default_profile_path
 from api_pool import POOL_ENV
 from credential_store import CredentialStoreError
 from model_capability_store import endpoint_fingerprint
+from knowledge_cost_budget import (
+    estimate_knowledge_cost_budget,
+    normalize_cost_unit,
+)
+from knowledge_batching import validate_batch_budget
+from knowledge_extraction_execution import find_unresolved_synthesis_requests
 from translation_plan_approval import verify_approval_receipt
 from utils import open_regular_file, resolve_child_path, resolve_relative_path
 
@@ -70,6 +77,12 @@ COMMANDS = (
         "管理模型能力登记",
         "维护精确绑定到 API endpoint/model 的非秘密能力声明。",
         "api-capabilities",
+    ),
+    Command(
+        "api-catalog-sync",
+        "同步官方模型资料",
+        "预览或同步固定第一方模型目录，并登记当前 API 池的匹配 route。",
+        "api-catalog-sync",
     ),
     Command("project", "设置本次会话项目", "输入本次会话使用的共享路径。", "project"),
     Command("project-clear", "清除会话项目", "清除当前进程内的项目路径。", "project-clear"),
@@ -297,6 +310,24 @@ COMMANDS = (
         "tm-embedding-evaluate",
     ),
     Command(
+        "tm-model-ablation-evaluate",
+        "联合评估 Gemini Decision 与 Embedding",
+        "本地比较 D1/Embedding；支持开发集冻结和一次性留出集记录。",
+        "tm-model-ablation-evaluate",
+    ),
+    Command(
+        "gemini-quality-review-export",
+        "导出 Gemini development 盲评包",
+        "仅将合成 development packet 和空白表导出到仓库外新目录；不含答案键。",
+        "gemini-quality-review-export",
+    ),
+    Command(
+        "gemini-quality-review-analyze",
+        "分析 Gemini development 盲评表",
+        "核对合成开发集植入项、控制项与评审一致度；不评估 Gemini。",
+        "gemini-quality-review-analyze",
+    ),
+    Command(
         "tm-embedding-candidate",
         "生成 TM 嵌入候选",
         "按当前来源与翻译记忆创建不可覆盖的嵌入候选。",
@@ -485,6 +516,97 @@ def _run_api_capabilities(
         print(f"模型能力登记退出码：{result.returncode}", file=output)
 
 
+def _run_api_catalog_sync(
+    process_runner: Callable[..., subprocess.CompletedProcess],
+    input_fn: Callable[[str], str],
+    output: TextIO,
+    *,
+    line_mode: bool = False,
+) -> None:
+    script = REPO_ROOT / "scripts" / "configure_api_pool.py"
+    if not script.is_file():
+        print("API 配置工具不存在，未启动模型目录同步。", file=output)
+        return
+
+    try:
+        with force_line_mode(line_mode):
+            mode = select_option(
+                "官方模型资料范围",
+                (
+                    ("preview-routes", "预览当前 API 池模型（不写入）"),
+                    ("sync-routes", "同步当前 API 池模型并登记"),
+                    ("preview-all", "预览完整官方目录（不写入）"),
+                    ("sync-all", "同步完整官方目录并登记当前 route"),
+                ),
+                default="preview-routes",
+                input_fn=input_fn,
+                output=output,
+            )
+    except KeyboardInterrupt:
+        print("已取消官方模型资料同步。", file=output)
+        return
+    if mode is None:
+        print("已取消官方模型资料同步。", file=output)
+        return
+
+    dry_run = mode.startswith("preview-")
+    include_all_model_details = mode.endswith("-all")
+    arguments = [
+        sys.executable,
+        str(script),
+        "--sync-public-model-catalog",
+    ]
+    if include_all_model_details:
+        arguments.append("--all-model-details")
+    if dry_run:
+        arguments.append("--dry-run")
+    else:
+        scope = (
+            "完整固定第一方目录的可枚举详情"
+            if include_all_model_details
+            else "当前 API 池匹配 route 的公开详情"
+        )
+        print(
+            f"同步将联网读取{scope}，保存公开目录缓存并幂等登记"
+            "已核验的非秘密模型能力；不会读取 API Key 或向 Provider 发送请求。",
+            file=output,
+        )
+        try:
+            confirmation = input_fn(
+                "确认开始同步？输入 yes 确认 > "
+            ).strip().casefold()
+        except KeyboardInterrupt:
+            print("已取消官方模型资料同步。", file=output)
+            return
+        if confirmation != "yes":
+            print("未确认，未启动官方模型资料同步。", file=output)
+            return
+
+    try:
+        result = process_runner(
+            arguments,
+            cwd=str(REPO_ROOT),
+            check=False,
+            shell=False,
+            stdin=None,
+            stdout=None,
+            stderr=None,
+        )
+    except KeyboardInterrupt:
+        print(
+            "官方模型资料同步已中断；请检查缓存与 binding 回读后再重试。",
+            file=output,
+        )
+        return
+    if result.returncode == 130:
+        print("官方模型资料同步已取消，返回主菜单。", file=output)
+    elif result.returncode:
+        print(
+            f"官方模型资料同步未完成（退出码：{result.returncode}）。",
+            file=output,
+        )
+
+
 def _run_confirmed_read_only_script(
     script_name: str,
     arguments: list[str],
@@ -493,6 +615,8 @@ def _run_confirmed_read_only_script(
     process_runner: Callable[..., subprocess.CompletedProcess],
     input_fn: Callable[[str], str],
     output: TextIO,
+    *,
+    interruption_message: str | None = None,
 ) -> None:
     script = REPO_ROOT / "scripts" / script_name
     if not script.is_file():
@@ -520,7 +644,11 @@ def _run_confirmed_read_only_script(
             stderr=None,
         )
     except KeyboardInterrupt:
-        print(f"{failure_label}已中断；该操作不修改文件。", file=output)
+        print(
+            interruption_message
+            or f"{failure_label}已中断；该操作不修改文件。",
+            file=output,
+        )
         return
     if result.returncode:
         print(f"{failure_label}未通过（退出码：{result.returncode}）。", file=output)
@@ -3480,6 +3608,121 @@ def _positive_float(value: str) -> float:
     return parsed
 
 
+def _prompt_knowledge_cost_settings(
+    input_fn: Callable[[str], str],
+) -> tuple[float | None, float | None, str | None, float | None]:
+    input_rate = input_fn(
+        "输入单价/百万 tokens（留空=不估算费用、无费用上限）> "
+    ).strip()
+    if not input_rate:
+        return None, None, None, None
+
+    input_price = _nonnegative_float(input_rate)
+    output_price = _nonnegative_float(
+        input_fn(
+            "输出单价/百万 tokens（与输入单价使用相同费用单位）> "
+        ).strip()
+    )
+    cost_unit = normalize_cost_unit(
+        input_fn("费用单位（如 USD、CNY 或 credits）> ").strip()
+    )
+    cost_limit = input_fn(
+        f"本次本地估算费用上限（{cost_unit}；留空=不设上限）> "
+    ).strip()
+    max_estimated_cost = (
+        _positive_float(cost_limit) if cost_limit else None
+    )
+    return input_price, output_price, cost_unit, max_estimated_cost
+
+
+def _append_knowledge_cost_arguments(
+    arguments: list[str],
+    *,
+    input_price: float | None,
+    output_price: float | None,
+    cost_unit: str | None,
+    max_estimated_cost: float | None,
+) -> None:
+    if input_price is None:
+        return
+    arguments.extend(
+        (
+            "--cost-unit",
+            cost_unit,
+            "--input-price-per-million-tokens",
+            str(input_price),
+            "--output-price-per-million-tokens",
+            str(output_price),
+        )
+    )
+    if max_estimated_cost is not None:
+        arguments.extend(
+            ("--max-estimated-cost", str(max_estimated_cost))
+        )
+
+
+def _expected_knowledge_cost_estimate(
+    *,
+    input_price: float | None,
+    output_price: float | None,
+    cost_unit: str | None,
+    max_estimated_cost: float | None,
+    max_input_tokens_per_request: int,
+    max_output_tokens_per_request: int,
+    max_provider_calls: int,
+) -> dict | None:
+    if input_price is None:
+        return None
+    return estimate_knowledge_cost_budget(
+        cost_unit=cost_unit,
+        input_price_per_million_tokens=input_price,
+        output_price_per_million_tokens=output_price,
+        max_estimated_cost=max_estimated_cost,
+        max_input_tokens_per_request=max_input_tokens_per_request,
+        max_output_tokens_per_request=max_output_tokens_per_request,
+        max_provider_calls=max_provider_calls,
+    )
+
+
+def _knowledge_cost_settings_summary(
+    *,
+    input_price: float | None,
+    output_price: float | None,
+    cost_unit: str | None,
+    max_estimated_cost: float | None,
+) -> str:
+    if input_price is None:
+        return (
+            "费用估算=未知（未提供渠道费率），"
+            "本地费用上限=不设；Provider 实际账单未知"
+        )
+    cap = (
+        "不设"
+        if max_estimated_cost is None
+        else f"{max_estimated_cost} {cost_unit}"
+    )
+    return (
+        f"费率={input_price}/{output_price} {cost_unit}/百万 tokens，"
+        f"本地费用上限={cap}；Provider 实际账单未知"
+    )
+
+
+def _knowledge_cost_report_summary(cost_report: dict | None) -> str:
+    if cost_report is None:
+        return (
+            "\n费用估算未知（未提供渠道费率）；本地费用上限不设，"
+            "Provider 实际账单未知。"
+        )
+    estimate = cost_report["estimated_cost_at_request_limits"]
+    unit = cost_report["cost_unit"]
+    cap = cost_report["max_estimated_cost"]
+    cap_text = "不设本地上限" if cap is None else f"本地上限 {cap} {unit}"
+    return (
+        f"\n按请求 token 上限估算：{estimate} {unit}；{cap_text}。"
+        "Provider 实际账单未知。"
+    )
+
+
 def _text_with_default(
     input_fn: Callable[[str], str],
     prompt: str,
@@ -3576,6 +3819,33 @@ def _resolve_private_new_file(path_text: str) -> Path:
         common = ""
     if common == os.path.normcase(str(repository)):
         raise ValueError("Output path must be outside the repository.")
+    return target
+
+
+def _resolve_private_new_directory(path_text: str) -> Path:
+    if not path_text.strip():
+        raise ValueError("Output directory path is empty.")
+    candidate = Path(path_text)
+    if not candidate.is_absolute() or not candidate.name:
+        raise ValueError("Output directory must be an absolute new path.")
+    if _is_reparse_point(candidate.parent) or not candidate.parent.is_dir():
+        raise ValueError("Output parent must be an existing, non-linked directory.")
+    parent = candidate.parent.resolve(strict=True)
+    target = resolve_child_path(str(parent), candidate.name, allow_missing=True)
+    if target.exists() or _is_reparse_point(target):
+        raise ValueError("Output directory already exists or is linked.")
+    repository = REPO_ROOT.resolve(strict=True)
+    try:
+        common = os.path.commonpath(
+            (
+                os.path.normcase(str(repository)),
+                os.path.normcase(str(target)),
+            )
+        )
+    except ValueError:
+        common = ""
+    if common == os.path.normcase(str(repository)):
+        raise ValueError("Output directory must be outside the repository.")
     return target
 
 
@@ -4041,7 +4311,39 @@ def _run_knowledge_publish(
     )
 
 
-def _knowledge_capability_for_cli(output: TextIO) -> dict | None | bool:
+def _confirm_approximate_tokenizer(
+    capability: dict,
+    *,
+    scope: str,
+    input_fn: Callable[[str], str] | None,
+    output: TextIO,
+) -> dict | bool:
+    if capability.get("tokenizer_compatibility", "exact") != "approximate":
+        return capability
+    print(
+        f"近似 tokenizer：{capability.get('tokenizer_source_model_id')} "
+        f"用于估算 {capability['model_id']}。这不代表两者计数相同，"
+        f"只对本次{scope}生效。",
+        file=output,
+    )
+    if input_fn is None:
+        print("未显式接受 approximate；已停止。", file=output)
+        return False
+    try:
+        confirmation = input_fn("本次明确允许 approximate？输入 yes 确认 > ")
+    except KeyboardInterrupt:
+        print("已取消 approximate 使用。", file=output)
+        return False
+    if confirmation.strip().casefold() != "yes":
+        print("未接受 approximate；已停止。", file=output)
+        return False
+    return capability
+
+
+def _knowledge_capability_for_cli(
+    output: TextIO,
+    input_fn: Callable[[str], str] | None = None,
+) -> dict | None | bool:
     try:
         profile_path = Path(default_profile_path())
         try:
@@ -4052,7 +4354,21 @@ def _knowledge_capability_for_cli(output: TextIO) -> dict | None | bool:
             raise ValueError("API_DIAG_PROFILE_UNREADABLE") from exc
         if not stat.S_ISREG(profile_mode):
             raise ValueError("API_DIAG_PROFILE_NOT_REGULAR")
-        return load_api_profile_knowledge_capability(profile_path)
+        try:
+            return load_api_profile_knowledge_capability(profile_path)
+        except ValueError as exc:
+            if str(exc) != "API_DIAG_TOKENIZER_APPROXIMATE":
+                raise
+            capability = load_api_profile_knowledge_capability(
+                profile_path,
+                allow_approximate_tokenizer=True,
+            )
+            return _confirm_approximate_tokenizer(
+                capability,
+                scope="知识预算估算或有界知识抽取",
+                input_fn=input_fn,
+                output=output,
+            )
     except (OSError, TypeError, ValueError) as exc:
         code = str(exc)
         if not re.fullmatch(r"API_DIAG_[A-Z_]+", code):
@@ -4081,7 +4397,15 @@ def _expected_knowledge_capability_arguments(capability: dict) -> list[str]:
 
 def _knowledge_capability_is_current(capability: dict) -> bool:
     try:
-        current = load_api_profile_knowledge_capability(default_profile_path())
+        if capability.get("tokenizer_compatibility") == "approximate":
+            current = load_api_profile_knowledge_capability(
+                default_profile_path(),
+                allow_approximate_tokenizer=True,
+            )
+        else:
+            current = load_api_profile_knowledge_capability(
+                default_profile_path()
+            )
     except (OSError, TypeError, ValueError):
         return False
     return current == capability
@@ -4090,6 +4414,7 @@ def _knowledge_capability_is_current(capability: dict) -> bool:
 def _api_role_capability_for_cli(
     role: str,
     output: TextIO,
+    input_fn: Callable[[str], str] | None = None,
 ) -> dict | None | bool:
     try:
         profile_path = Path(default_profile_path())
@@ -4101,7 +4426,25 @@ def _api_role_capability_for_cli(
             raise ValueError("API_DIAG_PROFILE_UNREADABLE") from exc
         if not stat.S_ISREG(profile_mode):
             raise ValueError("API_DIAG_PROFILE_NOT_REGULAR")
-        return load_api_profile_role_capability(profile_path, role=role)
+        try:
+            return load_api_profile_role_capability(
+                profile_path,
+                role=role,
+            )
+        except ValueError as exc:
+            if str(exc) != "API_DIAG_TOKENIZER_APPROXIMATE":
+                raise
+            capability = load_api_profile_role_capability(
+                profile_path,
+                role=role,
+                allow_approximate_tokenizer=True,
+            )
+            return _confirm_approximate_tokenizer(
+                capability,
+                scope="候选知识证据审核的预算估算或执行",
+                input_fn=input_fn,
+                output=output,
+            )
     except (OSError, TypeError, ValueError) as exc:
         code = str(exc)
         if not re.fullmatch(r"API_DIAG_[A-Z_]+", code):
@@ -4130,10 +4473,17 @@ def _expected_api_role_capability_arguments(capability: dict) -> list[str]:
 
 def _api_role_capability_is_current(capability: dict, role: str) -> bool:
     try:
-        current = load_api_profile_role_capability(
-            default_profile_path(),
-            role=role,
-        )
+        if capability.get("tokenizer_compatibility") == "approximate":
+            current = load_api_profile_role_capability(
+                default_profile_path(),
+                role=role,
+                allow_approximate_tokenizer=True,
+            )
+        else:
+            current = load_api_profile_role_capability(
+                default_profile_path(),
+                role=role,
+            )
     except (OSError, TypeError, ValueError):
         return False
     return current == capability
@@ -4145,7 +4495,7 @@ def _run_knowledge_plan(
     output: TextIO,
     project_context: dict[str, str] | None = None,
 ) -> None:
-    capability = _knowledge_capability_for_cli(output)
+    capability = _knowledge_capability_for_cli(output, input_fn)
     if capability is False:
         return
     try:
@@ -4207,6 +4557,7 @@ def _run_knowledge_plan(
             tokenizer_json = capability["tokenizer_path"]
             model_id = capability["model_id"]
             context_window_tokens = capability["context_window_tokens"]
+            max_input_tokens = capability["max_input_tokens"]
             max_output_tokens = capability["max_output_tokens"]
         max_input_characters = _positive_integer(
             input_fn("最大输入字符数 > ").strip()
@@ -4215,6 +4566,7 @@ def _run_knowledge_plan(
             context_window_tokens = _positive_integer(
                 input_fn("context window tokens > ").strip()
             )
+            max_input_tokens = None
             max_output_tokens = _positive_integer(
                 input_fn("每次最大输出 tokens > ").strip()
             )
@@ -4228,6 +4580,12 @@ def _run_knowledge_plan(
             input_fn("本次最大 Provider 调用数（1-100）> ").strip(),
             maximum=100,
         )
+        (
+            input_price,
+            output_price,
+            cost_unit,
+            max_estimated_cost,
+        ) = _prompt_knowledge_cost_settings(input_fn)
         if not all(
             (
                 catalog,
@@ -4245,7 +4603,7 @@ def _run_knowledge_plan(
         print("已取消知识预算预检。", file=output)
         return
     except ValueError:
-        print("预算参数必须是允许范围内的正整数；未启动预检。", file=output)
+        print("预算参数或费用单位无效；未启动预检。", file=output)
         return
 
     arguments = [
@@ -4271,23 +4629,47 @@ def _run_knowledge_plan(
         model_id,
         "--max-input-characters",
         str(max_input_characters),
-        "--context-window-tokens",
-        str(context_window_tokens),
-        "--max-output-tokens",
-        str(max_output_tokens),
-        "--safety-margin-tokens",
-        str(safety_margin_tokens),
-        "--message-overhead-tokens",
-        str(message_overhead_tokens),
-        "--max-provider-calls",
-        str(max_provider_calls),
     ]
+    if context_window_tokens is not None:
+        arguments.extend(
+            ("--context-window-tokens", str(context_window_tokens))
+        )
+    if max_input_tokens is not None:
+        arguments.extend(("--max-input-tokens", str(max_input_tokens)))
+    arguments.extend(
+        (
+            "--max-output-tokens",
+            str(max_output_tokens),
+            "--safety-margin-tokens",
+            str(safety_margin_tokens),
+            "--message-overhead-tokens",
+            str(message_overhead_tokens),
+            "--max-provider-calls",
+            str(max_provider_calls),
+        )
+    )
+    _append_knowledge_cost_arguments(
+        arguments,
+        input_price=input_price,
+        output_price=output_price,
+        cost_unit=cost_unit,
+        max_estimated_cost=max_estimated_cost,
+    )
     if capability is not None:
         arguments.append("--require-registered-capability")
+        if capability.get("tokenizer_compatibility") == "approximate":
+            arguments.append("--allow-approximate-tokenizer")
         capability_summary = (
             f"\n已绑定 API 能力登记：{capability['provider_id']} / {model_id} / "
             f"{capability['protocol']}（来源类型={capability['source_kind']}；"
             "登记声明未经在线验证）"
+            + (
+                f"\n本次按用户确认使用 approximate tokenizer，来源模型 "
+                f"{capability.get('tokenizer_source_model_id')}；"
+                "估算可能偏离服务端计数。"
+                if capability.get("tokenizer_compatibility") == "approximate"
+                else ""
+            )
         )
     else:
         capability_summary = (
@@ -4310,7 +4692,13 @@ def _run_knowledge_plan(
     summary += (
         f"\n限制：characters={max_input_characters}, context={context_window_tokens}, "
         f"output={max_output_tokens}, safety={safety_margin_tokens}, "
-        f"message_overhead={message_overhead_tokens}, calls={max_provider_calls}"
+        f"message_overhead={message_overhead_tokens}, calls={max_provider_calls}; "
+        + _knowledge_cost_settings_summary(
+            input_price=input_price,
+            output_price=output_price,
+            cost_unit=cost_unit,
+            max_estimated_cost=max_estimated_cost,
+        )
     )
     _run_confirmed_read_only_script(
         "plan_knowledge_extraction.py",
@@ -4329,7 +4717,7 @@ def _run_knowledge_generation(
     output: TextIO,
     project_context: dict[str, str] | None = None,
 ) -> None:
-    capability = _knowledge_capability_for_cli(output)
+    capability = _knowledge_capability_for_cli(output, input_fn)
     if capability is False:
         return
     try:
@@ -4387,10 +4775,12 @@ def _run_knowledge_generation(
         if capability is None:
             tokenizer_json = input_fn("匹配模型的 tokenizer.json 路径 > ").strip()
             model_id = input_fn("计划使用的实际请求模型 ID > ").strip()
+            max_input_tokens = None
         else:
             tokenizer_json = capability["tokenizer_path"]
             model_id = capability["model_id"]
             context_window_tokens = capability["context_window_tokens"]
+            max_input_tokens = capability["max_input_tokens"]
             max_output_tokens = capability["max_output_tokens"]
         max_input_characters = _positive_integer(
             input_fn("最大输入字符数 > ").strip()
@@ -4416,6 +4806,12 @@ def _run_knowledge_generation(
             ),
             maximum=100,
         )
+        (
+            input_price,
+            output_price,
+            cost_unit,
+            max_estimated_cost,
+        ) = _prompt_knowledge_cost_settings(input_fn)
         candidate_id = input_fn(
             "Knowledge/Candidates 下的运行 ID（可用于恢复）> "
         ).strip()
@@ -4423,7 +4819,7 @@ def _run_knowledge_generation(
         print("已取消全书知识候选生成。", file=output)
         return
     except ValueError:
-        print("预算参数必须是允许范围内的正整数；未启动预检。", file=output)
+        print("预算参数或费用单位无效；未启动预检。", file=output)
         return
 
     if not all(
@@ -4464,6 +4860,13 @@ def _run_knowledge_generation(
     if candidate_dir.parent != candidate_root.resolve(strict=False):
         print("候选运行目录必须是 Knowledge/Candidates 的直接子目录。", file=output)
         return
+    try:
+        unresolved_synthesis_requests = find_unresolved_synthesis_requests(
+            candidate_dir
+        )
+    except (OSError, ValueError):
+        print("候选运行账本无效；未启动预检或 Provider 调用。", file=output)
+        return
 
     plan_arguments = [
         "--source-root",
@@ -4488,8 +4891,6 @@ def _run_knowledge_generation(
         model_id,
         "--max-input-characters",
         str(max_input_characters),
-        "--context-window-tokens",
-        str(context_window_tokens),
         "--max-output-tokens",
         str(max_output_tokens),
         "--safety-margin-tokens",
@@ -4499,8 +4900,23 @@ def _run_knowledge_generation(
         "--max-provider-calls",
         str(max_provider_calls),
     ]
+    _append_knowledge_cost_arguments(
+        plan_arguments,
+        input_price=input_price,
+        output_price=output_price,
+        cost_unit=cost_unit,
+        max_estimated_cost=max_estimated_cost,
+    )
+    if context_window_tokens is not None:
+        plan_arguments.extend(
+            ("--context-window-tokens", str(context_window_tokens))
+        )
+    if max_input_tokens is not None:
+        plan_arguments.extend(("--max-input-tokens", str(max_input_tokens)))
     if capability is not None:
         plan_arguments.append("--require-registered-capability")
+        if capability.get("tokenizer_compatibility") == "approximate":
+            plan_arguments.append("--allow-approximate-tokenizer")
     print(
         "只读预检将核验当前 verified AI bundle 和 tokenizer，并计算请求预算；"
         "不读取凭据、不联网、不写文件，也不会输出来源正文。",
@@ -4543,6 +4959,13 @@ def _run_knowledge_generation(
         return
     try:
         report = json.loads(plan_result.stdout)
+        expected_input_token_limit = validate_batch_budget(
+            context_window_tokens=context_window_tokens,
+            max_input_tokens=max_input_tokens,
+            max_output_tokens=max_output_tokens,
+            safety_margin_tokens=safety_margin_tokens,
+            message_overhead_tokens=message_overhead_tokens,
+        )
         if (
             not isinstance(report, dict)
             or report.get("status") != "ready_for_extraction"
@@ -4554,6 +4977,10 @@ def _run_knowledge_generation(
                 str,
             )
             or report.get("model_id") != model_id
+            or report.get("max_input_tokens_per_request")
+            != expected_input_token_limit
+            or report.get("max_output_tokens_per_request") != max_output_tokens
+            or report.get("max_provider_calls") != max_provider_calls
             or report.get("model_id_source")
             != (
                 "saved_api_profile_capability_registry"
@@ -4567,11 +4994,49 @@ def _run_knowledge_generation(
                     "endpoint_sha256": capability["endpoint_sha256"],
                     "protocol": capability["protocol"],
                     "capability_sha256": capability["capability_sha256"],
+                    **(
+                        {
+                            "tokenizer_compatibility": "approximate",
+                            "tokenizer_source_model_id": capability[
+                                "tokenizer_source_model_id"
+                            ],
+                            "tokenizer_artifact_id": capability[
+                                "tokenizer_artifact_id"
+                            ],
+                        }
+                        if capability is not None
+                        and capability.get("tokenizer_compatibility")
+                        == "approximate"
+                        else {}
+                    ),
                 }
                 if capability is not None
                 else None
             )
+            or (
+                capability is not None
+                and capability.get("tokenizer_compatibility") == "approximate"
+                and (
+                    report.get("tokenizer_compatibility") != "approximate"
+                    or report.get("tokenizer_source_model_id")
+                    != capability["tokenizer_source_model_id"]
+                    or report.get("tokenizer_artifact_id")
+                    != capability["tokenizer_artifact_id"]
+                    or report.get("tokenizer_approximation_opt_in") is not True
+                )
+            )
         ):
+            raise ValueError
+        expected_cost_estimate = _expected_knowledge_cost_estimate(
+            cost_unit=cost_unit,
+            input_price=input_price,
+            output_price=output_price,
+            max_estimated_cost=max_estimated_cost,
+            max_input_tokens_per_request=expected_input_token_limit,
+            max_output_tokens_per_request=max_output_tokens,
+            max_provider_calls=max_provider_calls,
+        )
+        if report.get("provider_cost_estimate") != expected_cost_estimate:
             raise ValueError
     except (TypeError, json.JSONDecodeError, ValueError):
         print("知识预算预检未返回有效报告；未启动 Provider 调用。", file=output)
@@ -4583,30 +5048,92 @@ def _run_knowledge_generation(
         if capability is not None
         else "\n模型、tokenizer 与端点匹配仅为调用者声明，尚未核验。"
     )
+    checkpoint_only_revalidation_available = (
+        bool(unresolved_synthesis_requests)
+        and all(
+            item["status"]
+            in {"response_checkpointed", "checkpoint_revalidated"}
+            for item in unresolved_synthesis_requests
+        )
+    )
+    next_action_summary = (
+        "\n可选仅在本机复验已保存响应；若后续 synthesis round 缺少 checkpoint，流程会停止且不生成完整草稿。"
+        "该路径不加载凭据、不发送原文或调用 Provider。"
+        if checkpoint_only_revalidation_available
+        else (
+            "\n下一步会把日文来源文本与提取出的知识候选发送给所选 Provider，"
+            "类别为 source_text 和 book_knowledge。"
+            if not unresolved_synthesis_requests
+            else "\n继续执行将使用当前候选运行中已有的本地 checkpoint；未保存响应的请求可能调用 Provider。"
+        )
+    )
     print(
         "预检通过："
         f"{report['episode_count']} 话，{report['paragraph_count']} 段，"
         f"{report['extraction_batch_count']} 个抽取批次，至少 "
         f"{report['minimum_provider_calls']} 次、最多 "
         f"{report['max_provider_calls']} 次请求。"
+        f"{_knowledge_cost_report_summary(report['provider_cost_estimate'])}"
         f"\n模型：{model_id}；tokenizer SHA-256：{report['tokenizer_sha256']}"
         f"{capability_status}"
         f"\n候选目录：{candidate_dir}"
-        "\n下一步会把日文来源文本与提取出的知识候选发送给所选 Provider，"
-        "类别为 source_text 和 book_knowledge。实际费用及模型、tokenizer 的上游兼容性"
-        "仍需服务方证据确认；单次未知响应会留下 intent 并阻止自动重发。",
+        f"{next_action_summary} "
+        "无本地费用上限不代表费用为零；"
+        "Provider 实际账单未知。单次未知响应会留下 intent 并阻止自动重发。",
         file=output,
     )
-    try:
-        confirmation = input_fn(
-            "确认调用 Provider 并创建或恢复此候选运行？输入 yes 确认 > "
-        ).strip().casefold()
-    except KeyboardInterrupt:
-        print("已取消；Provider 未被调用。", file=output)
-        return
-    if confirmation != "yes":
-        print("已取消；Provider 未被调用。", file=output)
-        return
+    retry_unknown_synthesis = False
+    revalidate_synthesis_checkpoint = False
+    if unresolved_synthesis_requests:
+        request_ids = ", ".join(
+            f"{item['request_id']} ({item['status']})"
+            for item in unresolved_synthesis_requests
+        )
+        print(
+            "发现未完成的综合请求："
+            f"{request_ids}。原请求可能已送达；新请求会独立记录，"
+            "可能造成重复处理与额外费用。费率和实际账单未知。",
+            file=output,
+        )
+        if checkpoint_only_revalidation_available:
+            print(
+                "checkpoint yes 会沿已记录 retry 链复用保存的响应做本地重验并保留失败历史；"
+                "只有所需 synthesis round 都有 checkpoint 时才会产出完整草稿。"
+                "retry yes 会复用已本地验证的 checkpoint，并为缺失 round 新建关联请求；"
+                "仍可能有重复处理与额外费用。",
+                file=output,
+            )
+        try:
+            if checkpoint_only_revalidation_available:
+                confirmation = input_fn(
+                    "输入 checkpoint yes 本地重验，或 retry yes 创建新 Provider 请求 > "
+                ).strip().casefold()
+            else:
+                confirmation = input_fn(
+                    "确认创建新的综合请求并接受重复处理风险？"
+                    "输入 retry yes 确认 > "
+                ).strip().casefold()
+        except KeyboardInterrupt:
+            print("已取消；Provider 未被调用。", file=output)
+            return
+        if confirmation == "checkpoint yes" and checkpoint_only_revalidation_available:
+            revalidate_synthesis_checkpoint = True
+        elif confirmation == "retry yes":
+            retry_unknown_synthesis = True
+        else:
+            print("已取消综合重试；Provider 未被调用。", file=output)
+            return
+    if not revalidate_synthesis_checkpoint:
+        try:
+            confirmation = input_fn(
+                "确认调用 Provider 并创建或恢复此候选运行？输入 yes 确认 > "
+            ).strip().casefold()
+        except KeyboardInterrupt:
+            print("已取消；Provider 未被调用。", file=output)
+            return
+        if confirmation != "yes":
+            print("已取消；Provider 未被调用。", file=output)
+            return
 
     if capability is not None and not _knowledge_capability_is_current(capability):
         print(
@@ -4616,15 +5143,38 @@ def _run_knowledge_generation(
         )
         return
 
-    provider_runner = _process_runner_with_saved_profile(
-        process_runner,
-        input_fn,
-        output,
-        include_embedding_credentials=False,
-        include_decision_credentials=False,
-    )
-    if provider_runner is None:
-        return
+    if revalidate_synthesis_checkpoint:
+        try:
+            environment = load_saved_provider_configuration_environment()
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(
+                "无法读取本地重验所需的 API 路由配置 "
+                f"({type(exc).__name__})；未加载凭据，也未调用 Provider。",
+                file=output,
+            )
+            return
+        if environment is None:
+            print(
+                "未发现已保存 API 路由配置；未加载凭据，也未调用 Provider。",
+                file=output,
+            )
+            return
+
+        def run_with_configuration(*args, **kwargs):
+            kwargs["env"] = environment
+            return process_runner(*args, **kwargs)
+
+        provider_runner = run_with_configuration
+    else:
+        provider_runner = _process_runner_with_saved_profile(
+            process_runner,
+            input_fn,
+            output,
+            include_embedding_credentials=False,
+            include_decision_credentials=False,
+        )
+        if provider_runner is None:
+            return
 
     execution_arguments = [
         "--full-book",
@@ -4632,8 +5182,6 @@ def _run_knowledge_generation(
         str(max_input_characters),
         "--tokenizer-json",
         tokenizer_json,
-        "--context-window-tokens",
-        str(context_window_tokens),
         "--max-output-tokens",
         str(max_output_tokens),
         "--safety-margin-tokens",
@@ -4671,10 +5219,29 @@ def _run_knowledge_generation(
         "--expected-tokenizer-sha256",
         report["tokenizer_sha256"],
     ]
+    if retry_unknown_synthesis:
+        execution_arguments.append("--retry-unknown-synthesis")
+    if revalidate_synthesis_checkpoint:
+        execution_arguments.append("--revalidate-synthesis-checkpoint")
+    _append_knowledge_cost_arguments(
+        execution_arguments,
+        input_price=input_price,
+        output_price=output_price,
+        cost_unit=cost_unit,
+        max_estimated_cost=max_estimated_cost,
+    )
+    if context_window_tokens is not None:
+        execution_arguments.extend(
+            ("--context-window-tokens", str(context_window_tokens))
+        )
+    if max_input_tokens is not None:
+        execution_arguments.extend(("--max-input-tokens", str(max_input_tokens)))
     if capability is not None:
         execution_arguments.extend(
             _expected_knowledge_capability_arguments(capability)
         )
+        if capability.get("tokenizer_compatibility") == "approximate":
+            execution_arguments.append("--allow-approximate-tokenizer")
     try:
         result = provider_runner(
             [
@@ -4715,7 +5282,11 @@ def _run_knowledge_review_plan(
     output: TextIO,
     project_context: dict[str, str] | None = None,
 ) -> None:
-    capability = _api_role_capability_for_cli("KNOWLEDGE_REVIEW_MODEL", output)
+    capability = _api_role_capability_for_cli(
+        "KNOWLEDGE_REVIEW_MODEL",
+        output,
+        input_fn,
+    )
     if capability is False:
         return
     try:
@@ -4792,6 +5363,7 @@ def _run_knowledge_review_plan(
             context_window_tokens = _positive_integer(
                 input_fn("context window tokens > ").strip()
             )
+            max_input_tokens = None
             max_output_tokens = _positive_integer(
                 input_fn("每次最大输出 tokens > ").strip()
             )
@@ -4799,6 +5371,7 @@ def _run_knowledge_review_plan(
             tokenizer_json = capability["tokenizer_path"]
             model_id = capability["model_id"]
             context_window_tokens = capability["context_window_tokens"]
+            max_input_tokens = capability.get("max_input_tokens")
             max_output_tokens = capability["max_output_tokens"]
         safety_margin_tokens = _positive_integer(
             input_fn("安全余量 tokens > ").strip()
@@ -4814,6 +5387,12 @@ def _run_knowledge_review_plan(
             ),
             maximum=100,
         )
+        (
+            input_price,
+            output_price,
+            cost_unit,
+            max_estimated_cost,
+        ) = _prompt_knowledge_cost_settings(input_fn)
         if not tokenizer_json or not model_id:
             print("tokenizer 路径或模型 ID 为空，已取消知识候选审核预检。", file=output)
             return
@@ -4821,7 +5400,7 @@ def _run_knowledge_review_plan(
         print("已取消知识候选审核预算预检。", file=output)
         return
     except ValueError:
-        print("预算参数必须是允许范围内的正整数；未启动预检。", file=output)
+        print("预算参数或费用单位无效；未启动预检。", file=output)
         return
 
     arguments = [
@@ -4858,10 +5437,25 @@ def _run_knowledge_review_plan(
         "--max-provider-calls",
         str(max_provider_calls),
     ]
+    _append_knowledge_cost_arguments(
+        arguments,
+        input_price=input_price,
+        output_price=output_price,
+        cost_unit=cost_unit,
+        max_estimated_cost=max_estimated_cost,
+    )
+    if max_input_tokens is not None:
+        max_input_index = arguments.index("--context-window-tokens")
+        arguments[max_input_index:max_input_index] = [
+            "--max-input-tokens",
+            str(max_input_tokens),
+        ]
     if capability is not None:
         arguments.extend(
             _expected_api_role_capability_arguments(capability)
         )
+        if capability.get("tokenizer_compatibility") == "approximate":
+            arguments.append("--allow-approximate-tokenizer")
     capability_summary = (
         f"\n知识审核职责 API 能力已登记：{capability['provider_id']} / "
         f"{model_id} / {capability['protocol']}；此登记是本地声明，"
@@ -4881,7 +5475,13 @@ def _run_knowledge_review_plan(
         + f"\n知识目录：{knowledge_root}\ntokenizer：{tokenizer_json}"
         + f"\n限制：context={context_window_tokens}, output={max_output_tokens}, "
         f"safety={safety_margin_tokens}, message_overhead={message_overhead_tokens}, "
-        f"calls={max_provider_calls}"
+        f"calls={max_provider_calls}; "
+        + _knowledge_cost_settings_summary(
+            input_price=input_price,
+            output_price=output_price,
+            cost_unit=cost_unit,
+            max_estimated_cost=max_estimated_cost,
+        )
     )
     _run_confirmed_read_only_script(
         "review_knowledge_candidates.py",
@@ -4900,7 +5500,11 @@ def _run_knowledge_review(
     output: TextIO,
     project_context: dict[str, str] | None = None,
 ) -> None:
-    capability = _api_role_capability_for_cli("KNOWLEDGE_REVIEW_MODEL", output)
+    capability = _api_role_capability_for_cli(
+        "KNOWLEDGE_REVIEW_MODEL",
+        output,
+        input_fn,
+    )
     if capability is False:
         return
     try:
@@ -4963,6 +5567,7 @@ def _run_knowledge_review(
             context_window_tokens = _positive_integer(
                 input_fn("context window tokens > ").strip()
             )
+            max_input_tokens = None
             max_output_tokens = _positive_integer(
                 input_fn("每次最大输出 tokens > ").strip()
             )
@@ -4970,6 +5575,7 @@ def _run_knowledge_review(
             tokenizer_json = capability["tokenizer_path"]
             model_id = capability["model_id"]
             context_window_tokens = capability["context_window_tokens"]
+            max_input_tokens = capability.get("max_input_tokens")
             max_output_tokens = capability["max_output_tokens"]
         safety_margin_tokens = _positive_integer(
             input_fn("安全余量 tokens > ").strip()
@@ -4985,11 +5591,17 @@ def _run_knowledge_review(
             ),
             maximum=100,
         )
+        (
+            input_price,
+            output_price,
+            cost_unit,
+            max_estimated_cost,
+        ) = _prompt_knowledge_cost_settings(input_fn)
     except KeyboardInterrupt:
         print("已取消知识候选审核。", file=output)
         return
     except ValueError:
-        print("预算参数必须是允许范围内的正整数；未启动预检。", file=output)
+        print("预算参数或费用单位无效；未启动预检。", file=output)
         return
 
     if not all(
@@ -5045,10 +5657,25 @@ def _run_knowledge_review(
         "--max-provider-calls",
         str(max_provider_calls),
     ]
+    _append_knowledge_cost_arguments(
+        arguments,
+        input_price=input_price,
+        output_price=output_price,
+        cost_unit=cost_unit,
+        max_estimated_cost=max_estimated_cost,
+    )
+    if max_input_tokens is not None:
+        max_input_index = arguments.index("--context-window-tokens")
+        arguments[max_input_index:max_input_index] = [
+            "--max-input-tokens",
+            str(max_input_tokens),
+        ]
     if capability is not None:
         arguments.extend(
             _expected_api_role_capability_arguments(capability)
         )
+        if capability.get("tokenizer_compatibility") == "approximate":
+            arguments.append("--allow-approximate-tokenizer")
     script = REPO_ROOT / "scripts" / "review_knowledge_candidates.py"
     print(
         "只读预检将核验当前 verified AI bundle、候选证据和 tokenizer，"
@@ -5091,6 +5718,22 @@ def _run_knowledge_review(
         )
         return
     try:
+        expected_input_token_limit = validate_batch_budget(
+            context_window_tokens=context_window_tokens,
+            max_input_tokens=max_input_tokens,
+            max_output_tokens=max_output_tokens,
+            safety_margin_tokens=safety_margin_tokens,
+            message_overhead_tokens=message_overhead_tokens,
+        )
+        expected_cost_estimate = _expected_knowledge_cost_estimate(
+            cost_unit=cost_unit,
+            input_price=input_price,
+            output_price=output_price,
+            max_estimated_cost=max_estimated_cost,
+            max_input_tokens_per_request=expected_input_token_limit,
+            max_output_tokens_per_request=max_output_tokens,
+            max_provider_calls=max_provider_calls,
+        )
         report = json.loads(plan_result.stdout)
         expected_capability = (
             {
@@ -5122,8 +5765,27 @@ def _run_knowledge_review(
             or type(report.get("review_candidate_count")) is not int
             or type(report.get("review_batch_count")) is not int
             or type(report.get("minimum_provider_calls")) is not int
+            or report.get("max_input_tokens_per_request")
+            != expected_input_token_limit
+            or report.get("max_output_tokens_per_request")
+            != max_output_tokens
+            or report.get("max_provider_calls") != max_provider_calls
+            or report.get("provider_cost_estimate")
+            != expected_cost_estimate
             or not isinstance(report.get("tokenizer_sha256"), str)
             or not re.fullmatch(r"[0-9a-f]{64}", report["tokenizer_sha256"])
+            or (
+                capability is not None
+                and capability.get("tokenizer_compatibility") == "approximate"
+                and (
+                    report.get("tokenizer_compatibility") != "approximate"
+                    or report.get("tokenizer_source_model_id")
+                    != capability["tokenizer_source_model_id"]
+                    or report.get("tokenizer_artifact_id")
+                    != capability["tokenizer_artifact_id"]
+                    or report.get("tokenizer_approximation_opt_in") is not True
+                )
+            )
         ):
             raise ValueError
     except (TypeError, json.JSONDecodeError, ValueError):
@@ -5143,6 +5805,7 @@ def _run_knowledge_review(
         f"{report['review_batch_count']} 批，至少 "
         f"{report['minimum_provider_calls']} 次请求。"
         + review_route_summary
+        + _knowledge_cost_report_summary(expected_cost_estimate)
         + f"\ntokenizer SHA-256：{report['tokenizer_sha256']}"
         f"\n候选目录：{knowledge_root}"
         "\n下一步会将候选知识及其引用的 AI 版证据段落发送到配置所选 Provider，"
@@ -5230,6 +5893,9 @@ def _run_knowledge_review(
             or not isinstance(counts, dict)
             or any(type(counts.get(key)) is not int for key in ("approved", "rejected", "escalated"))
             or execution_report.get("automatic_publication") != "not_performed"
+            or not isinstance(execution_report.get("budget"), dict)
+            or execution_report["budget"].get("provider_cost_estimate")
+            != expected_cost_estimate
         ):
             raise ValueError
     except (KeyError, TypeError, json.JSONDecodeError, ValueError):
@@ -5828,6 +6494,310 @@ def _run_tm_ranking_evaluation(
     )
 
 
+def _run_tm_model_ablation_evaluation(
+    process_runner: Callable[..., subprocess.CompletedProcess],
+    input_fn: Callable[[str], str],
+    output: TextIO,
+) -> None:
+    try:
+        raw_paths = []
+        for prompt in (
+            "仓库外的匿名 Embedding baseline/candidate 排名 gold JSON",
+            "仓库外的 baseline Embedding 对应 Decision gold JSON",
+            "仓库外的 candidate Embedding 对应 Decision gold JSON",
+        ):
+            path_text = _prompt_path(input_fn, prompt)
+            if not path_text:
+                print("已取消 Gemini 联合评估。", file=output)
+                return
+            raw_paths.append(_resolve_private_evaluation_dataset(path_text))
+
+        operation = select_option(
+            "选择联合评测操作",
+            (
+                ("development", "Development（仅查看开发集）"),
+                ("freeze-development", "复核报告并冻结 development"),
+                ("held_out", "冻结后一次性评估 held-out"),
+            ),
+            default="development",
+            input_fn=input_fn,
+            output=output,
+        )
+        if operation is None:
+            print("已取消 Gemini 联合评估。", file=output)
+            return
+
+        split = "held_out" if operation == "held_out" else "development"
+        state_directory = None
+        if operation != "development":
+            state_text = _prompt_path(
+                input_fn,
+                "仓库外已有的私有冻结/评测状态目录",
+            )
+            if not state_text:
+                print("已取消 Gemini 联合评估。", file=output)
+                return
+            state_directory = _resolve_private_evaluation_output_directory(
+                state_text
+            )
+
+        query_groups_path = None
+        query_groups_text = input_fn(
+            "可选的仓库外匿名章节分组 sidecar 路径（留空跳过区间估计）> "
+        ).strip()
+        if query_groups_text:
+            query_groups_path = _resolve_private_evaluation_dataset(
+                query_groups_text
+            )
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(
+            f"Gemini 联合评估输入无效（{type(exc).__name__}）；未启动工具。",
+            file=output,
+        )
+        return
+    except KeyboardInterrupt:
+        print("已取消 Gemini 联合评估。", file=output)
+        return
+
+    arguments = [str(path) for path in raw_paths]
+    arguments.extend(("--split", split))
+    if operation == "freeze-development":
+        arguments.append("--freeze-development")
+    if state_directory is not None:
+        arguments.extend(("--state-directory", str(state_directory)))
+    if query_groups_path is not None:
+        arguments.extend(("--query-groups", str(query_groups_path)))
+    group_summary = (
+        f"\n匿名章节分组 sidecar：{query_groups_path}"
+        if query_groups_path is not None
+        else "\n匿名章节分组 sidecar：未提供"
+    )
+    if operation == "development":
+        operation_summary = (
+            "只读 development gold 并输出聚合指标；"
+            "不读取 API profile/凭据、不联网、不修改文件。"
+        )
+    elif operation == "freeze-development":
+        operation_summary = (
+            "复核 development-only 聚合报告；脚本会要求输入 "
+            "FREEZE DEVELOPMENT，并在仓库外状态目录排他创建冻结记录。"
+        )
+    else:
+        operation_summary = (
+            "校验冻结记录及 held-out-only gold；脚本会要求输入 "
+            "RUN HELD_OUT ONCE，并在仓库外状态目录排他创建结果记录。"
+            "同一状态目录下不能重复运行。"
+        )
+    _run_confirmed_read_only_script(
+        "evaluate_tm_model_ablation.py",
+        arguments,
+        (
+            f"{operation_summary}比较两种 Embedding 排名与 "
+            "cosine/Noul/Choice/Score 聚合指标；不输出 query/candidate/group ID。"
+            f"\nEmbedding gold：{raw_paths[0]}"
+            f"\nbaseline Decision gold：{raw_paths[1]}"
+            f"\ncandidate Decision gold：{raw_paths[2]}"
+            f"\nsplit：{split}"
+            f"\n状态目录：{state_directory}"
+            f"{group_summary}"
+        ),
+        "Gemini 联合评估",
+        process_runner,
+        input_fn,
+        output,
+        interruption_message=(
+            "联合评测已中断；请检查仓库外状态目录中的冻结/结果记录。"
+        ),
+    )
+
+
+def _run_gemini_quality_review_export(
+    process_runner: Callable[..., subprocess.CompletedProcess],
+    input_fn: Callable[[str], str],
+    output: TextIO,
+) -> None:
+    script = REPO_ROOT / "scripts" / "export_gemini_quality_calibration_packet.py"
+    if not script.is_file():
+        print("Gemini 质量评审包导出工具不存在。", file=output)
+        return
+    try:
+        path_text = _prompt_path(
+            input_fn,
+            "仓库外的新建 development 评审包目录绝对路径",
+        )
+        if not path_text:
+            print("已取消 development 评审包导出。", file=output)
+            return
+        target = _resolve_private_new_directory(path_text)
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(
+            f"development 评审包输出路径无效（{type(exc).__name__}）；未启动工具。",
+            file=output,
+        )
+        return
+    except KeyboardInterrupt:
+        print("已取消 development 评审包导出。", file=output)
+        return
+
+    print(
+        "将仅复制原创合成 development packet 和空白 reviewer 表，"
+        "排他新建 export manifest；不读取/导出答案键、held-out packet、"
+        "API profile、凭据或项目原文，不联网。"
+        f"\n输出目录：{target}",
+        file=output,
+    )
+    try:
+        confirmation = input_fn(
+            "确认导出并新建此目录？输入 yes 确认 > "
+        ).strip().casefold()
+    except KeyboardInterrupt:
+        print("已取消；尚未启动导出。", file=output)
+        return
+    if confirmation != "yes":
+        print("已取消；尚未启动导出。", file=output)
+        return
+
+    try:
+        result = process_runner(
+            [
+                sys.executable,
+                str(script),
+                "--output-dir",
+                str(target),
+            ],
+            cwd=str(REPO_ROOT),
+            check=False,
+            shell=False,
+            stdin=None,
+            stdout=None,
+            stderr=None,
+        )
+    except (KeyboardInterrupt, OSError, ValueError, subprocess.SubprocessError):
+        print(
+            "development 评审包导出未完成；检查目标目录后再决定是否重试："
+            f"{target}",
+            file=output,
+        )
+        return
+    if result.returncode:
+        print(
+            "development 评审包导出未通过（"
+            f"退出码：{result.returncode}）；检查目标目录后再决定是否重试："
+            f"{target}",
+            file=output,
+        )
+        return
+    print(f"development 评审包导出完成：{target}", file=output)
+
+
+def _run_gemini_quality_review_analyze(
+    process_runner: Callable[..., subprocess.CompletedProcess],
+    input_fn: Callable[[str], str],
+    output: TextIO,
+) -> None:
+    script = REPO_ROOT / "scripts" / "evaluate_gemini_quality_calibration.py"
+    if not script.is_file():
+        print("Gemini development 评审分析工具不存在。", file=output)
+        return
+    try:
+        count_text = input_fn("development 评审 CSV 数量（2-10）> ").strip()
+        if not count_text.isascii() or not count_text.isdecimal():
+            raise ValueError("Reviewer form count must be an ASCII integer.")
+        count = int(count_text)
+        if count < 2 or count > 10:
+            raise ValueError("Reviewer form count must be between 2 and 10.")
+        form_paths = []
+        for index in range(1, count + 1):
+            form_text = _prompt_path(
+                input_fn,
+                f"第 {index} 份仓库外、已冻结的 development reviewer CSV",
+            )
+            if not form_text:
+                print("已取消 development 评审分析。", file=output)
+                return
+            candidate = Path(form_text)
+            if not candidate.is_absolute():
+                raise ValueError("Reviewer form path must be absolute.")
+            form_paths.append(
+                _resolve_private_evaluation_dataset(str(candidate))
+            )
+        if len(set(form_paths)) != len(form_paths):
+            raise ValueError("Reviewer form paths must be distinct.")
+        output_text = _prompt_path(
+            input_fn,
+            "仓库外的新建聚合 JSON 报告绝对路径",
+        )
+        if not output_text:
+            print("已取消 development 评审分析。", file=output)
+            return
+        target = _resolve_private_new_file(output_text)
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(
+            f"development 评审分析输入无效（{type(exc).__name__}）；"
+            "未启动工具。",
+            file=output,
+        )
+        return
+    except (EOFError, KeyboardInterrupt):
+        print("已取消 development 评审分析。", file=output)
+        return
+
+    arguments = []
+    for path in form_paths:
+        arguments.extend(("--review-form", str(path)))
+    arguments.extend(("--output", str(target)))
+    print(
+        "将读取仓库内隔离的原创 synthetic development 答案键，"
+        "核对已冻结的评审表；报告只含匿名汇总与输入哈希，不含正文、"
+        "评审理由或原始评审 ID。该结果不评价 Gemini、不构成翻译质量"
+        "结论，也不授权生产切换。"
+        f"\n评审表数量：{len(form_paths)}"
+        f"\n输出报告：{target}",
+        file=output,
+    )
+    try:
+        confirmation = input_fn(
+            "确认读取 development 答案键并新建报告？输入 yes > "
+        ).strip().casefold()
+    except (EOFError, KeyboardInterrupt):
+        print("已取消；尚未启动分析。", file=output)
+        return
+    if confirmation != "yes":
+        print("已取消；尚未启动分析。", file=output)
+        return
+
+    try:
+        result = process_runner(
+            [
+                sys.executable,
+                str(script),
+                *arguments,
+            ],
+            cwd=str(REPO_ROOT),
+            check=False,
+            shell=False,
+            stdin=None,
+            stdout=None,
+            stderr=None,
+        )
+    except (KeyboardInterrupt, OSError, ValueError, subprocess.SubprocessError):
+        print(
+            "development 评审分析未完成；检查输出路径后再决定是否重试："
+            f"{target}",
+            file=output,
+        )
+        return
+    if result.returncode:
+        print(
+            "development 评审分析未通过（"
+            f"退出码：{result.returncode}）；检查输出路径后再决定是否重试："
+            f"{target}",
+            file=output,
+        )
+        return
+    print(f"development 评审汇总完成：{target}", file=output)
+
+
 def _run_tm_decision_label(
     process_runner: Callable[..., subprocess.CompletedProcess],
     input_fn: Callable[[str], str],
@@ -6148,6 +7118,13 @@ def dispatch(
             output,
             line_mode=line_mode,
         )
+    elif name == "api-catalog-sync":
+        _run_api_catalog_sync(
+            process_runner,
+            input_fn,
+            output,
+            line_mode=line_mode,
+        )
     elif name == "source-ingest":
         _run_source_ingestion(
             process_runner,
@@ -6404,6 +7381,24 @@ def dispatch(
         _run_tm_ranking_evaluation(
             "evaluate_tm_embeddings.py",
             "Gemini Embedding 检索评估",
+            process_runner,
+            input_fn,
+            output,
+        )
+    elif name == "tm-model-ablation-evaluate":
+        _run_tm_model_ablation_evaluation(
+            process_runner,
+            input_fn,
+            output,
+        )
+    elif name == "gemini-quality-review-export":
+        _run_gemini_quality_review_export(
+            process_runner,
+            input_fn,
+            output,
+        )
+    elif name == "gemini-quality-review-analyze":
+        _run_gemini_quality_review_analyze(
             process_runner,
             input_fn,
             output,

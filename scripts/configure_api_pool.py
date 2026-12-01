@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -26,12 +27,18 @@ from api_protocols import (
 )
 from interactive_selector import force_line_mode, select_option
 from api_pool_runtime import activate_provider_environment
-from api_pool_diagnostics import load_api_profile_routes
+from api_pool_diagnostics import (
+    load_api_profile_dedicated_model_routes,
+    load_api_profile_routes,
+)
 from api_pool_store import (
+    CURRENT_PROFILE_VERSION,
     clear_profile,
     clear_profile_api,
     default_profile_path,
+    get_profile_digest,
     get_profile_http_consent_targets,
+    get_profile_reasoning_intents,
     get_profile_version,
     load_decision_binding,
     load_embedding_binding,
@@ -53,15 +60,18 @@ from model_capability_store import (
     endpoint_fingerprint,
     find_capability,
     load_registry,
+    native_reasoning_field,
     save_registry,
     tokenizer_match_status,
     tokenizer_metadata,
+    unknown_reasoning_capability,
 )
 from pipeline import (
     provider_url_requires_http_consent,
     validate_provider_base_url,
 )
 from credential_store import CredentialStoreError
+from embedding_provider import is_valid_gemini_embedding_dimensionality
 
 
 ROLES = (
@@ -512,7 +522,7 @@ def _configure_embedding():
         if model == "gemini-embedding-2":
             dimension_choice = _ask(
                 "Gemini Embedding 2 输出维度："
-                "0) API 默认 1) 3072 2) 1536 3) 768 [0]：",
+                "0) API 默认 1) 3072 2) 1536 3) 768 4) 自定义 128-3072 [0]：",
                 "0",
             )
             if dimension_choice == "0":
@@ -523,6 +533,22 @@ def _configure_embedding():
                     "2": 1536,
                     "3": 768,
                 }[dimension_choice]
+            elif dimension_choice == "4":
+                try:
+                    custom_dimensions = int(
+                        _ask("输入 Gemini Embedding 2 输出维度（128-3072）：")
+                    )
+                except ValueError as exc:
+                    raise ValueError(
+                        "Gemini Embedding 2 自定义输出维度必须是 128 到 3072 的整数。"
+                    ) from exc
+                if not is_valid_gemini_embedding_dimensionality(
+                    custom_dimensions
+                ):
+                    raise ValueError(
+                        "Gemini Embedding 2 自定义输出维度必须是 128 到 3072 的整数。"
+                    )
+                embedding["output_dimensionality"] = custom_dimensions
             else:
                 raise ValueError("Gemini Embedding 2 输出维度选择无效。")
             print(
@@ -628,6 +654,9 @@ def activate(
     keys,
     embedding=None,
     decision=None,
+    reasoning_intents=None,
+    credential_profile_path=None,
+    credential_profile_sha256=None,
 ):
     activate_provider_environment(
         pool,
@@ -637,6 +666,9 @@ def activate(
         keys,
         embedding,
         decision,
+        reasoning_intents=reasoning_intents,
+        credential_profile_path=credential_profile_path,
+        credential_profile_sha256=credential_profile_sha256,
     )
     print("配置完成；尚未连接服务。临时错误回退最多一次，可能产生重复费用。")
     if embedding is None:
@@ -804,6 +836,8 @@ def _save_managed_profile(
     embedding,
     *,
     decision=_DECISION_UNSET,
+    reasoning_intents=None,
+    profile_version=None,
 ):
     options = {
         "embedding": embedding,
@@ -820,6 +854,10 @@ def _save_managed_profile(
     }
     if decision is not _DECISION_UNSET:
         options["decision"] = decision
+    if reasoning_intents is not None:
+        options["reasoning_intents"] = reasoning_intents
+    if profile_version is not None:
+        options["profile_version"] = profile_version
     return replace_profile(
         pool,
         assignments,
@@ -832,9 +870,14 @@ def _save_managed_profile(
 
 
 def _confirm_gemini_service_probe(service):
+    capability_text = (
+        "一次请求含 Noul、Choice、Score 三类问题。"
+        if service == "Decision 1"
+        else "一次请求只包含一个 synthetic embedding 输入。"
+    )
     print(
-        f"将向 Gemini {service} endpoint 发送一条固定 synthetic probe；"
-        "不包含小说原文、译文、知识或 TM。"
+        f"将向 Gemini {service} endpoint 发送固定 synthetic probe；"
+        f"{capability_text}不包含小说原文、译文、知识或 TM。"
     )
     print(
         "请求会携带已保存的 API Key，可能消耗配额或产生费用；"
@@ -852,6 +895,29 @@ def _print_gemini_probe_result(service, result):
     print(f"Gemini {service} endpoint 接受了一次 synthetic probe。")
     print(f"模型：{result.response_model or '未返回'}")
     print(f"延迟：{result.latency_ms} ms")
+    if service == "Decision 1":
+        input_tokens = getattr(result, "prompt_tokens", None)
+        print(
+            "SDK 报告输入 tokens："
+            f"{input_tokens if input_tokens is not None else '未返回'}"
+            "（不是费用金额）"
+        )
+        cached_input_tokens = getattr(result, "cached_input_tokens", None)
+        print(
+            "SDK 可选 cached-token 字段（未列入公开契约）："
+            f"{cached_input_tokens if cached_input_tokens is not None else '未返回'}"
+            "（兼容性遥测，不表示缓存能力或费用金额）"
+        )
+    elif service == "Embedding 2":
+        input_tokens = getattr(result, "prompt_tokens", None)
+        print(
+            "countTokens 预检输入 tokens："
+            f"{input_tokens if input_tokens is not None else '未返回'}"
+            "（不是费用金额）"
+        )
+    capabilities = getattr(result, "capabilities", ())
+    if capabilities:
+        print(f"已验证响应类型：{', '.join(capabilities)}")
     if result.vector_dimensions is not None:
         print(f"向量维度：{result.vector_dimensions}")
 
@@ -1046,6 +1112,90 @@ def _manage_saved_embedding(path, settings):
     return saved
 
 
+def _manage_saved_reasoning_intents(path, settings):
+    pool, assignments, fallback, grants, keys, embedding = settings
+    current = get_profile_reasoning_intents(path=path)
+    updated = dict(current)
+    intent_options = (
+        ("unset", "不设置（使用服务默认；保持当前请求行为）"),
+        ("light", "Light"),
+        ("medium", "Medium"),
+        ("high", "High"),
+        ("extra_high", "Extra High"),
+        ("cancel", "取消本次配置"),
+    )
+    assigned_roles = [
+        role
+        for role, _, _ in ROLES
+        if role in assignments
+    ]
+    assigned_roles.extend(
+        role
+        for role in ("FINAL_REVIEW_MODEL", "COMPLEX_PROOFREAD_MODEL")
+        if role in assignments
+    )
+
+    print(
+        "推理意图是项目内部的职责级偏好，不是供应商原生参数；"
+        "仅当当前实际路由与有来源的能力登记精确匹配时才会映射为原生字段；"
+        "其余情况保持服务默认。此操作不会连接 Provider。"
+    )
+    for role in assigned_roles:
+        existing = current.get(role, "unset")
+        selected = select_option(
+            f"{_role_title(role)}的内部推理意图：",
+            intent_options,
+            default=existing,
+        )
+        if selected in (None, "cancel"):
+            print("已取消；职责推理意图未更改。")
+            return settings
+        if selected == "unset":
+            updated.pop(role, None)
+        else:
+            updated[role] = selected
+
+    if updated == current:
+        print("职责推理意图未更改。")
+        return settings
+
+    print("拟保存的职责推理意图：")
+    for role in assigned_roles:
+        intent = updated.get(role)
+        label = {
+            "light": "Light",
+            "medium": "Medium",
+            "high": "High",
+            "extra_high": "Extra High",
+        }.get(intent, "未设置（服务默认）")
+        print(f"  {_role_title(role)}：{label}")
+    print(
+        "保存会显式升级 API profile 至 v15，并按现有事务流程重新绑定"
+        "配置凭据；不会连接 Provider 或发送内容。"
+    )
+    if _ask("确认保存职责推理意图？输入 yes：").lower() != "yes":
+        print("未更改已保存配置。")
+        return settings
+
+    saved = _save_managed_profile(
+        path,
+        pool,
+        assignments,
+        fallback,
+        grants,
+        keys,
+        embedding,
+        reasoning_intents=updated,
+        profile_version=15,
+    )
+    print(
+        "职责推理意图已保存。请求仅在实际 route 的 provider、endpoint、"
+        "协议和模型 ID 均精确匹配 supported 能力登记时才携带原生值；"
+        "否则保持服务默认。保存操作不会连接 Provider。"
+    )
+    return saved
+
+
 def _api_endpoint_label(entry):
     try:
         parsed = urlsplit(entry.get("base_url", ""))
@@ -1217,6 +1367,24 @@ def _refresh_api_models(path, settings):
     if not model:
         print("已取消模型选择；现有 API 配置未更改。")
         return settings
+    metadata_lookup = getattr(catalog, "metadata_for", None)
+    metadata = metadata_lookup(model) if callable(metadata_lookup) else None
+    if metadata is None:
+        print("该 endpoint 未提供所选模型的能力字段；上下文/输出限制未知。")
+    else:
+        context_limit = metadata.context_window_tokens
+        input_limit = metadata.max_input_tokens
+        output_limit = metadata.max_output_tokens
+        print(
+            f"该 endpoint 对精确模型 ID {model!r} 的目录声明："
+            f"context window={context_limit if context_limit is not None else '未知'}，"
+            f"max input={input_limit if input_limit is not None else '未知'}，"
+            f"max_output={output_limit if output_limit is not None else '未知'}。"
+        )
+        print(
+            "这是 endpoint 目录响应而非上游身份认证；不会推断 tokenizer，"
+            "也不会自动写入知识 route 能力登记。"
+        )
     return _apply_api_model_id(path, settings, slot, model)
 
 
@@ -1909,9 +2077,1041 @@ def _optional_capability_limit(input_fn, label, current):
     return parsed
 
 
+def _capability_record_v5(record):
+    sources = record.get("field_sources", {})
+    legacy_source = None
+    if record["source_kind"] != "unknown":
+        legacy_source = {
+            "kind": record["source_kind"],
+            "reference": record["source_reference"],
+            "checked_at": record["source_checked_at"],
+        }
+    return {
+        **record,
+        "official_model_id": record.get("official_model_id", ""),
+        "max_input_tokens": record.get("max_input_tokens"),
+        "tokenizer_source_model_id": record.get(
+            "tokenizer_source_model_id", ""
+        ),
+        "tokenizer_compatibility": record.get(
+            "tokenizer_compatibility",
+            "legacy_unverified" if record["tokenizer_path"] else "unknown",
+        ),
+        "tokenizer_artifact_id": record.get("tokenizer_artifact_id", ""),
+        "field_sources": {
+            "tokenizer": sources.get(
+                "tokenizer",
+                legacy_source if record["tokenizer_path"] else None,
+            ),
+            "context_window_tokens": sources.get(
+                "context_window_tokens",
+                legacy_source if record["context_window_tokens"] is not None else None,
+            ),
+            "max_input_tokens": sources.get(
+                "max_input_tokens",
+                legacy_source if record.get("max_input_tokens") is not None else None,
+            ),
+            "max_output_tokens": sources.get(
+                "max_output_tokens",
+                legacy_source if record["max_output_tokens"] is not None else None,
+            ),
+        },
+    }
+
+
+def _collect_reasoning_capability(protocol, existing, source_kind):
+    existing = existing or unknown_reasoning_capability()
+    status = select_option(
+        "该 endpoint/model 的原生推理能力",
+        (
+            ("unknown", "未知（不发送推理参数）"),
+            ("supported", "支持已登记的原生推理参数"),
+            ("unsupported", "明确不支持（有证据）"),
+        ),
+        default=existing["status"],
+    )
+    if status is None:
+        return None
+    if status == "unknown":
+        return unknown_reasoning_capability()
+
+    if source_kind == "unknown":
+        print(
+            "推理能力声明需要先登记该 endpoint/model 的资料类型、引用和核对日期；"
+            "本次未保存。"
+        )
+        return None
+    evidence_level = select_option(
+        "推理能力证据等级（由配置者声明，系统不认证）",
+        (
+            ("owner_declared", "配置者声明"),
+            ("documentation", "文档明确记载"),
+            ("local_contract_test", "本地协议契约测试"),
+            ("endpoint_test", "真实 endpoint 测试"),
+        ),
+        default=(
+            existing["evidence_level"]
+            if existing["evidence_level"] != "unknown"
+            else "owner_declared"
+        ),
+    )
+    if evidence_level is None:
+        return None
+
+    intent_values = {
+        intent: None
+        for intent in ("light", "medium", "high", "extra_high")
+    }
+    native_field = ""
+    if status == "supported":
+        native_field = native_reasoning_field(protocol)
+        if not native_field:
+            raise ValueError("所选生成协议没有已定义的推理字段。")
+        print(
+            f"原生字段：{native_field}。各职责意图是内部策略；"
+            "请仅填写该 endpoint/model 已证实接受的值。"
+        )
+        previous_values = existing["intent_values"]
+        for intent, label in (
+            ("light", "Light"),
+            ("medium", "Medium"),
+            ("high", "High"),
+            ("extra_high", "Extra High"),
+        ):
+            previous = previous_values.get(intent) or ""
+            value = input(
+                f"{label} 原生值（留空保留，输入 - 表示不映射）"
+                f" [{previous}] > "
+            ).strip()
+            if value == "-":
+                intent_values[intent] = None
+            else:
+                intent_values[intent] = value or previous or None
+        if not any(value is not None for value in intent_values.values()):
+            raise ValueError("支持状态至少需要一个已证实的原生意图映射。")
+
+    return {
+        "status": status,
+        "native_field": native_field,
+        "intent_values": intent_values,
+        "evidence_level": evidence_level,
+    }
+
+
+def _catalog_field_coverage_groups(model):
+    from official_model_catalog import (
+        catalog_field_coverage_summary,
+        catalog_unknown_field_coverage,
+    )
+
+    coverage_model = model
+    if not isinstance(model.get("field_coverage"), dict):
+        coverage_model = {
+            "field_coverage": catalog_unknown_field_coverage(
+                model.get("model_kind")
+            )
+        }
+    return catalog_field_coverage_summary(coverage_model)
+
+
+def _print_catalog_field_coverage(model, indent=""):
+    labels = (
+        ("parsed", "已解析"),
+        ("source-only", "仅保留原文"),
+        ("not-published", "官方明确未发布"),
+        ("unknown", "未知"),
+    )
+    groups = _catalog_field_coverage_groups(model)
+    print(f"{indent}字段覆盖：")
+    for status, label in labels:
+        fields = groups.get(status, [])
+        if fields:
+            print(f"{indent}  {label}: {', '.join(fields)}")
+
+
+def _print_catalog_pricing(model, indent="", *, max_rows=24):
+    tables = model.get("pricing", [])
+    if not tables:
+        print(
+            f"{indent}官方定价原文已缓存；当前价格字段仍为 source-only/unknown。"
+        )
+        return
+    print(f"{indent}结构化官方价目表：")
+    displayed = 0
+    total = sum(len(table.get("rows", [])) for table in tables)
+    for table in tables:
+        columns = table["columns"]
+        for row in table["rows"]:
+            if displayed >= max_rows:
+                break
+            if len(columns) != len(row):
+                continue
+            if columns[0].casefold() == "feature":
+                label = row[0]
+                values = zip(columns[1:], row[1:])
+            else:
+                model_column = next(
+                    (
+                        index
+                        for index, column in enumerate(columns)
+                        if column.casefold() == "model"
+                    ),
+                    None,
+                )
+                label = ""
+                values = (
+                    (column, value)
+                    for index, (column, value) in enumerate(zip(columns, row))
+                    if index != model_column
+                )
+            rates = "; ".join(
+                f"{column}={value}"
+                for column, value in values
+                if value
+            )
+            if rates:
+                prefix = f"{table['schedule']} | "
+                if label:
+                    prefix += f"{label}: "
+                print(f"{indent}  {prefix}{rates}")
+                displayed += 1
+    if total > displayed:
+        print(f"{indent}  其余 {total - displayed} 条价格记录已保留在登记数据中。")
+    print(
+        f"{indent}以上是官方公开价目表；不证明中转渠道价格、账单或账户适用层级。"
+    )
+
+
+def _manage_dedicated_public_model_binding(path, route):
+    from official_model_catalog import (
+        OfficialModelCatalogError,
+        catalog_missing_fields,
+        describe_match,
+        load_catalog_cache,
+        match_catalog_model,
+        refresh_catalog,
+    )
+    from public_model_binding_store import (
+        PublicModelBindingError,
+        build_public_model_binding,
+        find_public_model_binding,
+        load_public_model_bindings,
+        public_model_bindings_path,
+        remove_public_model_binding,
+        save_public_model_binding,
+        write_public_model_bindings,
+    )
+
+    try:
+        registry_path = public_model_bindings_path(path)
+        records = load_public_model_bindings(registry_path)
+        existing = find_public_model_binding(records, route)
+    except PublicModelBindingError as exc:
+        print(f"公开模型绑定登记不可用（{exc}）；未修改任何文件。")
+        return
+
+    if existing is not None:
+        model = existing["model"]
+        print(
+            f"当前公开模型：{existing['official_provider']}/"
+            f"{existing['official_model_id']}；"
+            f"详情来源={existing['source']['url']}。"
+        )
+        print(
+            f"已登记类型={model['model_kind']}；"
+            f"context={model['context_window_tokens'] or 'unknown'}；"
+            f"max_input={model['max_input_tokens'] or 'unknown'}；"
+            f"max_output={model['max_output_tokens'] if model['max_output_tokens'] is not None else 'unknown'}；"
+            f"lifecycle={model['lifecycle']}。"
+        )
+        print(
+            f"输入模态={', '.join(model['input_modalities']) or 'unknown'}；"
+            f"输出模态={', '.join(model['output_modalities']) or 'unknown'}；"
+            f"endpoints={', '.join(model['supported_endpoints']) or 'unknown'}；"
+            f"features={', '.join(model['supported_features']) or 'unknown'}。"
+        )
+        if route["route_id"] == "embedding":
+            print(
+                f"输出维度={model['output_dimension_min'] or 'unknown'}-"
+                f"{model['output_dimension_max'] or 'unknown'}；"
+                f"默认/推荐={', '.join(map(str, model['output_dimension_recommended'])) or 'unknown'}。"
+            )
+            if model.get("capability_status") == "conflicting_default":
+                print(
+                    "官方能力页的默认维度与示例响应维度不一致；"
+                    "默认值保留在来源原文，不作为登记值。"
+                )
+        _print_catalog_field_coverage(
+            {"field_coverage": existing["field_coverage"]},
+            indent="  ",
+        )
+        print(
+            f"来源抓取时间={existing['source']['fetched_at']}；"
+            f"SHA-256={existing['source']['sha256']}。"
+        )
+
+    options = [
+        ("refresh", "刷新官方公开资料并自动匹配"),
+        ("cache", "使用本机公开资料缓存"),
+    ]
+    if existing is not None:
+        options.append(("remove", "移除当前 route 的公开模型登记"))
+    options.append(("back", "返回上级菜单"))
+    action = select_option(
+        "专用模型公开信息登记（仅访问官方公开文档，不读取 API Key）：",
+        tuple(options),
+        default="refresh",
+    )
+    if action == "remove" and existing is not None:
+        if _ask(
+            "仅移除该专用 route 的公开模型信息，不改 API profile 或凭据。"
+            "确认？输入 yes："
+        ).lower() == "yes":
+            updated, removed = remove_public_model_binding(records, route)
+            if removed:
+                write_public_model_bindings(registry_path, updated)
+                print("专用 route 的公开模型登记已移除；API profile 和凭据未更改。")
+        return
+    if action not in {"refresh", "cache"}:
+        return
+
+    try:
+        catalog = (
+            refresh_catalog(path, route["model"])
+            if action == "refresh"
+            else load_catalog_cache(path)
+        )
+    except OfficialModelCatalogError as exc:
+        print(f"官方公开目录不可用（{exc}）。")
+        catalog = None
+        if action == "refresh" and _ask(
+            "是否改用上次成功抓取的公开目录缓存？输入 yes："
+        ).lower() == "yes":
+            try:
+                catalog = load_catalog_cache(path)
+            except OfficialModelCatalogError as cache_error:
+                print(f"本机公开目录缓存不可用（{cache_error}）。")
+    if catalog is None:
+        print("没有可用的公开目录缓存；未更改模型登记。")
+        return
+
+    match_result = match_catalog_model(route["model"], catalog["models"])
+    basis, match = describe_match(match_result, route["model"])
+    if match is None:
+        print(
+            f"官方目录未找到与请求 ID {route['model']} 精确对应的模型；"
+            "不会按名称或近似拼写猜测。"
+        )
+        return
+    model = match["model"]
+    expected_kind = route["route_id"]
+    print(
+        f"公开模型：{model['display_name']} "
+        f"({model['provider']}/{model['model_id']})；"
+        f"route 类型={expected_kind}，模型类型={model['model_kind']}。"
+    )
+    print(f"匹配依据：{match['basis']}；请求 ID：{route['model']}。")
+    print(f"官方详情来源：{model.get('source_document_url') or model['source_url']}")
+    print(
+        f"详情抓取时间：{model.get('source_document_fetched_at', 'unknown')}；"
+        f"目录刷新时间：{catalog['refreshed_at']}。"
+    )
+    for source_document in model.get("source_documents", []):
+        kind = {
+            "index": "模型目录",
+            "detail": "模型详情",
+            "pricing": "官方定价",
+            "capability": "官方能力说明",
+        }.get(source_document["kind"], source_document["kind"])
+        print(
+            f"已缓存{kind}资料：{source_document['url']}；"
+            f"抓取时间={source_document['fetched_at']}；"
+            f"SHA-256={source_document['sha256']}。"
+        )
+    if any(
+        source_document["kind"] == "pricing"
+        for source_document in model.get("source_documents", [])
+    ):
+        _print_catalog_pricing(model)
+    print(
+        f"公开字段：context={model['context_window_tokens'] or 'unknown'}；"
+        f"max_input={model['max_input_tokens'] or 'unknown'}；"
+        f"max_output={model['max_output_tokens'] if model['max_output_tokens'] is not None else 'unknown'}；"
+        f"input={', '.join(model['input_modalities']) or 'unknown'}；"
+        f"output={', '.join(model['output_modalities']) or 'unknown'}。"
+    )
+    if expected_kind == "embedding":
+        dimension = (
+            f"{model['output_dimension_min'] or 'unknown'}-"
+            f"{model['output_dimension_max'] or 'unknown'}"
+        )
+        print(
+            f"Embedding 输出维度={dimension}；"
+            f"默认/推荐={', '.join(map(str, model['output_dimension_recommended'])) or 'unknown'}。"
+        )
+        if model.get("capability_status") == "conflicting_default":
+            print(
+                "官方能力页的默认维度与示例响应维度不一致；"
+                "默认值保留在来源原文，不作为登记值。"
+            )
+    print(
+        f"详情解析={model.get('detail_status', 'index only')}；"
+        f"缺失字段={', '.join(catalog_missing_fields(model)) or 'none'}。"
+    )
+    _print_catalog_field_coverage(model, indent="  ")
+    print(
+        "该公开资料只描述官方上游型号，不验证中转渠道身份、"
+        "可用性、费用或实际限制；不会修改生成能力、tokenizer 或授权。"
+    )
+    provider_valid = (
+        model["provider"] == "google"
+        if expected_kind == "decision"
+        else (
+            model["provider"] == "google"
+            if route.get("protocol") == "google-genai"
+            else route.get("protocol") == "openai-compatible"
+        )
+    )
+    if (
+        not provider_valid
+        or model["model_kind"] != expected_kind
+        or not model["identity_verified"]
+        or model.get("detail_status") != "parsed"
+    ):
+        print("官方模型 ID、类型或详情页未通过精确核验；本次不会登记。")
+        return
+    if (
+        expected_kind == "embedding"
+        and model.get("output_dimension_max") is None
+    ):
+        print("Embedding 输出维度最大值未知；本次不会登记。")
+        return
+    if _ask("导入以上已核验公开字段并绑定当前 route？输入 yes：").lower() != "yes":
+        print("未更改公开模型登记、API profile 或凭据。")
+        return
+    try:
+        record = build_public_model_binding(route, model, basis)
+        updated = save_public_model_binding(records, record)
+        write_public_model_bindings(registry_path, updated)
+    except PublicModelBindingError as exc:
+        print(f"公开模型信息未能登记（{exc}）；API profile 和凭据未修改。")
+        return
+    print(
+        f"已登记 {route['route_id']} route -> "
+        f"{record['official_provider']}/{record['official_model_id']}；"
+        "公开来源和 SHA-256 已保存。"
+    )
+
+
+def _register_scanned_catalog_routes(
+    path,
+    pool,
+    dedicated_routes,
+    route_matches,
+    *,
+    confirm=True,
+):
+    from official_model_catalog import (
+        OfficialModelCatalogError,
+        apply_catalog_entry,
+    )
+    from public_model_binding_store import (
+        PublicModelBindingError,
+        build_public_model_binding,
+        find_public_model_binding,
+        load_public_model_bindings,
+        public_model_bindings_path,
+        save_public_model_binding,
+        write_public_model_bindings,
+    )
+
+    eligible_route_ids = {
+        result["route_id"]
+        for result in route_matches
+        if _scanned_catalog_route_status(
+            result,
+            pool,
+            dedicated_routes,
+        )
+        == "eligible"
+    }
+
+    register_all = not confirm and bool(eligible_route_ids)
+    if eligible_route_ids:
+        print(
+            "以下 route 将使用唯一匹配且已解析的官方公开资料："
+            if confirm
+            else "自动登记以下唯一匹配且已解析的官方公开资料："
+        )
+        for result in route_matches:
+            if result["route_id"] not in eligible_route_ids:
+                continue
+            model = result["model"]
+            print(
+                f"  {result['route_id']} | {result['request_model_id']} -> "
+                f"{model['provider']}/{model['model_id']} ({model['model_kind']})"
+            )
+            coverage = _catalog_field_coverage_groups(model)
+            print(
+                "    字段覆盖："
+                + ", ".join(
+                    f"{status}={len(coverage.get(status, []))}"
+                    for status in (
+                        "parsed",
+                        "source-only",
+                        "not-published",
+                        "unknown",
+                    )
+                )
+            )
+            pricing_sources = [
+                source
+                for source in model.get("source_documents", [])
+                if source["kind"] == "pricing"
+            ]
+            for source in pricing_sources:
+                print(
+                    f"    定价来源={source['url']}；抓取时间={source['fetched_at']}；"
+                    f"SHA-256={source['sha256']}"
+                )
+            if pricing_sources:
+                _print_catalog_pricing(model, indent="    ", max_rows=6)
+        if confirm:
+            register_all = (
+                _ask(
+                    "自动登记以上全部 route 的公开资料？输入 yes 确认："
+                ).lower()
+                == "yes"
+            )
+
+    registered = 0
+    declined = 0 if register_all else len(eligible_route_ids)
+    skipped = 0
+    failed = 0
+    for result in route_matches:
+        route_id = result["route_id"]
+        model = result["model"]
+        if route_id in eligible_route_ids and not register_all:
+            print(f"未更改 {route_id} 的公开模型登记。")
+            continue
+        if result["status"] != "matched" or model is None:
+            print(
+                f"跳过 {route_id} | {result['request_model_id']} | "
+                f"{result['status']}。"
+            )
+            skipped += 1
+            continue
+        if (
+            not model.get("identity_verified")
+            or model.get("detail_status") != "parsed"
+        ):
+            print(
+                f"跳过 {route_id} | {result['request_model_id']}："
+                "官方身份或详情解析未核验。"
+            )
+            skipped += 1
+            continue
+
+        if (
+            route_id == "embedding"
+            and route_id in dedicated_routes
+            and model.get("output_dimension_max") is None
+        ):
+            print(
+                f"跳过 {route_id} | {result['request_model_id']}："
+                "Embedding 输出维度最大值未知，不能建立 route 绑定。"
+            )
+            skipped += 1
+            continue
+
+        route_label = "待审阅 route" if confirm else "route"
+        print(
+            f"\n{route_label}：{route_id} | {result['request_model_id']} -> "
+            f"{model['provider']}/{model['model_id']} "
+            f"({model['model_kind']})"
+        )
+        print(
+            f"匹配依据={result['basis']}；"
+            f"来源={model.get('source_document_url') or model['source_url']}；"
+            f"目录时间={model.get('source_document_fetched_at', 'unknown')}。"
+        )
+        for source_document in model.get("source_documents", []):
+            kind = {
+                "index": "模型目录",
+                "detail": "模型详情",
+                "pricing": "官方定价",
+                "capability": "官方能力说明",
+            }.get(source_document["kind"], source_document["kind"])
+            print(
+                f"  来源快照({kind})={source_document['url']}；"
+                f"SHA-256={source_document['sha256']}"
+            )
+        _print_catalog_field_coverage(model, indent="  ")
+        if any(
+            source_document["kind"] == "pricing"
+            for source_document in model.get("source_documents", [])
+        ):
+            _print_catalog_pricing(model, indent="  ")
+        print(
+            f"context={model.get('context_window_tokens') or 'unknown'}；"
+            f"max_input={model.get('max_input_tokens') or 'unknown'}；"
+            f"max_output={model.get('max_output_tokens') if model.get('max_output_tokens') is not None else 'unknown'}；"
+            f"输入={', '.join(model.get('input_modalities', [])) or 'unknown'}；"
+            f"输出={', '.join(model.get('output_modalities', [])) or 'unknown'}。"
+        )
+        if route_id in dedicated_routes:
+            route = dedicated_routes[route_id]
+            if model["model_kind"] != route["route_id"]:
+                print("专用路由与公开模型类型不匹配；不会写入登记。")
+                skipped += 1
+                continue
+            registry_path = public_model_bindings_path(path)
+            try:
+                records = load_public_model_bindings(registry_path)
+                existing = find_public_model_binding(records, route)
+                if existing is not None:
+                    print(
+                        "此 route 已有公开资料登记；本次会以当前已解析的"
+                        "官方快照更新该 route 记录。"
+                    )
+                record = build_public_model_binding(
+                    route,
+                    model,
+                    result["basis"],
+                )
+                updated = save_public_model_binding(records, record)
+                write_public_model_bindings(registry_path, updated)
+            except (OSError, ValueError, PublicModelBindingError) as exc:
+                print(f"{route_id} 的公开模型资料登记失败（{exc}）。")
+                failed += 1
+                continue
+        elif route_id in pool:
+            if model["model_kind"] != "generation":
+                print("通用 API route 只登记 generation 能力；类型不匹配。")
+                skipped += 1
+                continue
+            entry = pool[route_id]
+            provider_id = f"pool-{route_id}"
+            registry_path = capability_registry_path(path)
+            binding_path = public_model_bindings_path(path)
+            try:
+                records = load_registry(registry_path)
+                public_records = load_public_model_bindings(binding_path)
+                endpoint_sha256 = endpoint_fingerprint(entry["base_url"])
+                existing = find_capability(
+                    records,
+                    provider_id,
+                    entry["model"],
+                    endpoint_sha256,
+                    entry.get("protocol", DEFAULT_GENERATION_PROTOCOL),
+                )
+                base_record = existing or {
+                    "provider_id": provider_id,
+                    "request_model_id": entry["model"],
+                    "endpoint_sha256": endpoint_sha256,
+                    "protocol": entry.get(
+                        "protocol",
+                        DEFAULT_GENERATION_PROTOCOL,
+                    ),
+                    "tokenizer_path": "",
+                    "tokenizer_sha256": "",
+                    "tokenizer_source_model_id": "",
+                    "tokenizer_compatibility": "unknown",
+                    "tokenizer_artifact_id": "",
+                    "context_window_tokens": None,
+                    "max_output_tokens": None,
+                    "source_kind": "unknown",
+                    "source_reference": "",
+                    "source_checked_at": "",
+                    "reasoning": unknown_reasoning_capability(),
+                }
+                record = _capability_record_v5(
+                    apply_catalog_entry(base_record, model)
+                )
+                context_limit = (
+                    base_record.get("context_window_tokens")
+                    or model.get("context_window_tokens")
+                )
+                incompatible_limits = [
+                    field
+                    for field in ("max_output_tokens",)
+                    if base_record.get(field) is None
+                    and isinstance(model.get(field), int)
+                    and context_limit is not None
+                    and model[field] > context_limit
+                ]
+                if existing is not None:
+                    print(
+                        "已有非空能力值和 tokenizer 会保留；"
+                        "仅补充尚未登记的公开字段。"
+                    )
+                if incompatible_limits:
+                    print(
+                        "公开限制 "
+                        f"{', '.join(incompatible_limits)} 超出现有 context "
+                        f"{context_limit}；为保持 registry 数据约束，本次跳过这些字段。"
+                    )
+                binding_route = {
+                    "route_id": route_id,
+                    "provider_id": provider_id,
+                    "base_url": entry["base_url"],
+                    "model": entry["model"],
+                    "protocol": entry.get(
+                        "protocol",
+                        DEFAULT_GENERATION_PROTOCOL,
+                    ),
+                }
+                binding = build_public_model_binding(
+                    binding_route,
+                    model,
+                    result["basis"],
+                )
+                updated_public_records = save_public_model_binding(
+                    public_records,
+                    binding,
+                )
+                write_public_model_bindings(
+                    binding_path,
+                    updated_public_records,
+                )
+                updated = [saved for saved in records if saved is not existing]
+                updated.append(record)
+                save_registry(updated, registry_path)
+            except (OSError, ValueError, ModelCapabilityError, OfficialModelCatalogError) as exc:
+                print(f"{route_id} 的模型能力登记失败（{exc}）。")
+                failed += 1
+                continue
+        else:
+            print(f"无法安全解析 route 配置 {route_id}；未写入登记。")
+            skipped += 1
+            continue
+
+        print(
+            f"已登记 {route_id} -> {model['provider']}/{model['model_id']}；"
+            "官方来源和内容哈希已保存。"
+        )
+        registered += 1
+
+    print(
+        "全池登记结果："
+        f"已登记 {registered}，拒绝 {declined}，跳过 {skipped}，失败 {failed}。"
+    )
+    if skipped:
+        print(
+            "跳过项不会被猜测或强行导入；详情未解析的匹配 route "
+            "可返回单路由菜单单独刷新。"
+        )
+    return {
+        "registered": registered,
+        "declined": declined,
+        "skipped": skipped,
+        "failed": failed,
+    }
+
+
+def _scanned_catalog_route_status(result, pool, dedicated_routes):
+    if not isinstance(result, dict):
+        return "invalid_result"
+    if result.get("status") != "matched":
+        return result.get("status") or "unmatched"
+    model = result.get("model")
+    if not isinstance(model, dict) or not model.get("identity_verified"):
+        return "identity_unverified"
+    if model.get("detail_status") != "parsed":
+        return "detail_unparsed"
+
+    route_id = result.get("route_id")
+    if route_id in dedicated_routes:
+        route = dedicated_routes[route_id]
+        if model.get("model_kind") != route.get("route_id"):
+            return "kind_mismatch"
+        if (
+            route.get("route_id") == "embedding"
+            and model.get("output_dimension_max") is None
+        ):
+            return "embedding_dimension_unknown"
+        return "eligible"
+    if route_id not in pool or model.get("model_kind") != "generation":
+        return "kind_mismatch"
+    return "eligible"
+
+
+def _sync_public_model_catalog(
+    *,
+    dry_run=False,
+    include_all_model_details=False,
+):
+    from official_model_catalog import (
+        OfficialModelCatalogError,
+        refresh_catalog_routes,
+    )
+
+    try:
+        profile_path = default_profile_path()
+        pool = load_api_profile_routes(profile_path)
+        dedicated_routes = load_api_profile_dedicated_model_routes(
+            profile_path
+        )
+        selectable_routes = dict(pool)
+        selectable_routes.update(dedicated_routes)
+        route_descriptors = {
+            route_id: {
+                "request_model_id": route["model"],
+                "expected_kind": (
+                    dedicated_routes[route_id]["route_id"]
+                    if route_id in dedicated_routes
+                    else "generation"
+                ),
+            }
+            for route_id, route in selectable_routes.items()
+        }
+        if not route_descriptors:
+            print("API 池没有可扫描的 generation、Decision 或 Embedding route。")
+            return 1
+
+        refresh_path = profile_path
+        temporary_directory = None
+        if dry_run:
+            temporary_directory = tempfile.TemporaryDirectory(
+                prefix="translatorai-model-catalog-dry-run-"
+            )
+            refresh_path = Path(temporary_directory.name) / "api-pool.json"
+
+        try:
+            print(
+                "正在刷新固定第一方官方模型目录和"
+                + (
+                    "索引列出的全部模型详情；"
+                    if include_all_model_details
+                    else "已配置 route 的公开详情；"
+                )
+                + "请求不携带 API Key。"
+            )
+            refresh_options = {}
+            if include_all_model_details:
+                refresh_options["include_all_model_details"] = True
+            catalog = refresh_catalog_routes(
+                refresh_path,
+                route_descriptors,
+                **refresh_options,
+            )
+        finally:
+            if temporary_directory is not None:
+                temporary_directory.cleanup()
+    except KeyboardInterrupt:
+        print("官方公开目录同步已取消；未开始登记。")
+        return 130
+    except (OfficialModelCatalogError, OSError, ValueError) as exc:
+        print(
+            "官方公开目录同步失败；未登记模型资料，"
+            f"API profile 和凭据未修改（{type(exc).__name__}: {exc}）。"
+        )
+        return 1
+
+    route_matches = catalog.get("route_matches", [])
+    if include_all_model_details:
+        detail_status_counts = {}
+        for model in catalog.get("models", []):
+            status = model.get("detail_status", "unknown")
+            detail_status_counts[status] = detail_status_counts.get(status, 0) + 1
+        document_counts = {}
+        for document in catalog.get("documents", []):
+            kind = document.get("kind", "unknown")
+            document_counts[kind] = document_counts.get(kind, 0) + 1
+        status_summary = ", ".join(
+            f"{status} {count}"
+            for status, count in sorted(detail_status_counts.items())
+        ) or "无模型条目"
+        document_summary = ", ".join(
+            f"{kind} {count}"
+            for kind, count in sorted(document_counts.items())
+        )
+        print(
+            f"完整目录：{len(catalog.get('models', []))} 个模型，"
+            f"详情状态 {status_summary}；文档 {document_summary}。"
+        )
+    if dry_run:
+        eligible = 0
+        skipped = 0
+        print("公开目录匹配预览（未写入目录缓存或登记库）：")
+        for result in route_matches:
+            route_id = result.get("route_id", "unknown")
+            status = _scanned_catalog_route_status(
+                result,
+                pool,
+                dedicated_routes,
+            )
+            if status == "eligible":
+                model = result["model"]
+                print(
+                    f"  可登记 {route_id} | {result['request_model_id']} -> "
+                    f"{model['provider']}/{model['model_id']} "
+                    f"({model['model_kind']})"
+                )
+                eligible += 1
+            else:
+                print(
+                    f"  跳过 {route_id} | "
+                    f"{result.get('request_model_id', 'unknown')} | {status}"
+                )
+                skipped += 1
+        print(
+            f"预览结果：可登记 {eligible}，跳过 {skipped}；"
+            "临时目录已清理，API profile 和持久登记库未修改。"
+        )
+        return 0
+
+    result = _register_scanned_catalog_routes(
+        profile_path,
+        pool,
+        dedicated_routes,
+        route_matches,
+        confirm=False,
+    )
+    return 1 if result["failed"] else 0
+
+
 def _manage_model_capabilities(path, settings):
+    from official_model_catalog import (
+        OfficialModelCatalogError,
+        apply_catalog_entry,
+        catalog_missing_fields,
+        describe_match,
+        load_catalog_cache,
+        match_catalog_routes,
+        match_catalog_model,
+        refresh_catalog,
+        refresh_catalog_routes,
+    )
+    from public_model_binding_store import (
+        PublicModelBindingError,
+        load_public_model_bindings,
+        public_model_bindings_path,
+        remove_public_model_binding,
+        write_public_model_bindings,
+    )
+
     pool = settings[0]
-    slot = _select_api("为哪个已配置 API 登记模型能力？", pool)
+    dedicated_routes = settings[6] if len(settings) > 6 else {}
+    selectable_routes = dict(pool)
+    for route_key, route in dedicated_routes.items():
+        selectable_routes[route_key] = {
+            "base_url": route["base_url"],
+            "model": route["model"],
+            "protocol": route["protocol"],
+            "model_origin_class": route.get("model_origin_class", "unknown"),
+        }
+    route_options = _api_choice_options(selectable_routes)
+    route_options.append(
+        (
+            "__scan_public_model_catalog__",
+            "刷新并匹配全部已配置 route 的模型 ID",
+        )
+    )
+    slot = select_option(
+        "选择 route 登记模型资料，或先扫描整个 API 池：",
+        tuple(route_options),
+    )
+    if slot == "__scan_public_model_catalog__":
+        scan_action = select_option(
+            "全池扫描只访问固定厂商的官方公开 Markdown，不携带 API Key：",
+            (
+                ("refresh", "刷新官方索引和匹配模型详情"),
+                ("cache", "使用本机公开目录缓存"),
+                ("back", "返回"),
+            ),
+            default="refresh",
+        )
+        if scan_action == "back" or scan_action is None:
+            return
+        route_descriptors = {
+            route_id: {
+                "request_model_id": route["model"],
+                "expected_kind": (
+                    dedicated_routes[route_id]["route_id"]
+                    if route_id in dedicated_routes
+                    else "generation"
+                ),
+            }
+            for route_id, route in selectable_routes.items()
+        }
+        try:
+            if scan_action == "refresh":
+                catalog = refresh_catalog_routes(path, route_descriptors)
+            else:
+                catalog = load_catalog_cache(path)
+                if catalog is not None:
+                    catalog["route_matches"] = match_catalog_routes(
+                        route_descriptors, catalog["models"]
+                    )
+        except OfficialModelCatalogError as exc:
+            print(f"全池官方公开目录不可用（{exc}）。")
+            catalog = None
+            if scan_action == "refresh" and _ask(
+                "是否改用上次成功抓取的公开目录缓存？输入 yes："
+            ).lower() == "yes":
+                try:
+                    catalog = load_catalog_cache(path)
+                    if catalog is not None:
+                        catalog["route_matches"] = match_catalog_routes(
+                            route_descriptors, catalog["models"]
+                        )
+                except OfficialModelCatalogError as cache_error:
+                    print(f"本机公开目录缓存不可用（{cache_error}）。")
+        if catalog is None:
+            print("没有可用目录缓存；API profile 和登记文件未修改。")
+            return
+        print("API 池模型 ID 匹配结果（未验证第三方渠道的实际转发身份）：")
+        for result in catalog["route_matches"]:
+            model = result["model"]
+            if model is None:
+                print(
+                    f"  {result['route_id']} | {result['request_model_id']} | "
+                    f"{result['status']}"
+                )
+                continue
+            print(
+                f"  {result['route_id']} | {result['request_model_id']} | "
+                f"{result['status']} | "
+                f"{model['provider']}/{model['model_id']} | "
+                f"kind={model['model_kind']} | "
+                f"detail={model.get('detail_status', 'index only')}"
+            )
+        if any(
+            result["status"] == "matched"
+            and result["model"].get("detail_status") != "parsed"
+            for result in catalog["route_matches"]
+        ):
+            print(
+                "部分 route 尚无已解析详情页；可选中该 route 单独刷新，"
+                "详情未解析时不会导入。"
+            )
+        next_action = select_option(
+            "全池扫描已完成：",
+            (
+                ("all", "预览后一次确认，批量登记所有可核验匹配"),
+                ("one", "只选择一条 route 继续"),
+                ("back", "返回"),
+            ),
+            default="all",
+        )
+        if next_action == "all":
+            _register_scanned_catalog_routes(
+                path,
+                pool,
+                dedicated_routes,
+                catalog["route_matches"],
+            )
+            return
+        if next_action in (None, "back"):
+            return
+        slot = _select_api(
+            "选择一个 route 继续登记（每条 route 仍需单独确认）：",
+            selectable_routes,
+        )
+    if slot in dedicated_routes:
+        _manage_dedicated_public_model_binding(path, dedicated_routes[slot])
+        return
     if slot not in pool:
         return
     entry = pool[slot]
@@ -1924,6 +3124,7 @@ def _manage_model_capabilities(path, settings):
         provider_id,
         entry["model"],
         endpoint_sha256,
+        entry.get("protocol", DEFAULT_GENERATION_PROTOCOL),
     )
     if existing is not None:
         print(
@@ -1933,45 +3134,225 @@ def _manage_model_capabilities(path, settings):
         print(
             f"Tokenizer 状态：{tokenizer_match_status(existing)}；"
             f"context={existing['context_window_tokens'] or 'unknown'}；"
+            f"max_input={existing.get('max_input_tokens') or 'unknown'}；"
             f"output={existing['max_output_tokens'] or 'unknown'}；"
-            f"来源类型={existing['source_kind']}。"
+            f"来源类型={existing['source_kind']}；"
+            f"reasoning={existing.get('reasoning', unknown_reasoning_capability())['status']}。"
         )
-        action = select_option(
-            "模型能力登记",
+        if "field_sources" in existing:
+            print(f"官方模型映射：{existing['official_model_id'] or 'unknown'}。")
+            for field, source in existing["field_sources"].items():
+                if source:
+                    print(f"{field} 来源：{source['reference']}（{source['checked_at']}）。")
+        if "field_coverage" in existing:
+            _print_catalog_field_coverage(
+                {"field_coverage": existing["field_coverage"]},
+                indent="  ",
+            )
+    options = [
+        ("refresh", "刷新官方公开资料并自动匹配"),
+        ("cache", "使用本机公开资料缓存"),
+        ("manual", "手动登记或更新能力"),
+    ]
+    if existing is not None:
+        options.extend(
             (
-                ("update", "登记或更新当前模型能力"),
                 ("remove", "移除当前模型能力登记"),
                 ("back", "返回上级菜单"),
-            ),
-            default="update",
+            )
         )
-        if action != "update":
-            if action == "remove" and _ask(
-                "仅移除该模型的非秘密能力登记，不改 API profile 或凭据。确认？输入 yes："
+    else:
+        options.append(("back", "返回上级菜单"))
+    action = select_option(
+        "模型能力登记（公开文档请求不携带 API Key）：",
+        tuple(options),
+        default="refresh",
+    )
+    if action in {"refresh", "cache"}:
+        try:
+            catalog = (
+                refresh_catalog(path, entry["model"])
+                if action == "refresh"
+                else load_catalog_cache(path)
+            )
+        except OfficialModelCatalogError as exc:
+            print(f"官方公开目录不可用（{exc}）。")
+            catalog = None
+            if action == "refresh" and _ask(
+                "是否改用上次成功抓取的公开目录缓存？输入 yes："
             ).lower() == "yes":
+                try:
+                    catalog = load_catalog_cache(path)
+                except OfficialModelCatalogError as cache_error:
+                    print(f"本机公开目录缓存不可用（{cache_error}）。")
+        if catalog is None:
+            print("没有可用的本机公开目录缓存；未更改模型能力登记。")
+            return
+        match_result = match_catalog_model(entry["model"], catalog["models"])
+        basis, match = describe_match(match_result, entry["model"])
+        if match is None:
+            print(
+                f"官方目录未找到与请求 ID {entry['model']} 精确对应的模型；"
+                "不会按名称或近似拼写猜测。"
+            )
+            print("可重新进入此菜单选择手动登记；当前 registry 未修改。")
+            return
+        model = match["model"]
+        print(
+            f"公开模型：{model['display_name']} ({model['provider']}/{model['model_id']})"
+        )
+        if model["description"]:
+            print(f"公开简介：{model['description']}")
+        print(f"匹配依据：{match['basis']}；请求 ID：{entry['model']}。")
+        print(f"官方来源：{model.get('source_document_url') or model['source_url']}")
+        print(f"目录缓存时间：{catalog['refreshed_at']}。")
+        print(
+            f"公开字段：context={model['context_window_tokens'] or 'unknown'}；"
+            f"max_input={model['max_input_tokens'] or 'unknown'}；"
+            f"max_output={model['max_output_tokens'] if model['max_output_tokens'] is not None else 'unknown'}；"
+            f"input={', '.join(model['input_modalities']) or 'unknown'}；"
+            f"output={', '.join(model['output_modalities']) or 'unknown'}；"
+            f"endpoints={', '.join(model['supported_endpoints']) or 'unknown'}；"
+            f"features={', '.join(model['supported_features']) or 'unknown'}。"
+        )
+        print(f"模型详情解析：{model.get('detail_status', 'index only')}。")
+        if model["model_kind"] == "embedding":
+            dimension = (
+                f"{model['output_dimension_min'] or 'unknown'}-"
+                f"{model['output_dimension_max'] or 'unknown'}"
+            )
+            print(f"模型类型：embedding；公开输出维度范围={dimension}。")
+        elif model["model_kind"] == "decision":
+            print("模型类型：decision；按专用 Decision API 使用。")
+        if model["max_output_tokens"] == 0:
+            print("该模型声明零输出 tokens；能力登记中的输出上限将保持 unknown。")
+        print(f"生命周期：{model['lifecycle']}；Tokenizer：unknown。")
+        missing = catalog_missing_fields(model)
+        print(f"缺失字段：{', '.join(missing) if missing else 'none'}。")
+        _print_catalog_field_coverage(model, indent="  ")
+        print(
+            "审查状态：等待本次操作确认。官方资料描述上游型号，"
+            "不证明渠道实际映射、可用性或费用。"
+        )
+        if not model["identity_verified"]:
+            print("官方页面尚未核实规范 API ID；本次不会登记。")
+            return
+        if model["model_kind"] != "generation":
+            print(
+                f"模型类型 {model['model_kind']} 与通用 generation route 不匹配；"
+                "不会写入 generation capability registry。"
+            )
+            return
+        if model.get("detail_status") != "parsed":
+            print("官方详情页未成功解析；本次不会登记。")
+            return
+        if _ask("导入以上已核验公开字段？输入 yes：").lower() != "yes":
+            print("未更改模型能力登记、API profile 或凭据。")
+            return
+        base_record = existing or {
+            "provider_id": provider_id,
+            "request_model_id": entry["model"],
+            "endpoint_sha256": endpoint_sha256,
+            "protocol": entry.get("protocol", DEFAULT_GENERATION_PROTOCOL),
+            "tokenizer_path": "",
+            "tokenizer_sha256": "",
+            "tokenizer_source_model_id": "",
+            "tokenizer_compatibility": "unknown",
+            "tokenizer_artifact_id": "",
+            "context_window_tokens": None,
+            "max_output_tokens": None,
+            "source_kind": "unknown",
+            "source_reference": "",
+            "source_checked_at": "",
+            "reasoning": unknown_reasoning_capability(),
+        }
+        record = _capability_record_v5(
+            apply_catalog_entry(base_record, model)
+        )
+        updated = [
+            saved
+            for saved in records
+            if saved is not existing
+        ]
+        updated.append(record)
+        save_registry(updated, registry_path)
+        print(
+            "已登记官方模型映射和逐字段来源；已存在的能力值未覆盖，"
+            "Tokenizer 保持 unknown。"
+        )
+        return
+    if action == "remove" and existing is not None:
+        if _ask(
+            "移除该模型的能力登记及对应公开资料，不改 API profile 或凭据。"
+            "确认？输入 yes："
+        ).lower() == "yes":
+            try:
+                binding_path = public_model_bindings_path(path)
+                public_records = load_public_model_bindings(binding_path)
+                binding_route = {
+                    "route_id": slot,
+                    "provider_id": provider_id,
+                    "base_url": entry["base_url"],
+                    "model": entry["model"],
+                    "protocol": entry.get(
+                        "protocol",
+                        DEFAULT_GENERATION_PROTOCOL,
+                    ),
+                }
+                updated_public, removed_public = remove_public_model_binding(
+                    public_records,
+                    binding_route,
+                )
+                if removed_public:
+                    write_public_model_bindings(binding_path, updated_public)
                 save_registry(
-                    [
-                        record
-                        for record in records
-                        if record is not existing
-                    ],
+                    [record for record in records if record is not existing],
                     registry_path,
                 )
-                print("模型能力登记已移除；API profile 和凭据未更改。")
-            return
+                detail = (
+                    "及对应公开资料"
+                    if removed_public
+                    else ""
+                )
+                print(
+                    f"模型能力登记{detail}已移除；"
+                    "API profile 和凭据未更改。"
+                )
+            except (OSError, ValueError, PublicModelBindingError) as exc:
+                print(
+                    f"模型登记未能完整移除（{exc}）；"
+                    "请重新检查当前 route 的两份登记文件。"
+                )
+        return
+    if action != "manual":
+        return
 
     print(
         "能力项来自配置者引用的资料，不由系统认证，也不会改变数据授权或请求路由。"
+    )
+    print(
+        "登记按当前 API、协议、模型和 endpoint 精确绑定；API 池已配置不代表 "
+        "tokenizer 或上下文限制已知。"
+    )
+    print(
+        "若要运行 /knowledge-plan，需填写与该请求模型匹配的 tokenizer.json、"
+        "context window、最大输出和资料来源；无法核实时请保留未知，不要按模型名猜测。"
+    )
+    print(
+        "手动登记只保存非秘密能力声明，不读取 Key、不请求配置的 API endpoint，"
+        "也不修改 API profile。"
     )
     if existing is None:
         existing = {
             "tokenizer_path": "",
             "tokenizer_sha256": "",
             "context_window_tokens": None,
+            "max_input_tokens": None,
             "max_output_tokens": None,
             "source_kind": "unknown",
             "source_reference": "",
             "source_checked_at": "",
+            "reasoning": unknown_reasoning_capability(),
         }
     tokenizer_label = (
         Path(existing["tokenizer_path"]).name
@@ -1991,10 +3372,60 @@ def _manage_model_capabilities(path, settings):
         tokenizer_path = existing["tokenizer_path"]
         tokenizer_sha256 = existing["tokenizer_sha256"]
 
+    tokenizer_source_model_id = existing.get("tokenizer_source_model_id", "")
+    tokenizer_compatibility = existing.get(
+        "tokenizer_compatibility",
+        "legacy_unverified" if existing["tokenizer_path"] else "unknown",
+    )
+    tokenizer_artifact_id = existing.get("tokenizer_artifact_id", "")
+    if not tokenizer_path:
+        tokenizer_source_model_id = ""
+        tokenizer_compatibility = "unknown"
+        tokenizer_artifact_id = ""
+    else:
+        displayed_compatibility = (
+            tokenizer_compatibility
+            if tokenizer_compatibility in {"exact", "approximate", "unknown"}
+            else "unknown"
+        )
+        compatibility_input = input(
+            "Tokenizer 关系（exact/approximate/unknown；近似必须显式 opt-in）"
+            f" [{displayed_compatibility}] > "
+        ).strip()
+        if compatibility_input:
+            if compatibility_input not in {"exact", "approximate", "unknown"}:
+                raise ValueError(
+                    "Tokenizer 关系必须是 exact、approximate 或 unknown。"
+                )
+            tokenizer_compatibility = compatibility_input
+        elif tokenizer_compatibility == "legacy_unverified":
+            tokenizer_compatibility = "unknown"
+        if tokenizer_compatibility in {"exact", "approximate"}:
+            tokenizer_source_input = input(
+                "Tokenizer 来源模型 ID"
+                f" [{tokenizer_source_model_id or entry['model']}] > "
+            ).strip()
+            tokenizer_source_model_id = (
+                tokenizer_source_input or tokenizer_source_model_id or entry["model"]
+            )
+            artifact_input = input(
+                "Tokenizer artifact ID/不可变 revision"
+                f" [{tokenizer_artifact_id}] > "
+            ).strip()
+            tokenizer_artifact_id = artifact_input or tokenizer_artifact_id
+        else:
+            tokenizer_source_model_id = ""
+            tokenizer_artifact_id = ""
+
     context_window_tokens = _optional_capability_limit(
         input,
         "Context window tokens",
         existing["context_window_tokens"],
+    )
+    max_input_tokens = _optional_capability_limit(
+        input,
+        "最大输入 tokens（不同于 context window）",
+        existing.get("max_input_tokens"),
     )
     max_output_tokens = _optional_capability_limit(
         input,
@@ -2027,6 +3458,15 @@ def _manage_model_capabilities(path, settings):
             f" [{existing['source_checked_at']}] > "
         ).strip() or existing["source_checked_at"]
 
+    reasoning = _collect_reasoning_capability(
+        entry.get("protocol", DEFAULT_GENERATION_PROTOCOL),
+        existing.get("reasoning"),
+        source_kind,
+    )
+    if reasoning is None:
+        print("未更改模型能力登记、API profile 或凭据。")
+        return
+
     record = {
         "provider_id": provider_id,
         "request_model_id": entry["model"],
@@ -2034,12 +3474,41 @@ def _manage_model_capabilities(path, settings):
         "protocol": entry.get("protocol", DEFAULT_GENERATION_PROTOCOL),
         "tokenizer_path": tokenizer_path,
         "tokenizer_sha256": tokenizer_sha256,
+        "tokenizer_source_model_id": tokenizer_source_model_id,
+        "tokenizer_compatibility": tokenizer_compatibility,
+        "tokenizer_artifact_id": tokenizer_artifact_id,
         "context_window_tokens": context_window_tokens,
+        "max_input_tokens": max_input_tokens,
         "max_output_tokens": max_output_tokens,
         "source_kind": source_kind,
         "source_reference": source_reference,
         "source_checked_at": source_checked_at,
+        "reasoning": reasoning,
     }
+    record["official_model_id"] = existing.get("official_model_id", "")
+    record["field_sources"] = dict(existing.get("field_sources", {}))
+    for field, changed in (
+        (
+            "tokenizer",
+            tokenizer_path != existing["tokenizer_path"]
+            or tokenizer_sha256 != existing["tokenizer_sha256"]
+            or tokenizer_source_model_id
+            != existing.get("tokenizer_source_model_id", "")
+            or tokenizer_compatibility
+            != existing.get("tokenizer_compatibility", "legacy_unverified")
+            or tokenizer_artifact_id
+            != existing.get("tokenizer_artifact_id", ""),
+        ),
+        ("context_window_tokens", context_window_tokens != existing["context_window_tokens"]),
+        ("max_input_tokens", max_input_tokens != existing.get("max_input_tokens")),
+        ("max_output_tokens", max_output_tokens != existing["max_output_tokens"]),
+    ):
+        if changed:
+            record["field_sources"][field] = (
+                {"kind": source_kind, "reference": source_reference, "checked_at": source_checked_at}
+                if source_kind != "unknown" else None
+            )
+    record = _capability_record_v5(record)
     updated_records = [
         saved
         for saved in records
@@ -2047,6 +3516,8 @@ def _manage_model_capabilities(path, settings):
             saved["provider_id"] == provider_id
             and saved["request_model_id"] == entry["model"]
             and saved["endpoint_sha256"] == endpoint_sha256
+            and saved["protocol"]
+            == entry.get("protocol", DEFAULT_GENERATION_PROTOCOL)
         )
     ]
     updated_records.append(record)
@@ -2063,8 +3534,16 @@ def _manage_model_capabilities(path, settings):
     )
     print(
         f"已保存 {provider_id}/{entry['model']} 的能力声明；"
-        f"tokenizer={tokenizer_label}，source={source_kind}。"
+        f"tokenizer={tokenizer_label}，"
+        f"tokenizer_relation={tokenizer_compatibility}，"
+        f"tokenizer_source_model={tokenizer_source_model_id or 'unknown'}，"
+        f"source={source_kind}。"
     )
+    if tokenizer_compatibility == "approximate":
+        print(
+            "Tokenizer 是跨型号近似映射；预算计划和抽取必须显式传入 "
+            "--allow-approximate-tokenizer。"
+        )
 
 
 def _manage_saved_profile(path, settings):
@@ -2081,6 +3560,7 @@ def _manage_saved_profile(path, settings):
         ("rotate", "轮换 API Key"),
         ("remove", "移除 API 并重绑职责"),
         ("clear", "清除整个 API 池及其引用凭据"),
+        ("reasoning", "配置职责推理意图"),
         ("cancel", "取消本次运行"),
     )
     actions = {
@@ -2090,6 +3570,7 @@ def _manage_saved_profile(path, settings):
         "models": _refresh_api_models,
         "test": _test_api_connection,
         "origin": _edit_saved_api_origin,
+        "reasoning": _manage_saved_reasoning_intents,
         "decision": _manage_saved_decision,
         "embedding": _manage_saved_embedding,
         "rotate": _rotate_saved_api_key,
@@ -2137,6 +3618,9 @@ def _main(argv=None):
     interactive_session = False
     line_mode = False
     manage_capabilities = False
+    sync_public_model_catalog = False
+    dry_run = False
+    include_all_model_details = False
     if args[:1] == ["--interactive"]:
         interactive_session = True
         args.pop(0)
@@ -2155,18 +3639,47 @@ def _main(argv=None):
         if args:
             print("模型能力管理模式不接受其他参数。")
             return 2
+    elif args[:1] == ["--sync-public-model-catalog"]:
+        sync_public_model_catalog = True
+        args.pop(0)
+        accepted_flags = {"--dry-run", "--all-model-details"}
+        if any(argument not in accepted_flags for argument in args) or any(
+            args.count(argument) > 1 for argument in accepted_flags
+        ):
+            print(
+                "--sync-public-model-catalog 只接受 --dry-run 和 "
+                "--all-model-details，且每个参数最多一次。"
+            )
+            return 2
+        dry_run = "--dry-run" in args
+        include_all_model_details = "--all-model-details" in args
+    elif "--dry-run" in args:
+        print("--dry-run 只能与 --sync-public-model-catalog 一起使用。")
+        return 2
+    elif "--all-model-details" in args:
+        print("--all-model-details 只能与 --sync-public-model-catalog 一起使用。")
+        return 2
     elif "--line-mode" in args:
         print("--line-mode 只能与 --interactive 或 --manage-capabilities 一起使用。")
         return 2
     os.environ.pop(_TEMP_API_SESSION_ENV, None)
+    if sync_public_model_catalog:
+        return _sync_public_model_catalog(
+            dry_run=dry_run,
+            include_all_model_details=include_all_model_details,
+        )
     if manage_capabilities:
         try:
             profile_path = default_profile_path()
             pool = load_api_profile_routes(profile_path)
-            safe_settings = (pool, {}, "", {}, {}, None)
+            dedicated_routes = load_api_profile_dedicated_model_routes(
+                profile_path
+            )
+            safe_settings = (pool, {}, "", {}, {}, None, dedicated_routes)
             print(
-                "模型能力登记只读取已校验的非秘密路由字段；"
-                "不读取系统凭据、不联网，也不修改 API profile。"
+                "模型资料登记只读取已校验的非秘密路由字段；"
+                "按需读取官方公开文档时不携带 API Key；"
+                "不读取系统凭据，也不修改 API profile。"
             )
             _manage_model_capabilities(profile_path, safe_settings)
             return 0
@@ -2248,6 +3761,7 @@ def _main(argv=None):
             "用法：configure_api_pool.py "
             "[--interactive [--line-mode] | --clear-all | --clear-api <标识> | "
             "--manage-capabilities [--line-mode] | "
+            "--sync-public-model-catalog [--all-model-details] [--dry-run] | "
             "--knowledge | --rebuild-tm-embeddings] -- <入口参数>"
         )
         print("--clear-all 清除向导保存的 API 池及其引用凭据。")
@@ -2255,6 +3769,11 @@ def _main(argv=None):
         print(
             "--manage-capabilities 管理非秘密模型能力声明，不读取 API 凭据；"
             "可追加 --line-mode 强制编号交互。"
+        )
+        print(
+            "--sync-public-model-catalog 刷新固定官方来源，并自动登记精确匹配的模型；"
+            "追加 --all-model-details 抓取索引列出的全部模型详情；"
+            "追加 --dry-run 仅联网预览，不写入持久目录或登记库。"
         )
         print("默认启动 Kakuyomu 翻译编排；--knowledge 启动知识候选抽取。")
         print("--rebuild-tm-embeddings 创建经来源核验的 TM 候选，不改写现有 TM。")
@@ -2392,7 +3911,9 @@ def _main(argv=None):
                     *settings[:5],
                     validate_provider_base_url,
                     embedding=settings[5],
+                    reasoning_intents={},
                     path=profile_path,
+                    profile_version=CURRENT_PROFILE_VERSION,
                 )
                 using_saved_profile = True
                 print("已保存配置和系统凭据；服务可用性尚未验证。")
@@ -2436,10 +3957,26 @@ def _main(argv=None):
                 allow_insecure_http_slots=allowed_http_slots,
                 allow_insecure_http_embedding=allowed_http_embedding,
             )
+        activation_options = {}
+        if using_saved_profile and profile_path:
+            activation_options["reasoning_intents"] = (
+                get_profile_reasoning_intents(path=profile_path)
+            )
+            activation_options["credential_profile_path"] = profile_path
+            activation_options["credential_profile_sha256"] = (
+                get_profile_digest(path=profile_path)
+            )
         if decision is None:
-            activate(*settings)
+            activate(
+                *settings,
+                **activation_options,
+            )
         else:
-            activate(*settings, decision=decision)
+            activate(
+                *settings,
+                decision=decision,
+                **activation_options,
+            )
         if not args:
             print("未提供工作流参数；本次运行未调用 Provider。")
             print("请使用 python scripts/configure_api_pool.py -- <工作流参数> 启动。")

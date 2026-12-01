@@ -266,9 +266,11 @@ class BookBundleTests(unittest.TestCase):
                 source_sha256=episode["source_sha256"],
                 raw_source_sha256=episode["raw_source_sha256"],
                 source_edition_sha256=episode["source_edition_sha256"],
-                source_version_id=episode["source_version_id"],
+                source_version_id=episode["source_edition_version_id"],
                 chapter_position=episode["position"],
                 tm_key=episode["episode_id"],
+                normalized_source_version_id=episode["source_version_id"],
+                raw_source_version_id=episode["raw_source_version_id"],
             )
             for source_input_file, episode in verified[
                 "episodes_by_source_input_file"

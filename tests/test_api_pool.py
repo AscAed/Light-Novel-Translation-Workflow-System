@@ -38,6 +38,7 @@ from scripts.configure_api_pool import (
     _collect_model_origin,
     _unknown_model_origin,
     _display_protocol_endpoints,
+    _print_gemini_probe_result,
     _configure_decision,
     _configure_embedding,
     _manage_saved_decision,
@@ -2456,6 +2457,72 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, "ok")
         self.assertEqual(client.chat.completions.create.await_args.kwargs["model"], "vendor-model")
 
+    async def test_reasoning_effort_is_forwarded_with_each_protocol_contract(self):
+        protocol_fields = {
+            "openai-compatible-chat": ("extra_body", {"reasoning_effort": "high"}),
+            "openai-responses": ("native_reasoning_effort", "high"),
+            "anthropic-messages": ("native_reasoning_effort", "high"),
+            "google-interactions": ("native_reasoning_effort", "high"),
+        }
+        for protocol, (option, expected) in protocol_fields.items():
+            with self.subTest(protocol=protocol):
+                pool = {
+                    "main": {
+                        "base_url": "https://provider.test/v1",
+                        "model": "synthetic-model",
+                        "protocol": protocol,
+                    "model_origin_class": "overseas",
+                    "model_producer": "Synthetic provider",
+                    "model_origin_evidence": "synthetic test fixture",
+                    "model_origin_verified_at": "2026-11-28",
+                    }
+                }
+                response = MagicMock()
+                response.choices[0].finish_reason = "stop"
+                response.choices[0].message.content = "synthetic response"
+                client = MagicMock()
+                client.chat.completions.create = AsyncMock(
+                    return_value=response
+                )
+                with (
+                    patch.dict(
+                        os.environ,
+                        {POOL_ENV: json.dumps(pool)},
+                        clear=True,
+                    ),
+                    patch.object(
+                        Config,
+                        "PROVIDER_DATA_POLICY",
+                        {"pool-main": frozenset({"source_text"})},
+                    ),
+                    patch("pipeline.get_api_key", return_value="synthetic-key"),
+                    patch(
+                        "pipeline.get_openai_client",
+                        return_value=client,
+                    ),
+                    patch(
+                        "api_pool_runtime.build_runtime_reasoning_request_options",
+                        return_value={option: expected},
+                    ) as build_reasoning_options,
+                ):
+                    result = await UnifiedAgent(
+                        "pool:main",
+                        "instruction",
+                        data_categories=["source_text"],
+                        reasoning_role="INITIAL_MODEL",
+                    )._call_primary("synthetic prompt", "synthetic system")
+
+                self.assertEqual(result, "synthetic response")
+                request = client.chat.completions.create.await_args.kwargs
+                self.assertEqual(request[option], expected)
+                build_reasoning_options.assert_called_once_with(
+                    role="INITIAL_MODEL",
+                    provider_id="pool-main",
+                    request_model="synthetic-model",
+                    endpoint="https://provider.test/v1",
+                    protocol=protocol,
+                )
+
     def test_fallback_requires_its_own_authorization(self):
         pool = {
             "primary": {"base_url": "https://primary.test/v1", "model": "p"},
@@ -2662,6 +2729,7 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
                     *settings[:5],
                     validate_provider_base_url,
                     embedding=settings[5],
+                    reasoning_intents={},
                     path=path,
                 )
                 profile = json.loads(path.read_text(encoding="utf-8"))
@@ -3875,7 +3943,7 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
                     settings = _remove_saved_api(path, settings)
 
                 profile = json.loads(path.read_text(encoding="utf-8"))
-                self.assertEqual(profile["version"], CURRENT_PROFILE_VERSION)
+                self.assertEqual(profile["version"], 14)
                 self.assertEqual(set(profile["pool"]), {"main", "backup"})
                 self.assertEqual(
                     profile["assignments"]["INITIAL_MODEL"],
@@ -4517,7 +4585,7 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
                     path=path,
                 )
                 profile = json.loads(path.read_text(encoding="utf-8"))
-                self.assertEqual(profile["version"], CURRENT_PROFILE_VERSION)
+                self.assertEqual(profile["version"], 14)
                 self.assertNotIn("synthetic-decision-key", path.read_text(encoding="utf-8"))
                 first_ref = profile["decision"]["credential_ref"]
                 self.assertEqual(
@@ -4536,7 +4604,7 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
                 )
                 profile = json.loads(path.read_text(encoding="utf-8"))
                 second_ref = profile["decision"]["credential_ref"]
-                self.assertEqual(profile["version"], CURRENT_PROFILE_VERSION)
+                self.assertEqual(profile["version"], 14)
                 self.assertNotEqual(first_ref, second_ref)
                 self.assertNotIn(first_ref, vault)
                 self.assertEqual(
@@ -4555,7 +4623,7 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
                     path=path,
                 )
                 profile = json.loads(path.read_text(encoding="utf-8"))
-                self.assertEqual(profile["version"], CURRENT_PROFILE_VERSION)
+                self.assertEqual(profile["version"], 14)
                 self.assertIsNone(profile["decision"])
                 self.assertNotIn(second_ref, vault)
                 self.assertIsNone(
@@ -4616,7 +4684,7 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
                     updated = _manage_saved_decision(path, settings)
 
                 profile = json.loads(path.read_text(encoding="utf-8"))
-                self.assertEqual(profile["version"], CURRENT_PROFILE_VERSION)
+                self.assertEqual(profile["version"], 14)
                 self.assertEqual(
                     load_decision_binding(validate_provider_base_url, path=path)[
                         "api_key"
@@ -4635,7 +4703,7 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
                     _manage_saved_decision(path, updated)
 
                 profile = json.loads(path.read_text(encoding="utf-8"))
-                self.assertEqual(profile["version"], CURRENT_PROFILE_VERSION)
+                self.assertEqual(profile["version"], 14)
                 self.assertIsNone(profile["decision"])
                 self.assertNotIn(decision_ref, vault)
 
@@ -4673,6 +4741,9 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
                         response_model="gemini-decision-1",
                         latency_ms=1,
                         vector_dimensions=None,
+                        prompt_tokens=42,
+                        cached_input_tokens=9,
+                        capabilities=("noul", "choice", "score"),
                     ),
                 ) as probe,
                 patch("sys.stdout", new=output),
@@ -4694,6 +4765,60 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(path.read_bytes(), original)
             self.assertNotIn("synthetic-decision-key", output.getvalue())
+            self.assertIn(
+                "SDK 报告输入 tokens：42（不是费用金额）",
+                output.getvalue(),
+            )
+            self.assertIn(
+                "SDK 可选 cached-token 字段（未列入公开契约）：9（兼容性遥测，不表示缓存能力或费用金额）",
+                output.getvalue(),
+            )
+            self.assertIn(
+                "已验证响应类型：noul, choice, score",
+                output.getvalue(),
+            )
+
+    def test_gemini_decision_probe_summary_labels_missing_tokens_and_cost(self):
+        output = io.StringIO()
+        result = SimpleNamespace(
+            response_model="gemini-decision-1",
+            latency_ms=1,
+            prompt_tokens=None,
+            completion_tokens=None,
+            vector_dimensions=None,
+            cached_input_tokens=None,
+            capabilities=("noul", "choice", "score"),
+        )
+
+        with patch("sys.stdout", new=output):
+            _print_gemini_probe_result("Decision 1", result)
+
+        self.assertIn(
+            "SDK 报告输入 tokens：未返回（不是费用金额）",
+            output.getvalue(),
+        )
+        self.assertIn(
+            "SDK 可选 cached-token 字段（未列入公开契约）：未返回（兼容性遥测，不表示缓存能力或费用金额）",
+            output.getvalue(),
+        )
+
+    def test_gemini_embedding_probe_summary_labels_preflight_tokens(self):
+        output = io.StringIO()
+        result = SimpleNamespace(
+            response_model="gemini-embedding-2",
+            latency_ms=1,
+            prompt_tokens=None,
+            completion_tokens=None,
+            vector_dimensions=768,
+        )
+
+        with patch("sys.stdout", new=output):
+            _print_gemini_probe_result("Embedding 2", result)
+
+        self.assertIn(
+            "countTokens 预检输入 tokens：未返回（不是费用金额）",
+            output.getvalue(),
+        )
 
     def test_declining_saved_decision_probe_does_not_load_credentials(self):
         settings = self._saved_api_assignment_settings()
@@ -4904,7 +5029,7 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
                     updated = _manage_saved_embedding(path, loaded)
 
                 profile = json.loads(path.read_text(encoding="utf-8"))
-                self.assertEqual(profile["version"], CURRENT_PROFILE_VERSION)
+                self.assertEqual(profile["version"], 14)
                 self.assertEqual(
                     load_embedding_binding(
                         validate_provider_base_url,
@@ -4933,7 +5058,7 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
                     disabled = _manage_saved_embedding(path, updated)
 
                 profile = json.loads(path.read_text(encoding="utf-8"))
-                self.assertEqual(profile["version"], CURRENT_PROFILE_VERSION)
+                self.assertEqual(profile["version"], 14)
                 self.assertIsNone(profile["embedding"])
                 self.assertNotIn(embedding_ref, vault)
                 self.assertIsNone(
@@ -4987,6 +5112,7 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
                         response_model="gemini-embedding-2",
                         latency_ms=1,
                         vector_dimensions=768,
+                        prompt_tokens=8,
                     ),
                 ) as probe,
                 patch("sys.stdout", new=output),
@@ -5009,6 +5135,10 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(path.read_bytes(), original)
             self.assertNotIn("synthetic-embedding-key", output.getvalue())
+            self.assertIn(
+                "countTokens 预检输入 tokens：8（不是费用金额）",
+                output.getvalue(),
+            )
 
     def test_declining_saved_gemini_embedding_probe_does_not_load_credentials(self):
         settings = self._saved_api_assignment_settings()
@@ -5071,6 +5201,8 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
                     response_model="gemini-decision-1",
                     latency_ms=1,
                     vector_dimensions=None,
+                    prompt_tokens=42,
+                    capabilities=("noul", "choice", "score"),
                 ),
                 "probe_args": (
                     "synthetic-decision-key",
@@ -5114,6 +5246,7 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
                     response_model="gemini-embedding-2",
                     latency_ms=1,
                     vector_dimensions=768,
+                    prompt_tokens=8,
                 ),
                 "probe_args": (
                     "synthetic-embedding-key",
@@ -5191,6 +5324,19 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
                     )
                     self.assertEqual(path.read_bytes(), original)
                     self.assertNotIn(case["secret"], output.getvalue())
+                    if case["action"] == "decision":
+                        self.assertIn(
+                            "Noul、Choice、Score",
+                            output.getvalue(),
+                        )
+                        self.assertIn(
+                            "已验证响应类型：noul, choice, score",
+                            output.getvalue(),
+                        )
+                        self.assertIn(
+                            "SDK 报告输入 tokens：42（不是费用金额）",
+                            output.getvalue(),
+                        )
 
     def test_declining_saved_embedding_disable_preserves_profile(self):
         settings = self._saved_api_assignment_settings()
@@ -5784,6 +5930,35 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(embedding["grants"], ["source_text"])
         get_key.assert_called_once()
 
+    def test_gemini_embedding_wizard_accepts_custom_output_dimensions(self):
+        with patch(
+            "builtins.input",
+            side_effect=[
+                "yes",
+                "1",
+                "gemini-embedding-2",
+                "paid",
+                "yes",
+                "4",
+                "1024",
+                "yes",
+                "yes",
+                "overseas",
+                "Synthetic Google",
+                "synthetic fixture",
+                "2026-11-25",
+            ],
+        ), patch(
+            "getpass.getpass",
+            return_value="synthetic-embedding-key",
+        ) as get_key:
+            embedding = _configure_embedding()
+
+        self.assertEqual(embedding["output_dimensionality"], 1024)
+        self.assertEqual(embedding["google_data_tier"], "paid")
+        self.assertEqual(embedding["grants"], ["source_text"])
+        get_key.assert_called_once()
+
     def test_gemini_embedding_dimension_requires_confirmation_before_key(self):
         with patch(
             "builtins.input",
@@ -5884,7 +6059,7 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
             "protocol": "google-genai",
             "model": "gemini-embedding-2",
             "google_data_tier": "paid",
-            "output_dimensionality": 1536,
+            "output_dimensionality": 1024,
             "grants": ["source_text"],
             "model_origin_class": "overseas",
             "model_producer": "Synthetic Google",
@@ -5920,9 +6095,9 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
                 )
 
         self.assertEqual(profile["version"], 9)
-        self.assertEqual(profile["embedding"]["output_dimensionality"], 1536)
-        self.assertEqual(loaded[5]["output_dimensionality"], 1536)
-        self.assertEqual(loaded_binding["output_dimensionality"], 1536)
+        self.assertEqual(profile["embedding"]["output_dimensionality"], 1024)
+        self.assertEqual(loaded[5]["output_dimensionality"], 1024)
+        self.assertEqual(loaded_binding["output_dimensionality"], 1024)
         self.assertEqual(loaded_binding["api_key"], "synthetic-embedding-key")
 
     def test_v10_rework_role_upgrade_preserves_google_bindings_and_legacy_routes(self):
@@ -6264,7 +6439,7 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
 
     def test_gemini_embedding_2_profile_rejects_invalid_dimensions_before_key_write(self):
         settings = self._saved_api_assignment_settings()
-        for dimensions in (True, 512, 3073, "768"):
+        for dimensions in (True, 127, 3073, "768"):
             with self.subTest(dimensions=dimensions):
                 embedding = {
                     "provider": "gemini",

@@ -193,7 +193,13 @@ def _decision_response() -> bytes:
             },
         }
     return json.dumps(
-        {"answers": answers, "usage": {"total_input_tokens": 61}}
+        {
+            "answers": answers,
+            "usage": {
+                "total_input_tokens": 61,
+                "total_cached_tokens": 17,
+            },
+        }
     ).encode("utf-8")
 
 
@@ -505,10 +511,22 @@ def _run_loopback_send(
                     "A synthetic API Key leaked into the configured profile."
                 )
 
-            result_path = output_directory / "tm-decision-gold-v5.json"
+            result_path = output_directory / "tm-decision-gold-v6.json"
             result_bytes = result_path.read_bytes()
             captured = json.loads(result_bytes.decode("utf-8"))
             record = captured["records"][0]
+            if captured.get("schema") != "translatorai.tm-decision-gold.v6":
+                raise AssertionError(
+                    "The TUI did not write the cached-usage v6 dataset."
+                )
+            expected_cached_tokens = None if resolve_unknown else 17
+            if (
+                record.get("provider_cached_input_tokens")
+                != expected_cached_tokens
+            ):
+                raise AssertionError(
+                    "The TUI did not preserve cached-token usage correctly."
+                )
             if resolve_unknown:
                 expected_result = (
                     record["decision_status"] == "request_error"

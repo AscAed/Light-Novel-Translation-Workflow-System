@@ -1,5 +1,421 @@
 # 模型与 API 配置方案
 
+本方案按文档顶部最新状态执行；较早日期条目保留其记录时点的证据，其“下一步”不覆盖顶部当前阶段判定。
+
+## 2026-11-30 Google SDK 与 Gemini 近邻资料已应用
+
+- `SDK 版本` 代理下查询官方 PyPI 得到 `google-genai 3.6.1` 为当前 latest；Windows 项目 venv 同为 `3.6.1`，`requirements.txt` 的 `>=3.2,<4` 已包含它，不需升级。本文中的 Google SDK 指 Python `google-genai` 客户端库。
+- `型号关系` Gemini 3.6 Flash 官方详情称其仍可用于生产，并指向 Gemini 3.8 Flash 为最新 Flash。3.7 Flash 模型卡明确写明其基于 3.6，因此 3.7 是最近的 lineage 参考；3.8 是较新的 Flash 对照。目录登记附加 3.7 的官方来源及其 `1M` context / `64K` output 参考说明，但不把这些数值当成 3.6 的运行限制。
+- `当前 API route` 用户确认 JYQF `gemini-3.6-flash` 映射至 Google `gemini-3.6-flash`；官方目录随后按精确 Google ID 匹配并登记。用户确认作为配置所有者声明记录，不声称已独立探测中转运行时路由。
+- `已应用字段` 3.6 route 的官方详情给出输入上限 `1,048,576`、输出上限 `65,536`；独立 model card 给出 context window up to 1M。字段来源分别保留。登记 text/image/video/audio/PDF 输入、text 输出、14 项能力状态、3 个消费选项、stable ID、latest update 与 model card。
+- `预算规则` 能力 registry 允许输入上限高于单独发布的 context 数值；两者不互相覆盖。知识批处理仍按 `min(context - output - safety, max_input - safety)` 选较小预算，并将该组合验证为 934,208 tokens。CLI 对超过 context 的输出限制继续显示冲突并不导入。
+- `Tokenizer lineage 边界` Gemini 3.6 官方 model card 称其基于 3.5；[google-genai v3.6.1 loader](https://github.com/googleapis/python-genai/blob/v3.6.1/google/genai/_local_tokenizer_loader.py)只把 3.5 Flash 映射到 `gemma4`，再指向 Hugging Face 仓库 `google/gemma-4-E4B-it`，没有 3.6/3.8 映射。模型 lineage 不证明 tokenizer 相同。按配置所有者随后选择，项目固定该仓库中的 tokenizer 文件并显式标为 approximate；文件不是 SDK 随包 artifact，不是 3.6 exact，也不解除 K5 strict gate。官方 token 文档描述的是远端 token-count API，不是本地 artifact。
+- `验证与限制` 当前 4 条 API routes 公开资料 dry-run 全匹配，正式同步登记 4、拒绝/跳过/失败为 0；该同步不访问 Provider，也不证明中转运行时能力、渠道价格、账户额度或翻译质量。知识 route 已登记 SDK 3.5 近似 tokenizer artifact/hash，但 strict K5 仍拒绝近似登记；默认能力读取返回 `API_DIAG_TOKENIZER_APPROXIMATE`，仅指定估算入口可 opt-in。详细证据见[近似应用记录](development.md#2026-11-30-gemini-35-sdk-tokenizer-近似应用)。
+
+## 2026-11-30 Gemini 3.5 SDK tokenizer 近似用于 3.6
+
+- `用户选择` 按用户要求，将 `google-genai 3.6.1` 的 `gemini-3.5-flash -> gemma4` loader 映射线索用于 `gemini-3.6-flash` 的预算估算。该关系明确登记为 `approximate`；不声称 3.5 与 3.6 tokenizer 等价，也不解除 exact tokenizer 验收标准。
+- `artifact` SDK loader 将 `gemma4` 指向 Hugging Face 仓库 `google/gemma-4-E4B-it`；项目从该仓库固定 `tokenizer.json` revision `4ecc2ba63bcac23ba4a767fc87025b1450f84c9c` 作为本地 artifact。它不是随 SDK 发布的文件。Windows 本地文件位于 `%LOCALAPPDATA%\TranslatorAI\model-artifacts\tokenizers\google\gemma-4-E4B-it\<revision>\tokenizer.json`；大小 `32,156,428` bytes，SHA-256 `91d9cf86906f78e197021fda88214d448e5c120665d0243a8e776e046986c6bc`。文件未加入 Git。
+- `当前 route 登记` 活动知识/校对 route 为 JYQF `gemini-3.6-flash`、`openai-compatible-chat`，绑定到 Google `gemini-3.6-flash` 是配置所有者确认，不是独立的中转运行时证明。对应本机非秘密 capability record 已记入 tokenizer 路径/hash、source model `gemini-3.5-flash`、`approximate` 状态及 pinned artifact ID；原 context/input/output 数值与其来源未变。`field_sources.tokenizer` 指向不可变 revision 文件。
+- `schema 与门禁` capability registry writer 升到 v5；v1-v4 可读取，保存迁移时旧 tokenizer 路径标为 `legacy_unverified`，不会默认升级为 exact。知识 capability 默认拒绝 approximate；只有 `/knowledge-plan` 与 `scripts/auto_extract_knowledge.py` 显式带 `--allow-approximate-tokenizer` 才可用于估算，并要求当前已登记的完整 route/capability identity。计划、token budget provenance 与审核 bundle 保留 source model、compatibility、artifact ID 和 opt-in 状态。
+- `本地验证` 确认固定文件 SHA/大小，项目 `tokenizers` loader 可加载；合成中文与日文短文本均稳定计为 2 tokens。活动 helper 默认返回 `API_DIAG_TOKENIZER_APPROXIMATE`，显式 opt-in 后回读 `approximate` 和该 route 原有 context `1,000,000`、max input `1,048,576`、max output `65,536`。
+- `仍未验收` 该 tokenizer 不是 Gemini 3.6 精确 artifact，估算可能偏差；默认 strict gate 仍关闭，真实 K5 计划/调用、Provider 行为和翻译质量未验证。reviewed 全书概要、术语表和 provenance 草稿也仍未生成。近似启用只适用于显式授权的本地预算估算路径，不代表 Google `countTokens` 授权或真实章节发送授权。证据与测试见[开发记录](development.md#2026-11-30-gemini-35-sdk-tokenizer-近似应用)。
+
+## 2026-11-30 K5 精确 tokenizer artifact 获取与验收方案
+
+- `状态` `计划`，仅针对 strict/exact 路径。现有 Google 官方页面、Gemini 3.6 model card 和 `google-genai 3.6.1` 本地 loader 没有提供明确绑定到 `gemini-3.6-flash` 的可下载 tokenizer artifact；上方明确标记的 SDK 3.5 artifact 只能走 approximate opt-in，不能登记为 exact，也不能满足 strict K5。
+- `2026-11-30 官方来源复查` 固定 tag [Google Gen AI SDK v3.6.1 tokenizer loader](https://github.com/googleapis/python-genai/blob/v3.6.1/google/genai/_local_tokenizer_loader.py) 将 `gemini-3.5-flash` 映射到 `gemma4`，其 `GEMMA_TOKENIZER_TO_MODEL_NAMES` 指向 `google/gemma-4-E4B-it`；同一映射表没有 `gemini-3.6-flash`。[Gemini 3.6 model card](https://deepmind.google/models/model-cards/gemini-3-6-flash/) 说明该型号基于 Gemini 3.5 Flash，但没有说明 tokenizer 相同，也没有发布 3.6 tokenizer artifact。此结论仅限本次检查的固定 SDK 源码、Google model card 与 Gemini token 文档，不宣称互联网中绝无未公开或其他形式的 artifact。
+- `模型生命周期风险` [Google Cloud Gemini 3.6 页面](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/gemini/3-6-flash)注明新建及不活跃项目自 2026-11-19 起被阻止使用，已有活跃项目计划于 2027-01-28 永久停止。是否影响 JYQF 上游尚未知；在为 3.6 投入精确 artifact 接入或启动真实试译前，先让 route 所有者确认可用期。未经用户决策不将 route 静默迁移到其他型号。
+- `远端计数证据` Google [token guide](https://ai.google.dev/gemini-api/docs/tokens) 说明 `count_tokens` 会用指定模型计数请求 input；[REST reference](https://ai.google.dev/api/tokens) 方法为 `POST /v1beta/models/{model}:countTokens`。这是 Google 服务端计数，不会给项目提供可下载本地文件。即使计数结果与本地 Gemma 4 在一组文本上相同，也只能作为样本对照，不能证明 tokenizer artifact 身份或全输入等价。
+- `身份冻结` 先从安全 route reader 与公开 binding 确认 provider、API route、request model ID、协议和 endpoint 指纹；只使用用户已确认的 JYQF 到 Google 模型映射作为配置所有者声明，不读 Key，也不把它写成独立中转探测结果。
+- `来源搜索` 只检查 Google 官方模型详情/model card、Google 官方 SDK 的固定 tag/commit、Google 控制的模型下载或源代码仓库。候选必须由发布方明确关联到精确模型 ID `gemini-3.6-flash`，并提供可取得的 tokenizer 文件；“基于 Gemini 3.5”、SDK 中 3.5 到 Gemma 4 的映射、3.7/3.8 的 lineage 或相同 token 上限都不满足身份条件。若搜索不到精确声明，记录检查日期与来源并停止，不猜文件名或替用近邻。
+- `受控获取` 只有候选通过身份检查后才下载；外网命令须在同一次 PowerShell 调用中设置仓库要求的 Clash 代理。优先使用 Google 提供的不可变 tag/commit 或校验和，保存原始来源 URL、revision、文件名、下载时间、文件字节数、许可和 SHA-256。Windows 本地副本放在用户数据目录下按 hash 分版本的普通文件位置，不提交 tokenizer 二进制，也不覆盖旧 artifact。
+- `本地验证` 用 `Get-FileHash -Algorithm SHA256` 独立计算，再由 `model_capability_store.tokenizer_metadata()` 和 `tokenizer_match_status()` 通过项目加载器复核；要求本地固定盘、无 symlink/junction、普通文件、大小/UTF-8/JSON 格式有效且 tokenizer 库可加载。registry 的 tokenizer path/hash 必须成对，`field_sources.tokenizer` 需指向该精确发布来源；hash 只证明文件字节一致，精确模型身份仍由发布方声明及不可变来源证明。
+- `路由验收` 逐项核对登记模型、实际 request model ID、API route、协议、endpoint 指纹及 context/input/output 限额一致；先用合成文本验证 tokenizer 计数稳定和边界分批，再运行只读 K5 strict preflight。strict 路径要求 tokenizer 状态为 `match`、compatibility 为 `exact` 且诊断为 `CAPABILITY_READY`；approximate 只在其显式选项下用于预算估算。
+- `失败与回退` 下载来源无法认证、映射未明确、文件不可解析、SHA 不匹配或 route 变化时，不写入/覆盖 exact capability；保留现有记录。不要把 3.5/Gemma 4、3.7 或 3.8 tokenizer 标为 3.6 exact。
+- `无 artifact 时的精确计数替代路径` Google `countTokens` 是远端服务端计数，不会产生本地 artifact/hash。当前知识 route 使用 JYQF 的 OpenAI-compatible-chat 协议；不能假定其 endpoint 实现 Google `countTokens`。改用 Google Developer API 会把待计数输入交给 Google，且不一定经过 JYQF 生成 endpoint。只有明确批准 Google 接收方、数据类别、用途和费用预算后，才另行设计远端计数器、审计记录和权限门禁。届时应作为独立 `remote_exact_count` 证据类型实现并做合成一致性验证，不能伪造本地 tokenizer path/hash；该远端替代路径未实现/获批前，strict/exact K5 保持阻断。3.5/Gemma 4 本地近似预算路径按下方后续用户选择记录单独启用，不满足 strict/exact。
+- `完成标准` 有可信发布方对精确模型 ID 的绑定、可复现的本地文件 SHA-256、生产加载器与 route strict preflight 均通过，且来源、revision、hash 和适用 route 已记录。仅有模型卡、近邻模型文件、PyPI SDK 版本或一组 token count 对照结果不算完成。
+
+## 2026-11-29 K5 公开输入上限接入
+
+- `已实现` 知识预算支持独立的公开 `max_input_tokens`；若 context 与最大输入均已验证，采用 `min(context - max_output - safety_margin, max_input - safety_margin)`。只有知识职责允许缺少 context；普通角色仍要求 context。登记 route 的 model/protocol/context/input/output 必须与活动请求一致。
+- `2026-11-29 当时 route 快照` 安全 helper 解析到知识 route `gemini-3.6-flash` / `openai-compatible-chat`，登记 `max_input_tokens=1,048,576`、`max_output_tokens=65,536`，当时 context、tokenizer path/hash 均缺失，能力 `source_kind=unknown`；strict helper 返回 `API_DIAG_TOKENIZER_UNKNOWN`。配置所有者确认 `jyqf.me` 的该 route 映射至 Google `gemini-3.6-flash`；此为 owner-confirmed 信息，尚非独立中转运行时证明，也不提供 tokenizer artifact/hash。2026-11-30 的 tokenizer 登记见本文顶部近似路径记录。
+- `SDK 版本` 2026-11-30 经 Clash 代理显式查询官方 PyPI (`https://pypi.org/simple`) 得到最新版本 `google-genai 3.6.1`，本地虚拟环境同为 `3.6.1`；`requirements.txt` 范围 `>=3.2,<4` 已包含该版本，无需升级。
+- `最近型号信息` Google 3.6 官方详情指向 Gemini 3.8 Flash 为最新 Flash；Google DeepMind 的 3.7 Flash model card 明确称 3.7 基于 3.6，因此 3.7 是最近的 lineage 参考，3.8 是更新型号对照。公开 binding 可显示 3.7 卡列出的 `1M` context / `64K` output，但标为参考资料；3.6 的运行限额、模态和能力仍只取 3.6 自身资料。SDK LocalTokenizer 的最近已登记候选是另一条证据，不用于推断型号 tokenizer。
+- `精确型号信息` 2026-11-30 实取的 3.6 和 3.8 官方详情均分别声明 `max_input_tokens=1,048,576`、`max_output_tokens=65,536`，抓取 SHA 与 11 月 29 日缓存一致。当前 3.6 route 数值继续绑定 3.6 自己的来源，不因 3.8 数值相同而改绑。
+- `目录解析改进` Google 详情 parser 将顶部型号状态、第一段说明、stable version/update/model card 及 capabilities/consumption badge 状态写入公开 binding。同步已完成；没有把“上一代”误标成已弃用，索引中的 active 状态继续有效。
+- `2026-11-29 当时的 tokenizer 结论` SDK 3.6.1 loader 的最近已登记 tokenizer 型号是 `gemini-3.5-flash -> gemma4`，但没有 3.6 或 3.8 映射；当时未将该 tokenizer 用于 route capability、知识预算或分批。2026-11-30 按用户选择登记后，仅用于显式 opt-in 的 approximate 本地预算估算；不得继承其为 Gemini 3.6 exact tokenizer，也不得继承 context 或模型能力。
+- `11-30 阶段验证快照` Google detail parser 与 public binding 定向回归 48 项通过；该阶段整仓单测 1,692 项通过、9 项 Windows 能力跳过；Google 3.6 实际详情经新 parser 验证 HTTP 200、精确限制和完整说明解析。当前 route dry-run 4/4 可登记，正式登记 4/4，拒绝/跳过/失败为 0；当时 E2E 正在重跑。其后验证以[当前工作树整仓复验](development.md#2026-11-30-当前工作树整仓复验)为准。
+- `公开计数接口` Google 官方 REST 文档说明 `POST /v1beta/models/{model}:countTokens` 会在 Google 服务端运行模型 tokenizer 并返回 input token count；它把待计数内容交给 Google 服务端，不是本地 tokenizer artifact。按配置所有者确认的映射，Google 计数模型身份与该 route 声明相符，但 Google 是独立数据接收方。未经明确的数据类别、用途和预算授权，不得把章节正文发送给该接口。参见[REST reference](https://ai.google.dev/api/tokens)与[guide](https://ai.google.dev/gemini-api/docs/tokens)。
+- `验证` 九个相关测试模块 337 项通过、1 项 Windows 能力跳过；源码与测试 `py_compile` 通过。验证记录见[开发与验证](development.md#2026-11-29-k5-公开输入上限接入)。
+- `剩余 strict/exact 门禁` 本地能力解析器允许读取 input-limit-only 规格用于预算规划，但 strict tokenizer 核验仍要求精确登记。优先取得适用于该精确 Google 模型、来源可信且 SHA-256 可复验的 tokenizer artifact；另一条路径是在确认 Google 接收方、允许计数的数据类别/用途与预算后，单独实现并验证远端计数。3.5/Gemma 4 approximate 仅用于明确选择的本地预算估算，不满足 strict/exact，也不授权外发项目文本；相近型号不得登记为精确 tokenizer。2026-11-30 的 parser 改进及目录 dry-run 状态见[开发记录](development.md#2026-11-30-google-sdk-最新版与-gemini-近邻资料)。
+
+## 2026-11-29 官方目录身份修正与当前 API 池登记
+
+- `阶段 1：目录候选与身份` `已实现` 八个固定第一方 provider 的索引当前列出 263 个候选；智谱详情 `Model Code` 字段另明确列出 2 个可调用 API ID，生成独立记录并共用详情 URL/time/SHA。示例 JSON 不扩展目录。Alibaba 详情缺少调用 ID 标签时，只有标题精确匹配索引 ID 且正文明确指定阿里云百炼供应商才核验通过；明确 ID 冲突继续拒绝。
+- `阶段 2：字段与价格绑定` `已验证` 共享智谱详情使用各自 API ID 作为显示名，因此价格表只按精确 API ID、显式 alias 或匹配规则关联；仅列出基础 Flash ID 的公开价格不会传播到 FlashX 变体。其它字段只在详情明示且 parser 支持时结构化，完整源文仍以 URL/time/SHA 保存。
+- `阶段 3：Windows 实际同步` `已验证` 经 Clash 代理 dry-run 后执行 `scripts/configure_api_pool.py --sync-public-model-catalog --all-model-details`。2026-11-29 当前正式缓存回读为 265 API ID、276 文档（8 index、258 detail、3 detail_unavailable、1 capability、6 pricing）；详情状态 260 parsed、2 unrecognized、3 unavailable。正式 CLI 退出码为 0；当前池 generation、Decision、Embedding 4 条 route 均登记，拒绝/跳过/失败均为 0。安全 loader 确认 4 条 binding 的 `saved_at` 均为 `2026-11-29T14:25:04+00:00` 且来源哈希均存在于 `2026-11-29T14:20:26+00:00` 缓存。统一入口 `/api-catalog-sync` 已提供这些既有 CLI 模式的预览/同步交互封装。
+- `阶段 4：回归与恢复` `已验证` 目录/store/UI 定向测试 88 项通过；整仓单测最近一次 1,689 项通过、9 项 Windows 能力跳过；API/TUI 增量 `tests.test_translator_cli` 为 143 项通过、1 项 Windows 能力跳过，keyboard TTY 假 runner smoke 通过。刷新/校验失败保留旧缓存，正式登记可用相同同步命令幂等重跑；不删除旧 v4 binding，也不修改 API profile 或凭据。正式 CLI 结果及最新缓存/binding 回读见[开发记录](development.md#2026-11-29-windows-统一入口官方模型目录同步)。
+- `风险与待办` 两个未识别详情分别为 Google Lyria 显式代码与索引 ID 冲突、智谱 GLM-5.4 尚无 API ID；另 3 个详情不可用。八家来源不代表全网穷尽，Tokenizer 和当前 route 的 source-only/unknown 高价值字段仍待核验。官方资料无法证明第三方 endpoint 的真实映射、账号价格、账单、可用性或质量。
+- `后续 strict/exact 验收` 保持严格 provider × model × field provenance；新增 API ID 只能来自官方索引或对应详情明确声明的调用字段，不能从示例或标题推测。优先寻找与实际知识 route 精确匹配、可验证 SHA-256 的 tokenizer artifact；在此之前 strict/exact K5 预检保持阻塞，approximate 本地预算预检按显式 opt-in 单独执行。
+
+## 2026-11-29 多厂商价格结构化与正式同步
+
+以下数据是智谱 grouped Model Code 修正前的快照；当前实施口径见本文顶部“官方目录身份修正与当前 API 池登记”。
+
+- `目标/范围` 在现有八家固定第一方来源、route 精确匹配和公开资料 binding v4 上，结构化模型专属价目；页面没有可精确绑定的价格行时保留原文并标为 `source-only` 或 `unknown`。公开目录不读取 API Key，也不访问已配置 Provider endpoint。
+- `阶段 1：价格来源和身份` `已实现` 复用 OpenAI、Google、Alibaba Model Studio、智谱既有解析器；新增 Anthropic 型号显示名/限定行、DeepSeek 索引纵向价格表、xAI 文本 API 分档表和 Mistral HTML 价格表。型号匹配只接受精确 ID、登记 alias、精确显示名或括号限定的同型号价格行；DeepSeek/xAI 价格来源是官方模型索引，Mistral 新增固定官方价格页。
+- `阶段 2：原文、结构化值与证据` `已实现` 仍以 `schedule + columns + rows` 保存官方表头和原始值；每条 `parsed` 价格 coverage 指向实际解析来源 SHA-256。币种、服务档、峰谷、缓存、模态、免费层与生效期不折算为统一账单价；格式/身份异常不生成结构值。
+- `阶段 3：fixture 与实时源验证` `已验证` 合成 fixture 覆盖 Anthropic 限定行与近似名称排除、DeepSeek 模型列/峰谷价且忽略同页 Search & Fetch/OCR 独立价目、xAI 长上下文档、Mistral HTML 型号表与近似名称排除。当前 DeepSeek 官方页实取后两条型号均解析，价格证据 hash 与该索引 hash 一致。
+- `阶段 4：全目录同步和当前 route 登记` `已验证` Windows PowerShell 在同一调用设置 Clash 代理后运行 `.\.venv\Scripts\python.exe scripts\configure_api_pool.py --sync-public-model-catalog --all-model-details`。最新快照为 263 模型、276 文档（8 index、258 detail、3 detail_unavailable、1 capability、6 pricing）；详情 225 parsed、35 unrecognized、3 unavailable。全部 4 条当前 route 精确匹配并自动登记，拒绝/跳过/失败均为 0。只写官方目录缓存与非秘密登记；API profile、凭据、职责和 grant 未改。
+- `价格覆盖快照` 八家解析结果为 OpenAI 54/108、Anthropic 4/4、Google 37/47、Alibaba 23/34、智谱 5/6、DeepSeek 2/2、xAI 7/7、Mistral 11/55。未命中的表格仍保留在官方原文快照；source-only/unknown 不是“官方不提供”。当前 4 条 route 的定价 coverage 均为 `parsed`，其 binding 引用的来源 URL/SHA 均存在于这 276 文档快照。
+- `阶段 5：回归验收` `已验证` `.venv\Scripts\python.exe -m unittest tests.test_official_model_catalog tests.test_public_model_binding_store tests.test_model_capability_ui -q`：65 项通过；相关 parser、store、CLI 和测试 `py_compile` 通过；`.venv\Scripts\python.exe scripts\run_unit_tests.py`：1,682 项通过、9 项 Windows 能力跳过。最终文档差异检查列于[最新开发记录](development.md#2026-11-29-多厂商公开价格结构化与自动登记)。
+- `剩余范围/风险` “全部公开信息”只能按已声明的八家来源、索引当前列出的详情、登记字段和抓取时间验收，不等于全网穷尽或所有页面字段均已结构化。当前池字段状态分别为 OpenAI generation `13/2/0/1`、Google generation `9/3/0/4`、Decision `10/2/0/4`、Embedding `12/2/0/5`（`parsed/source-only/not-published/unknown`）；tokenizer 仍为 unknown。官方资料不能证明第三方 endpoint 的真实上游映射、账户折扣、账单或可用性。
+- `回退与续办` 刷新在完整校验后才替换快照；抓取/校验失败保留旧缓存。binding v4 保留来源哈希及表格；不要降级覆盖或删除用户登记。下一步为 tokenizer artifact 和剩余 source-only 字段逐项补精确来源及 fixture，并只依据新的实际 route 扩展供应商。
+
+## 2026-11-29 阿里云与智谱公开价格结构化
+
+- `目标` 将当前八家固定第一方来源中有明确信息的 Qwen 与 GLM-5.3 价格页纳入逐模型公开资料登记；官方页面保留 URL、抓取时间和 SHA-256，模型记录只收录精确官方 ID 或该型号详情页已核验的别名行。
+- `已实现` Alibaba Model Studio 使用固定价格页，按 HTML 表头、明确价格列和精确首列 ID/已核验别名提取表格；重复页面表去重，保留区域、模式、输入 token 档和免费额度等原列和值。智谱按 Markdown 表格和确切型号名提取行，支持价格以数字给出、单位写在表头的格式。两种 parser 不换算汇率/账单，不把渠道价格当作实际 route 价格；异常结构回退到 source-only/unknown，原文仍保留。
+- `阶段 1：来源与页面边界` `已验证` 阿里价格页约 1.46 MiB，在现有单页 2 MiB 上限内；两个来源均为既有固定 HTTPS host，不新增域名放行或凭据请求。索引、详情和价目中的第三方同名/相似行不会自动成为阿里自有模型。
+- `阶段 2：解析与回归` `已验证` 合成 fixture 覆盖阿里多行 HTML 表、智谱本地化 Markdown 表、精确 ID/已知别名、相似未登记 ID 排除、表头单位及 malformed 行失败关闭；官方目录测试 32 项通过。
+- `阶段 3：真实刷新与自动登记` `已验证` 隔离实刷 Qwen `qwen3.8-max` 为 4 表/9 行、GLM-5.3 为 1 表/1 行，价格 coverage 均为 parsed 且来源 hash 存在。正式 `--all-model-details` 快照为 263 模型、275 文档（8 index、257 detail、4 unavailable、1 capability、5 pricing），详情 224 parsed/35 unrecognized/4 unavailable；当前池 4/4 登记，拒绝/跳过/失败 0，所有 binding 来源 URL/hash 均在快照。
+- `验收与回退` 定向 32 项、整仓 1,681 项（9 项 Windows 能力跳过）、相关 `py_compile` 和最终 `git diff --check` 通过。若网页结构变化，保留官方原文并停止输出结构化价格；继续用同一同步命令重试即可，不删除 v4 binding 或旧证据。
+- `限制与下一步` “全部公开信息”当前只能按八家固定来源、索引可枚举详情、当前 route 和 parser 已知字段核验，不等于全网穷尽。价格仍未覆盖 Anthropic、DeepSeek、xAI、Mistral 等其它表格；非 route 型号中未识别字段、Tokenizer 精确 artifact、第三方 endpoint 上游映射/账号 tier/真实账单仍未验证。后续先依据当前 route 与字段矩阵确定高价值来源，再逐家添加身份规则、fixture、provenance、失败回退。
+
+## 2026-11-29 Alibaba 与智谱官方来源扩展
+
+- `已实现` 固定第一方 adapter 扩展到八家：OpenAI、Anthropic、Google Gemini、Alibaba Model Studio、智谱 GLM、DeepSeek、xAI、Mistral。Alibaba 使用 Model Studio 文本生成目录，只接受 Qwen/Tongyi 自有模型详情链接，跳过该目录展示的其他厂商模型；详情页必须明确给出 `模型调用 ID` 才确认身份。智谱使用 `docs.bigmodel.cn/llms.txt` 静态目录；详情页须含唯一的请求 `model` ID 且与链接 slug 一致。没有显式 ID 的页面保持 unrecognized，例如目录中的 GLM-5.4 页面。
+- `已实现` Qwen 详情解析型号名、说明、快照/别名及唯一无冲突的上下文/输入/输出限制；思考与非思考模式数值冲突时保持 unknown。智谱详情解析上下文、最大输出、明确输入模态、官方协议名称、能力条目和 `reasoning_effort`；公开价目页随快照保存，尚未结构化为价目表。来源原文保留 URL、抓取时间和 SHA-256；逐字段状态仍区分 `parsed`、`source-only`、`not-published`、`unknown`。
+- `已验证` Windows 代理下的隔离实时刷新用官方 Qwen `qwen3.8-max` 与 GLM `glm-5.3` route 进行精确匹配：两者均 identity verified、detail parsed；Qwen context/output 为 1,000,000/131,072，GLM 为 1,000,000/128,000。GLM 的输入模态、三种协议、能力和 reasoning effort 已解析，价格为 source-only；Qwen 价格 coverage 当前 unknown。随后当前 API 池 `--sync-public-model-catalog --dry-run` 仍为 4 条可登记、0 条跳过，临时目录已清理且 profile/登记库未写入。
+- `阶段 1：来源边界与身份核验` `已验证` 新增 adapter 固定 HTTPS host；Alibaba 候选受限于第一方 Qwen/Tongyi 路径，智谱身份须由唯一 API `model` 样例验证。fixture 和真实页面均符合身份门槛；跨主机、歧义 ID、slug 与 API ID 不一致时不得登记。
+- `阶段 2：模型详情与字段覆盖` `部分实现` 实施已确认字段 parser、source hash 和逐字段 coverage；未明确的模式差异、缺失规格、Tokenizer 和第三方 endpoint 映射保持 unknown。验收：每个有结构值的字段可追溯官方 detail/pricing 来源；价格没有型号专属结构表时只能是 source-only/unknown。
+- `阶段 3：全目录刷新与 API 池登记` `已验证` 隔离真实 `--all-model-details` 刷新保存 274 份文档：8 index、259 detail、2 detail_unavailable、1 capability、4 pricing；263 个索引模型详情状态为 226 parsed、35 unrecognized、2 unavailable。整仓测试通过后，正式 `--sync-public-model-catalog --all-model-details` 再次刷新保存 8 index、258 detail、3 detail_unavailable、1 capability、4 pricing，共 274 文档；当前池 4/4 登记、拒绝/跳过/失败 0。缓存安全回读确认 263 模型，4 条 binding 的全部 source URL/hash 均存在于对应官方来源快照。
+- `验收` 全目录实刷必须受 320 文档/128 MiB/单页 2 MiB 限额约束；每条当前池 route 精确匹配或给出明确跳过原因；dry-run 不写持久快照/登记，正式同步可幂等重跑。身份未确认、详情不可用或不可解析的模型不登记。
+- `下一步` 按明确的 provider × 当前 route × 字段清单继续结构化高价值 source-only 字段；若实际新增 route 不在八家 adapter 中，先增加固定第一方索引、身份规则、详情 fixture 与失败回退。Tokenizer 必须继续绑定精确 artifact/hash，不从模型名推断。
+- `范围与风险` “全部公开信息”只能按明确定义的第一方来源、索引当前列出的模型、当前 API routes 和字段矩阵验收；八个 adapter 不代表穷尽所有主流厂商或互联网。最新持久快照有 35 个未识别详情及 3 个不可用详情；源页保留不等于字段已结构化。官方文档匹配不能证明 API 池 endpoint 的上游身份、账户权限、实际价格或可用性。自动正式同步只写公开目录和非秘密 registry，不访问 Provider endpoint 或凭据；局部 sidecar 写入可通过同一同步命令重跑。
+
+## 2026-11-29 官方模型资料自动同步 CLI
+
+- `已实现` `scripts/configure_api_pool.py --sync-public-model-catalog` 读取经过校验的 API profile 非秘密 route 字段，从 OpenAI、Anthropic、Google Gemini、DeepSeek、xAI、Mistral 六家固定第一方 HTTPS 来源刷新索引、当前匹配 route 的详情和适用资料，按精确官方 ID、明确 alias 或受限厂商命名空间匹配。默认模式保持较快，只抓已配置 route 的详情；`--all-model-details` 显式抓取六份索引枚举出的全部唯一详情 URL。
+- `已实现` 全目录模式以最多 3 个并发请求、每批最多 12 页抓取；每批均校验最多 256 份文档、总缓存 128 MiB、单页 2 MiB。重复详情 URL 去重；DeepSeek 与索引同页的条目不重复抓取。HTTP 404/410 和详情页被拒绝的跨主机跳转会写成带原始获准 URL、抓取时间及状态内容哈希的 `detail_unavailable` 元数据记录并继续；跳转目标不会被请求。详情未解析或不可用时禁止自动登记该模型。索引、价格页、普通 route 刷新的越域跳转，以及其它请求、大小或缓存错误仍会中止写入并保留旧快照。
+- `已实现` 自动登记复用现有能力与 public binding store，按 API 标识、协议、请求模型 ID 和 endpoint 指纹绑定；保留已有非空能力值与 tokenizer，写入官方 ID、字段来源和快照哈希。命令不请求用户确认，因为显式调用命令即是登记意图；它不读 Credential Manager/Key，不访问已配置 Provider endpoint，也不修改 API profile、职责、grant 或凭据。
+- `已实现` `--dry-run` 与 `--all-model-details` 可组合且次序不限；刷新和匹配写入系统临时目录，退出清理，只报告目录覆盖、可登记项和跳过原因，不写持久缓存或登记库。默认正式同步刷新成功后保存 profile 相邻快照，再自动登记当前池里符合条件的 route。快速 route-only 刷新会保留仍列于最新索引中的其它模型详情、能力页和未重新刷新的定价页；不再列出的模型资料会随新快照移除。多个 sidecar 分别原子写入但不构成跨文件事务；局部失败可幂等重跑补齐。
+- `已验证` 2026-11-29 Windows 代理下通过 `refresh_catalog_routes(..., include_all_model_details=True)` 完成六家索引的真实全目录刷新：缓存有 6 index、220 detail、1 detail_unavailable、1 capability、3 pricing，共 231 份文档；索引有 223 个模型（OpenAI 108、Anthropic 4、Google 47、DeepSeek 2、xAI 7、Mistral 55），详情状态 218 parsed、4 unrecognized、1 unavailable。之后 CLI 真实全目录 dry-run 成功，4 条配置 route 均可登记且未写持久目录或登记库。
+- `已验证` 随后正式执行 `--sync-public-model-catalog --all-model-details`，成功刷新并自动登记当前 API 池 4/4，拒绝、跳过和失败均为 0。最新快照含 6 index、219 detail、2 detail_unavailable、1 capability、3 pricing，共 231 文档；223 模型状态为 217 parsed、4 unrecognized、2 unavailable。两条不可用详情分别为 HTTP 404 与被安全策略阻止的跨主机跳转。安全 loader 复核 2 条 generation capability、4 条 public binding，四条绑定的全部来源 hash 均存在于当前缓存。流程未读取凭据或请求 Provider endpoint，也未修改 API profile、职责或 grant。
+- `已验证` 随后针对 Google 当前缓存页补充精确身份兜底：缺少 `Model code` 标签时，只有目录 ID、详情 URL slug、带相同 ID 的 H2 和页面内代码一致才解析。3 个 Deep Research/Antigravity 页面由此通过；Lyria 显式 `Model code` 与目录 ID 冲突，继续拒绝自动匹配。原始快照未改写，重载后 223 个模型状态为 220 parsed、1 unrecognized、2 unavailable。
+- `已验证` `.venv\Scripts\python.exe -m py_compile official_model_catalog.py scripts\configure_api_pool.py tests\test_official_model_catalog.py tests\test_model_capability_ui.py` 通过；`.venv\Scripts\python.exe -m unittest tests.test_official_model_catalog tests.test_model_capability_ui -q`：47 项通过；`.venv\Scripts\python.exe scripts\run_unit_tests.py`：1,678 项运行、9 项 Windows 能力跳过、0 失败（164.669 秒）。Windows TTY/loopback 四协议 smoke 均通过；Gemini Decision/Embedding 专项 smoke 已于本续接前通过。
+- `范围` 全目录表示六家第一方索引当前可枚举的模型详情页，不等于全网所有主流厂商或页面所有字段已结构化。完整详情按 URL、时间和 SHA-256 保留；1 个 Google 详情因身份冲突保持未识别，2 个详情不可用并明确留痕。字段状态仍由当前 parser 支持集合决定；其它厂商、索引未列出内容、tokenizer artifact 及 source-only/unknown 项仍未完成。官方上游资料不认证中转 endpoint 的真实模型身份、能力、计费或可用性。
+- `Windows 用法` 预览和同步都在同一次 PowerShell 调用内配置代理：
+
+```powershell
+$env:http_proxy = "http://127.0.0.1:7897"
+$env:https_proxy = "http://127.0.0.1:7897"
+$env:all_proxy = "socks5://127.0.0.1:7897"
+.\.venv\Scripts\python.exe scripts\configure_api_pool.py --sync-public-model-catalog --dry-run
+.\.venv\Scripts\python.exe scripts\configure_api_pool.py --sync-public-model-catalog
+.\.venv\Scripts\python.exe scripts\configure_api_pool.py --sync-public-model-catalog --all-model-details --dry-run
+.\.venv\Scripts\python.exe scripts\configure_api_pool.py --sync-public-model-catalog --all-model-details
+```
+
+- `回退` 若需停止登记，使用 `--dry-run` 或继续通过 `/api-capabilities` 逐次确认；快照只替换于完整刷新和校验成功后。保留 v4 public binding、能力登记和官方原文快照；刷新后登记失败可幂等重跑，不执行降级删除。
+
+## 2026-11-29 公开模型资料字段覆盖与实池登记
+
+- `已实现` `official_model_catalog.py` 为六个固定第一方来源保留索引、精确匹配详情及适用定价文档的 URL、抓取时间和 SHA-256。当前 API 池只抓取精确匹配的 route 详情，不抓取或结构化每家厂商的全部模型详情；API 池模型 ID 通过官方 ID、明确 alias 或受限确定形式自动匹配。用户可用 `/api-capabilities` 预览后确认，或显式运行一键同步命令自动登记。
+- `已实现` `public-model-bindings.json` registry v4 为 generation、Decision、Embedding route 保存逐字段覆盖状态 `parsed`、`source-only`、`not-published`、`unknown` 和结构化价目表。旧 v1/v2/v3 仍可读取；缺少价格的历史记录填入空表，并保留原覆盖证据。状态必须对应来源文档 SHA-256；解析值缺失不能被推断成官方未发布。
+- `已实现` 对 OpenAI 与 Google 当前池精确匹配模型增加价目表解析。OpenAI 保留 Standard/Batch/Flex/Fast、上下文档、缓存输入及缓存写入等原始列和值；Google 保留 Standard/Batch/Flex/Priority、Free/Paid 层、模态/工具项目与生效日期。数据按 `schedule + columns + rows` 保存单元格原文；不换算成渠道价格、不推算账单，也不把免费层表述为目标 API route 免费。
+- `已实现` Windows capability TUI 在单 route、批量预览和已有 binding 页面显示字段覆盖；批量确认前展示价目来源 URL、抓取时间、SHA-256 和最多 6 条价目行，完整表仍保存在 v4 binding。覆盖字段含身份/名称/说明/别名/类型/生命周期、token 限额、模态、端点/特性、Embedding 维度、定价、其它公开元数据及 tokenizer。
+- `已验证` Windows API 池安全读取到 2 条 generation、1 条 Decision、1 条 Embedding route。经 Clash 代理真实刷新固定来源后，2026-11-29T06:31:26+00:00 的本地快照包含 6 份索引、4 份详情、2 份定价文档；12/12 获取成功，四条 route 均精确匹配且 detail parsed。line-mode `/api-capabilities` 使用该缓存预览并一次确认：4 条全部登记，拒绝/跳过/失败为 0。安全 loader 复核 registry v4 四条记录均有 `pricing=parsed` 和一份对应来源哈希；价目表数量分别为 Terra 4、Gemini 3.6 Flash 4、Decision 1、Embedding 2。API profile、职责路由和凭据未改，未读取 Key/Credential Manager 或请求 Provider。
+- `已修正` 未解析字段的 `source-only` 证据仅从该模型详情页或专用能力页提取；厂商全局索引中其他型号的相同字段词不会再算作当前型号证据。现有登记的 `parsed/source-only/not-published/unknown` 数为 OpenAI generation `13/2/0/1`、Gemini generation `9/3/0/4`、Decision `10/2/0/4`、Embedding `12/2/0/5`。`gemini-3.6-flash` 文档给出 max input `1,048,576`、max output `65,536`，未单独声明 context window，因此 context 保持 unknown。
+- `已验证` 定向 `.venv\Scripts\python.exe -m unittest tests.test_official_model_catalog tests.test_public_model_binding_store tests.test_model_capability_ui -q`：53 项通过；`.venv\Scripts\python.exe scripts\run_unit_tests.py`：1,670 项运行、9 项 Windows 能力跳过、0 失败。fixture 覆盖 OpenAI 精确 ID/多档表、Google 各层级及未来生效日期、v1-v3 兼容迁移、来源哈希、矩阵校验和 TUI 预览。最终文档改动后的 `git diff --check` 另行复核。
+- `历史验证` v3 写入时的 62 项、整仓 1,666 项单测、7 项 mock E2E，以及字段隔离修正时的 72 项均是本次价格结构化之前的快照；本次未重跑 mock E2E。
+- `部分实现` 六家来源仍不是穷尽的主流厂商清单；覆盖矩阵只描述当前 parser 已知字段，不证明页面上没有更多属性。未直接核实到“不发布”的官方声明时不输出 `not-published`；tokenizer 需要独立且精确匹配的 artifact/hash，当前仍为 `unknown`。定价、全部 endpoint/特性及非当前 route 模型详情仍有 `source-only` 或 `unknown` 项。
+- `阶段目标` 当前 API 池的精确匹配、资料快照、覆盖状态展示、交互确认登记和显式 CLI 自动登记已完成。后续按实际新增/未匹配 route 与项目可验收的厂商集合补 adapter；逐项将高价值 `source-only` 字段结构化并增加官方页面 fixture、provenance 与兼容性测试。验收保持精确身份、字段可追溯、未知不推断、刷新失败保留旧缓存和重跑可续办；“全部公开信息”只对明确定义的厂商来源、route 集合及字段清单验收，不宣称穷尽互联网。
+- `风险与回退` binding v4 写入不改 API profile、路由、授权或凭据。generation capability registry 与 public binding 分别原子写入而不是跨文件事务；异常后复扫可补齐。若解析器或字段定义需要回退，保留 v4 文件及证据，只回退代码兼容层；不得删除或降级改写登记记录。
+
+## 2026-11-29 Mistral Embedding 能力字段与 binding 登记修复
+
+- `已实现` 只有 API route 精确匹配 Mistral `codestral-embed`（含官方 ID/alias）且类型为 Embedding 时，目录刷新才抓取固定第一方能力页 `https://docs.mistral.ai/inference/embeddings/code-embeddings`。能力页作为独立 `capability` 文档保存 URL、抓取时间和 SHA-256，并进入专用 public binding 来源列表；generation、Decision 和其它 Embedding route 不触发该请求。
+- `已实现` 从能力页只解析可确认的最大输出维度。公开 binding 允许最小维度未知、最大值已知，但仍要求最大值存在且范围有效；TUI 显示 `unknown-3072`，没有最大值时会跳过登记并说明原因。OpenAI-compatible 专用 Embedding binding 可使用非 Google 的精确匹配来源，Google GenAI route 仍要求 Google 上游。
+- `已验证` 代理下隔离刷新 Mistral `codestral-embed`：8 份文档（六份索引、一个详情、一个能力页），官方 ID 匹配、身份核验和详情解析成功；最大维度解析为 3072，最小值未知。能力页还同时写明默认 1536，并在示例中报告返回 1553；因同一来源内部不一致，默认/推荐值不结构化，原页仅以 URL/hash 保存。当前实际 API 池没有 Mistral route，本次未修改用户目录缓存、profile、registry、凭据或 Provider。
+- `已验证` 定向 `.venv\Scripts\python.exe -m unittest tests.test_official_model_catalog tests.test_public_model_binding_store tests.test_model_capability_ui -q`：47 项通过，覆盖来源身份失败关闭、部分维度持久化、非 Google OpenAI-compatible TUI 登记和凭据隔离。整仓及 Windows TTY 验收列于最新开发记录。
+- `回退与风险` 若固定官方页不可用或页面结构变化，显式刷新失败会保留旧缓存；旧缓存没有能力页时维度字段保持未知，不允许缺少最大值的 Embedding binding。若需撤销解析器，移除 Mistral capability page 配置与对应 parser/store/UI 逻辑即可；不需要修改 API profile。官方上游资料仍不证明第三方 endpoint 实际映射、可用性或计费。
+- `阶段边界` 本增量补齐一个 route 专属字段来源，不代表覆盖 Mistral 全部 Embedding 型号、全部公开属性或所有主流厂商。总体阶段、后续覆盖矩阵和验收边界见下方“官方目录来源扩展与当前池刷新”。
+
+## 2026-11-29 xAI Mistral 来源扩展与当前池刷新
+
+- `已实现` `official_model_catalog.py` 当前配置六个固定第一方来源：OpenAI、Anthropic、Google Gemini、DeepSeek、xAI、Mistral。请求模型 ID 只按官方 ID、明确 alias、受限 `models/{id}` 或来源对应的厂商命名空间匹配；不做模糊推测。xAI 使用官方 Markdown 索引；Mistral 使用官方 HTML 模型目录，解析器只从与详情 URL 对应的显式 `modelIds`/`aliases` 记录建立身份。
+- `已验证` 2026-11-29 通过项目代理进行隔离实时刷新：xAI `grok-4.7` generation、Mistral `mistral-large-4` generation、Mistral `codestral-embed` embedding 均精确匹配，详情状态 `parsed`、身份已核验。Mistral 当前索引含 82 个唯一模型详情路径；65 个路径存在身份记录，其中 55 个有可用显式模型 ID，27 个因记录缺失或 ID 为空而跳过。没有为这些页面猜造 ID。
+- `已验证` 对当前 Windows API 池使用安全非秘密 route reader 实时刷新：2 条 generation、2 条 Decision/Embedding，共 4 条全部精确匹配且详情解析成功。匹配来源计数为 OpenAI 1、Google 3；六份官方索引、四份 route 详情和两份适用的独立定价页共 12 份文档进入 profile 相邻公开目录缓存。缓存中 55 条 Mistral 显式 ID 记录均保留为 `index only`，因为当前池没有 Mistral route。
+- `已验证` 安全 store loader 与当前官方匹配结果交叉核对：2/2 generation capability、2/2 generation public binding、2/2 专用 binding 的官方身份均一致。本次只刷新公开目录缓存，没有修改 API profile、能力登记库、公开绑定库或凭据；没有读取 Key/Credential Manager，也没有向模型 Provider 发请求。
+- `部分实现` 全池一次最多扫描 64 条 route，快照最多 73 份文档和 32 MiB：六份索引、最多 64 份唯一匹配详情、最多三份独立定价页。Mistral 页面是 HTML，完整索引/详情原文保留 URL、时间和 SHA-256；当前结构化解析只覆盖显式身份、部分名称/简介、上下文及可由页面标题确认的模型类型。仅为精确匹配的 API 池模型抓详情，不遍历全部厂商的全部详情页。
+- `边界` 六家来源不是“所有主流厂商”的穷尽清单；当前池本轮只覆盖 OpenAI 与 Google 来源。Mistral 27 个无可用显式 ID 的页面不可匹配；字段表未覆盖的信息即使存在于原文也只是 `source-only`。价格、配额、端点和其它特性没有统一结构化，Tokenizer 仍须独立 artifact/hash 证据；官方 ID 不能验证第三方 endpoint 的实际转发、可用性或计费。
+- `下一阶段` 继续以已配置 route 的 unmatched 状态和经项目确认的厂商清单决定来源扩展；按 provider × model × field 标注 `parsed`、`source-only`、`not-published` 或 `unknown`，为每个新增字段补来源 hash、parser fixture 与兼容性验证。完成条件是所有当前 route 精确匹配且详情已解析或有明确失败原因，已知字段均可追溯，未知项不被推断；不得把有限第一方适配器描述成全网穷尽。
+
+## 2026-11-29 xAI 官方来源扩展
+
+- `已实现` `official_model_catalog.py` 增加固定第一方 HTTPS 主机 `docs.x.ai` 和公开 Markdown 模型目录。只解析 `Text API Pricing` 表中的文本生成模型 ID/context；按精确模型 ID构造详情页，再要求详情中的 `Model name` 与目录 ID 或明确 alias 一致，才标记身份已核验。多价格档同一模型合并为一条 ID；context 跨档冲突、目录列变化和详情身份不符均失败关闭。图片/视频/语音价格表不会误登记为文本生成模型。
+- `已实现` xAI 详情可解析明确列出的 display name、description、aliases、context window、输入/输出模态、Batch API 状态、capabilities 和 lifecycle；完整目录/详情 Markdown 仍以 URL、抓取时间和 SHA-256 保存在目录快照中。复杂分层价格保留原文，不压成单价。命名空间匹配限定为来源对应前缀，`xai/<id>` 不会仅因后缀相同而匹配其他厂商。
+- `已验证` 通过项目代理以无认证 GET 抓取 xAI 模型目录与 `grok-4.7` 详情；另检查 4 个文本模型详情路径均返回 HTTP 200。项目目录刷新器对合成 route `xai/grok-4.7` 完成全 provider 索引刷新、详情解析、精确匹配及隔离缓存写入：5 份索引、1 份详情，索引和详情各有 SHA-256。profile、API Key、Credential Manager 与 Provider 请求均未触碰。
+- `历史观察已更正` 此前只检查 Mistral `/models.md`，未发现模型 ID；后续核对第一方 `/models` HTML 后，已实现 HTML 索引与显式 ID 解析，当前覆盖及限制见本文顶部“xAI、Mistral 来源扩展与当前池刷新”。
+
+## 2026-11-29 全池登记与字段覆盖
+
+- `历史快照` 本节记录逐字段覆盖状态写入 public binding v3 之前的 registry v2 与测试结果；当前实施和覆盖计数见本文顶部“公开模型资料字段覆盖与实池登记”。
+- `已实现` Windows `/api-capabilities` 全池扫描先筛出唯一匹配、官方身份已核验、详情已解析且模型类型与 route 一致的项目；操作者可预览所有合格项后输入一次 `yes` 批量登记，也可改选单 route。拒绝确认不写入。每个 route 幂等保存：generation 同时写 capability registry 与 `public-model-bindings.json`，Decision/Embedding 写专用 binding；中断后重跑可补齐。
+- `已实现` public binding registry v2 支持 generation 与专用模型，记录精确 route 指纹、官方 ID/别名、结构化资料，以及目录、详情、定价来源各自的 URL、抓取时间和 SHA-256。v1 可读取并规范化，下一次显式写入升级为 v2。两个登记文件分别原子替换，不构成跨文件事务；部分写入后重跑可恢复。
+- `已验证` Windows keyboard TTY synthetic smoke 完成三类 route 的一次批量确认，3 登记、0 拒绝、0 跳过、0 失败；当前 Windows API 池复用本机公开目录缓存完成全池登记，4/4 精确匹配、4 条成功。安全 loader 复核到 2 条 generation capability、2 条 generation public binding 和 2 条专用 public binding。未读取凭据、未修改 API profile、未访问网络或 Provider。
+- `已验证` 定向回归 91 项通过；`.venv\Scripts\python.exe scripts\run_unit_tests.py` 为 1,656 项运行、9 项平台跳过、0 失败；`.venv\Scripts\python.exe tests\run_tests.py` 为 7 项 mock E2E 通过。E2E 中的内容过滤和段落对齐失败日志来自预期负向 fixture。
+- `部分实现` 下表记录当前六家 adapter 的结构化解析能力，不代表相应页面全部内容均已解析。完整索引、匹配详情及定价原文留在受限缓存；字段缺失保持 `unknown`，不能将未解析解释为官方未发布。
+
+| 第一方来源 | 身份、名称与版本 | 限制与模态 | 端点、特性与维度 | 定价 | Tokenizer |
+| --- | --- | --- | --- | --- | --- |
+| OpenAI | ID、名称、简介、生命周期：`parsed`；别名：`unknown` | context、max input/output、输入/输出模态：`parsed` | 官方详情明确列出的 endpoint 与 feature：`parsed` | 完整页面 `source-only` | `unknown` |
+| Anthropic | ID、明确别名、名称、简介：`parsed`；生命周期：`unknown` | context、max output：`parsed`；其它限额/模态：`source-only` | `source-only` | 完整页面 `source-only` | `unknown` |
+| Google Gemini | ID、名称、简介、生命周期、模型类型：`parsed` | 页面明确的 token 限制、模态及 Embedding 维度：`parsed` | endpoint/feature：`source-only` | 完整页面 `source-only` | `unknown` |
+| DeepSeek | ID、页面明确的旧名别名、版本：`parsed` | context、max output、文本输入及明确列出的视觉能力：`parsed`；max input：`unknown` | 文档表明确列出的 endpoint/feature：`parsed` | 同页价格表 `source-only` | `unknown` |
+| xAI | ID、详情明确的 alias、名称、简介、lifecycle：`parsed` | context、输入/输出模态：`parsed`；独立 max input/output：`unknown` | Batch API 与详情明确列出的 capability：`parsed` | 含阈值、缓存输入和输出价格的完整页面 `source-only` | `unknown` |
+| Mistral | 官方 HTML 索引中 55 条显式 ID：`parsed`；详情名称/简介：按需抓取后解析；27 个页面无可用 ID，排除 | 详情 context：按需解析；输入/输出限制：`unknown`；Embedding 模态按标题识别 | 索引/详情其它字段：`source-only` | 索引/详情原文 `source-only` | `unknown` |
+
+- `边界` 未被 parser 识别的字段即使存在于已抓取原文也只是 `source-only`；没有出现在页面或无法判读时保持 `unknown`。价格尚未拆成币种、输入/输出、缓存/批处理、服务层级和生效期。当前六个固定第一方 adapter 不是穷尽的“主流厂商”集合；本轮实际 API 池只匹配到 OpenAI 与 Google。全池匹配不表示抓取每个来源的全部详情或结构化全部公开字段。
+
+## 2026-11-29 DeepSeek 官方源接入
+
+- `历史快照` 本节保留 Mistral adapter 接入前的来源范围与 71 份文档缓存上限；当前六来源状态和 73 份上限见本文顶部。
+- `已验证` DeepSeek 公共页面经本机 Clash 代理抓取后，在隔离临时目录用合成 route 完成匹配。随后用四家来源扫描当前配置池，4 条 route 均精确匹配且详情解析成功，并经 TUI 逐条确认登记。当前缓存 10 份文档：四份索引、四份详情和两份独立定价页；定价仍保存在原始 Markdown，尚未结构化；max input 缺失时保持 unknown。
+- `下一步` 结合安全 route reader 的非秘密模型 ID，确认下一批待支持 provider；按每家第一方文档增加 adapter、固定 host allowlist、解析器 fixture 和失败保留缓存测试。主流厂商集合尚未定义，公开信息不能保证“全部”；禁止模糊映射或以中转端点目录自述当作官方模型证明。
+
+## 2026-11-29 实际 API 池登记后的 K5 前置条件
+
+- `已验证` 配置所有者在 Windows TUI 中确认登记后，正式 store loader 可读到 2 条 generation capability 和 2 条 Decision/Embedding public binding；4 条安全 route 均与刷新到的官方索引精确匹配，详情解析成功。写入只涉及 profile 相邻目录缓存与非秘密 registry；没有改 API profile/凭据/授权，也没有请求 Provider。
+- `未就绪` K5 实际知识 route 的安全 helper 返回 `API_DIAG_TOKENIZER_UNKNOWN`。登记的官方公开资料不构成 tokenizer 身份证明；profile 诊断还指出 schema 较旧，但未迁移。
+- `下一阶段` 从可信来源取得与实际 knowledge generation route 精确匹配的 tokenizer JSON/artifact，登记其绝对路径、来源和 SHA-256；由 `tokenizer_metadata()` 验证本地常规文件与 hash，再复核 capability 限额和 source 证据。helper 只有返回 `CAPABILITY_READY` 才可进入本地 `/knowledge-plan`。
+- `验收/回退` 检查 `load_api_profile_knowledge_capability()` 只输出安全状态码；无 artifact、hash 不符或能力不完整时必须失败关闭，不触碰书籍 bundle，不自动选择其他职责或 route。profile schema 升级必须单独预览并显式确认。
+- `范围` 当前可抓取来源为 OpenAI、Anthropic、Google Gemini、DeepSeek；每个精确匹配 route 的唯一详情均纳入全池抓取，结构化字段仍只覆盖 parser 明确认识的子集。此实现不满足“全网所有主流模型/全部公开信息”；来源扩展须按实际 unmatched route 及由项目确认的厂商集合增加官方 adapter、固定主机 allowlist、解析 fixture 与缓存失败保护。当前 API 池 4 条 route 已刷新并逐条确认登记，目录缓存为 10 份文档，generation capability 与专用 public binding 各 2 条。
+
+## 2026-11-29 API 池全路由公开目录实施状态
+
+- `已实现` Windows `/api-capabilities` 可刷新六个第一方来源：OpenAI、Anthropic、Google Gemini、DeepSeek、xAI、Mistral。前五家使用公开 Markdown；Mistral 使用官方 HTML `/models` 索引。全池扫描最多 64 条已配置生成、Decision、Embedding route。请求模型 ID 按官方 ID、明确别名、`models/{id}` 或与来源绑定的厂商命名空间精确匹配；不做模糊推测。
+- `已实现` 全池缓存最多 73 份文档、32 MiB：六份厂商索引、所有精确匹配 route 的唯一详情（最多 64 条 route）和最多 3 份独立定价页。OpenAI、Anthropic、Google 定价页作为原始来源快照；DeepSeek/xAI 定价同索引，Mistral HTML 原文保留来源快照。临时连接、超时和 HTTP 状态最多尝试 3 次；永久 HTTP 错误和越域重定向不重试。最终抓取失败或缓存超限会中止本次刷新且保留旧快照；用户可确认使用旧缓存。
+- `已实现` 扫描后可预览全部已核验的精确匹配 route，并一次确认批量登记；也可只选一条 route 单独确认。生成能力写入精确 API/协议/模型/endpoint capability registry 与 public binding，Decision/Embedding 写入专用 public binding。生成登记保留已有非空字段；若公开 max input/output 超出既有 context，则跳过冲突字段并提示。index-only、类型不符、身份未核验及歧义匹配不导入。各 route 幂等保存，中断可重跑；同一路由的两个登记文件不是跨文件事务。
+- `已验证` 2026-11-29 当前 profile 4 条非秘密 route 经六家来源刷新，4/4 匹配且详情解析；目录缓存有 12 份文档。正式登记库交叉核对为 generation capability 2/2、generation public binding 2/2、专用 binding 2/2 与最新身份一致，本次未重写登记库。定向 95 项、整仓 1,660 项（9 项 Windows 能力跳过）、本机 mock E2E 7 项均通过；Windows synthetic route TTY 一次批量登记通过。详见[最新开发记录](development.md#2026-11-29-xai-mistral-来源扩展与实际池刷新)。
+- `阶段 1：route 扫描` `已实现` 安全读取最多 64 条 route 元数据，抓取六家官方索引并精确匹配全部 route ID。交付是带来源哈希的公开目录快照和逐 route 匹配报告。验收：无凭据访问，未知/歧义不猜测，单次索引只抓取一次；索引失败不保存新快照。
+- `阶段 2：详情及登记` `已实现` 全池刷新抓取所有精确匹配 route 的唯一详情页，最多 64 条 route；索引、最多 64 份详情和最多 3 份价格页受 73 份文档/32 MiB 缓存上限约束。详情可解析、模型类型匹配且身份唯一后，可在全池动作中预览并确认登记。generation 只补空白且满足 registry 跨字段约束；Decision/Embedding 更新独立 binding。拒绝不写入该 route；每条原子提交，前序成功项可保留并在再次扫描时幂等续办。抓取失败或总缓存超限保留旧快照。
+- `阶段 3：来源扩展` `部分实现` 六家第一方 adapter 均已实现。隔离实时扫描已验证 xAI generation、Mistral generation/embedding；当前真实 API 池仅匹配 OpenAI 与 Google 来源。Mistral 当前索引有 82 个唯一详情路径，其中 55 个含可用显式 model ID，27 个因无可用 ID 而排除。后续按当前 route 与项目确认的“主流厂商”集合继续扩展；验收要求每条目标 ID 来自唯一官方来源或保持 unmatched，格式变化时失败关闭，失败保留此前快照和登记。
+- `阶段 4：字段覆盖` `部分实现` 保留公开 Markdown 原文；结构化登记仅写 schema/parser 明确认识的字段。OpenAI、Anthropic、Google 独立价格页与 DeepSeek 模型/价格表目前都只有原文快照，未统一结构化；价格需区分模型、输入/输出、缓存、批处理、层级、币种、生效时间等页面实际公开维度，不得合并成一个无条件单价。下一步建立 provider × model × field 覆盖矩阵，逐项盘点公开 ID/别名、生命周期、说明、上下文/输入/输出限制、模态、支持端点/特性、维度、价格及其它页面字段；字段标为 `parsed`、`source-only`、`not-published` 或 `unknown`，不可互相推断。每个新结构化字段都需来源 URL/时间/hash、解析 fixture、schema 兼容或显式迁移测试。Tokenizer 需独立、可校验的 artifact 来源和哈希，不能从模型名或 token 限制推断。
+- `阶段 6：公开资料覆盖验收` `计划` 依赖阶段 3 来源清点和阶段 4 字段矩阵。交付物是当前配置池 route 的匹配/未匹配报告、各 provider 官方索引与关联详情文档快照、字段覆盖矩阵，以及说明来源边界的刷新摘要。实施顺序：先按非秘密 route ID 建立目标清单；再抓取固定第一方来源的索引和所有关联详情；随后把每个公开字段归入结构化字段或注明仅保留原文/来源未发布/解析未知；最后由配置者逐条审核登记。验收：每条 route 均精确匹配且详情已解析，或保留可解释的 unmatched/详情失败状态；每项已知公开字段有可追溯来源，未解析项明确显示，不静默遗漏；重复刷新幂等，失败保留旧快照，未确认的 route 不写 registry。此标准覆盖已配置 route 的指定第一方文档，不声称穷尽互联网全部资料。
+- `阶段 5：Windows 集成与回归` `已验证` synthetic keyboard TTY 一次扫描并批量登记 generation、Decision、Embedding 三类 route；当前 API 池 4 条非秘密 route 的扫描和登记证据见上述检查点。真实 Provider 兼容及质量收益另行验收，不由 loopback 代替。
+- `风险/回滚` 快照原子替换；刷新/详情失败保留有效旧缓存，用户确认后方可使用。登记拒绝不改该 route；批次每条独立原子提交，中断后前序成功记录保留，重新扫描可幂等续办。generation capability 可按现有菜单移除，Decision/Embedding binding 可按 route 移除。解析变化不更改授权或运行路由。
+- `未知/待解决` 六家来源以外的 provider 范围、所有官方详情页是否可稳定枚举、字段矩阵中的新增 schema、32 MiB 总缓存上限以上的归档策略及缓存历史保留周期尚未完成。若“全部主流”需要覆盖未出现在 API 池中的厂商，需先定义可验收集合；当前 route 覆盖以已配置的非秘密 route 为准。未唯一匹配的 route 保持 unmatched。
+
+## 2026-11-29 官方公开模型目录自动匹配
+
+- `历史快照` 本节记录全 route scan 前的首次单 route 目录实现；当前计划与验证状态见本文顶部“API 池全路由公开目录实施状态”。
+- `已实现` `/api-capabilities` 可刷新 OpenAI、Anthropic、Google Gemini 的官方公开 Markdown 目录，并将所选 API 池请求模型 ID 与公开 API ID 精确匹配。只接受公开文档列出的 ID、明确列出的别名、`models/{id}` 或 `openai/`、`anthropic/`、`google/`、`gemini/` 命名空间前缀；不按名称相似度猜测。没有唯一匹配时不导入。
+- `已实现` 目录索引和此次匹配模型的详情 Markdown 缓存在 API profile 同目录的 `official-model-catalog.json`，保留抓取时间、源 URL、正文 SHA-256 与完整公开 Markdown。固定 HTTPS 主机分别为 `developers.openai.com`、`platform.claude.com`、`aistudio.google.com`；重定向离开对应主机时拒绝。请求只带 Accept/User-Agent，不读取、不发送 API 池凭据。
+- `已实现` 导入前逐项展示官方 ID、匹配依据、来源、缓存时间、简介、生命周期、类型、上下文窗口、最大输入/输出、模态、端点/特性、缺项和等待确认状态。导入需要用户输入 `yes`，只补登记中为空的字段，不覆盖已有值；模型类型和通道真实映射仍需由操作者核对。
+- `已实现` `model-capabilities.json` registry v4 单独记录 `context_window_tokens`、`max_input_tokens`、`max_output_tokens` 及各自来源/核对日期；v1-v3 可读取，旧记录只在显式保存时规范化。tokenizer 始终保持 `unknown`，不会按模型 ID 或公开 token 上限推算。
+- `已验证` Windows 定向回归 `39` 项通过，含官方目录解析、缓存哈希/host/重定向边界、无认证请求头、registry v1-v4 兼容和 `--manage-capabilities --line-mode` 缓存导入。通过本机 Clash 代理对三家当前官方目录和 GPT-6.2 Astra、Claude Sonnet 5.5、Gemini Decision 1、Gemini Embedding 2 详情进行了无凭据实抓取；各模型精确匹配和公开字段解析通过。完整命令及解析值见[开发记录](development.md#2026-11-29-官方模型目录自动匹配与windows命令行验证)。
+- `已实现` `/api-capabilities` 同时列出已校验的 Gemini Decision 与 Embedding 专用 route。用户选中后可从同一官方目录刷新或使用缓存，精确匹配 Google 模型 ID/类型，确认后将结构化公开字段、route 的 provider/protocol/model/endpoint SHA-256、官方详情 URL、抓取时间和文档 SHA-256 写入独立的 `public-model-bindings.json`。此格式允许 Decision 的 `max_output_tokens=0`，不混入 generation-only registry；也不改 API profile、凭据、授权或 tokenizer。
+- `已验证` Windows route reader、公开 binding store/UI 与现有生成目录 UI 定向回归共 64 项通过。Windows keyboard TTY 分别从 `/api-capabilities` 的 `@decision`、`@embedding` 选项导入隔离缓存；profile、catalog cache 和 generation registry 字节保持不变，没有读取凭据或联网。实时官方抓取仍只覆盖之前记录的三家索引与所选详情页。
+- `边界` 官方资料只描述上游模型，不能证明 API 中转渠道对该 ID 的实际映射、服务可用性、价格、配额或 tokenizer。未识别字段保留未知；当前缓存抓取所有支持厂商的目录页，但只抓取被选模型的详情页。若网络刷新失败可由用户选择使用上次成功的本机缓存。
+
+## 2026-11-29 公开模型信息覆盖范围补充
+
+- `历史快照` 本节保留 DeepSeek adapter 接入前的需求和实施边界；当前状态见本文顶部“DeepSeek 官方源接入”及“API 池全路由公开目录实施状态”。
+- `需求` 用户要求系统在线获取主流模型公开信息，并自动将 API 池模型 ID 对应到公开模型资料，用于登记。这里的“公开信息”按第一方公开文档快照理解；不能保证覆盖互联网上所有资料，也不应将网页抓取结果表述为完整或永远最新。
+- `已实现` 当时实现针对用户选择的一个生成、Decision 或 Embedding route 刷新三家官方索引、精确匹配请求 model ID、抓取所选详情页并保留完整 Markdown。生成 route 写入 generation capability record；Google Decision/Embedding route 写入独立 public model binding record。导入均需操作者确认。
+- `部分实现` 当时来源仅 OpenAI、Anthropic、Google Gemini；不会批量登记 profile 中所有 API ID。当前结构化 registry 只保存其 schema 支持的字段；未解析的信息虽保留在被抓文档中，但不等于可检索、可比较的结构化模型资料。自动匹配不等于自动信任中转渠道映射，登记仍需操作者确认。
+- `已验证` 安全 route reader 与 `/api-capabilities` 可选择 profile 中已配置的 Google Decision/Embedding route；独立资料文件隔离其协议和字段，不污染 generation-only capability schema。Windows TTY smoke 分别断言模型类型、请求/官方 ID、关键限制字段、profile/cache/generation registry 不变及无凭据读取。
+- `计划` 后续按 API 池中实际出现但尚未支持的模型 ID 扩展第一方来源 adapter 与详情字段解析；增加 profile 多 route 逐条预览，并评估可安全保留的缓存历史/版本策略。厂商范围尚未由项目定义；未接入第一方来源的 ID 保持 unmatched，不模糊猜测。
+- `验收` 任一 route 必须保留精确的 provider/endpoint/protocol/request model ID；匹配歧义、route/model kind 不符、详情未解析或模型身份未核实时不得导入。每个已存资料记录可追到官方详情 URL、抓取时间和内容哈希；重复确认同一路由更新原记录而不产生重复项；profile、Key 和凭据不进入公开资料请求或登记文件。
+- `风险/回滚` 官方资料不会证明中转服务实际转发到同一上游模型。新来源按 HTTPS host allowlist 和固定 adapter 接入；格式变化或解析失败时保留原登记并将新字段置为未知。可以逐条移除新增的公开资料记录；不得因官方字段变化自动改写 API profile、授权或运行路由。
+- `未知` 用户所说“主流模型”的厂商范围尚未由项目文档定义。扩展名单应以待支持的 API 池模型 ID 为证据逐家添加；未接入第一方 adapter 的厂商继续标记未匹配，不做模糊映射。
+
+## 2026-11-29 模型目录能力字段读取增量
+
+- `历史快照` 本节记录公开目录自动匹配实施前的状态；以本方案顶部 `2026-11-29 官方公开模型目录自动匹配` 为当前实现。
+- `已实现` 已配置 API 的模型目录请求可在用户显式确认后为 exact model ID 解析 endpoint 明确返回的 context window、max input、max output 限制，并在模型选择后展示。模型的 max input limit 不会被误当成 context window；其他 OpenAI-compatible 目录只读取有限的显式字段，不按模型名称猜测。
+- `边界` 该值只代表所选 endpoint 返回的目录声明，不代表上游官方资料已核验；列表可能分页或字段缺失。发现值尚不自动写入 `model-capabilities.json`，因为当前记录的来源描述不是逐字段 provenance，自动混写来源会错误暗示 tokenizer 也由该目录证明。
+- `未实现` 通过统一模型 ID 自动找到可信上游资料、获取并验证匹配 tokenizer artifact、按字段存储来源/版本/检查时间、将数据自动登记到精确知识 route 尚未实现。下一步应先定义 canonical model identity 与 alias 规则、可信来源白名单、字段级 provenance/schema 迁移以及 tokenizer artifact 来源和哈希校验；无法唯一匹配时继续保留 `unknown`。
+- `验证范围` 2026-11-29 仅运行本机 loopback/synthetic API 目录解析测试；没有读取真实 profile/Key、访问真实 Provider/官方模型目录或写入真实能力登记。详细实现证据见[开发记录](development.md#2026-11-29-模型目录限制字段发现)。
+
+## 2026-11-29 Google thinking_level xhigh 协议校验
+
+- `依据` Google Interactions API reference 当前列出的 `ThinkingLevel` 包含 `MINIMAL`、`LOW`、`MEDIUM`、`HIGH`、`XHIGH`；官方 thinking guide 的模型表仅为部分模型列出 `xhigh`，因此通用协议枚举不能替代精确模型能力。来源：[Interactions API reference](https://ai.google.dev/api/interactions)、[Thinking guide](https://ai.google.dev/gemini-api/docs/thinking)。
+- `已实现` Google Interactions 的请求构造与 capability registry 均接受公开枚举并集 `minimal`、`low`、`medium`、`high`、`xhigh`，拒绝内部标签 `extra_high` 等非原生值。内部 `extra_high` 可按精确模型记录映射为 `xhigh`，也允许按该模型证据选择其它值或不映射；注册表没有自动推断或默认启用。
+- `已验证` serializer、registry 与 runtime 回归验证 `xhigh` 接受、`extra_high` 原生值拒绝，以及内部 `extra_high -> xhigh` 映射；Windows keyboard TTY synthetic loopback 以 `INITIAL_MODEL=extra_high` 确认 Google payload 携带 `generation_config.thinking_level=xhigh`，unknown 能力仍不发送字段。没有访问真实 Google endpoint。
+- `边界` Gemini Decision 1 使用独立 Decision API，不使用 Interactions `generation_config.thinking_level`；Gemini Embedding 2 同样不受此映射影响。
+- `风险` API reference 中出现某个枚举值不证明每个模型、端点版本或中转渠道均支持它；Google 文档也提示 `xhigh` 仅为特定 Gemini 4 模型支持。真实 route 必须按精确 `provider + endpoint + protocol + model` 登记来源和映射；发生不兼容时清除该映射或恢复 `unknown`，请求回到服务默认。
+
+## 2026-11-28 R8c-5 Windows TTY 与四协议组合验收
+
+- `已验证` 在 Windows keyboard TTY 中分别使用四种生成协议，通过 `/api` 新建临时 profile、保存 `INITIAL_MODEL=high`、登记精确的本机 synthetic capability，再运行真实 runtime-to-loopback 请求。支持时请求包含各协议原生字段；同一路由登记为 unknown 后字段被省略。
+- `已验证` profile/registry 往返、profile 字节稳定、无明文 Key、synthetic Credential Manager 引用清理和 loopback 单次请求均由 runner 断言。四协议 TTY runner、242 项定向回归、1,609 项整仓单测及 7 项 mock E2E 通过。拒绝授权等路径由配置单测覆盖，不将其描述为本 TTY composite 的验证。
+- `边界` 未访问用户真实 API 池、真实凭据或真实 Provider；测试 registry evidence 和 endpoint 均为本地 synthetic fixture。真实 endpoint 对参数和值的兼容性、译文质量影响、Ubuntu TTY/Secret Service 及部署仍未验证。
+- `状态` R8c-1 至 R8c-5 的本地 API 配置与职责推理意图路径完成；不等于生产 Provider 验收或整个翻译工作流完成。
+
+## 2026-11-28 R8c-4 职责推理意图精确运行时映射
+
+- `已实现` 已保存 v15 profile 的非秘密职责意图被传入 provider runtime，并绑定已加载 profile 的 SHA-256；运行期间 profile 改变即拒绝使用旧意图。
+- `已实现` 共享 runtime helper 由 `UnifiedAgent`、知识抽取/层级综合和知识审核调用。在请求前以当前实际 `provider_id + endpoint_sha256 + protocol + request_model_id` 精确查 registry。只有 `supported`、协议固定字段一致，且 evidence 等级为 `documentation`、`local_contract_test` 或 `endpoint_test` 时，才注入对应职责原生值。`owner_declared` 单独不足以启用。unknown、unsupported、registry 读取/校验失败、route 错配或 intent 未设置一律省略原生字段。
+- `已实现` 知识抽取的有效生成选项进入 ledger run identity 与 request payload digest；知识审核的选项进入 request SHA-256。恢复时旧 checkpoint 不匹配则拒绝复用；执行中 profile/registry 映射变化会在下一次请求前停止。
+- `已实现` primary/fallback 分别按自己的 route 匹配；不改变既有 fallback 触发与重试规则。生成协议 native 字段不应用于 Gemini Decision 1 / Embedding 2 专用接口。
+- `已验证` runtime 矩阵及实际 client-to-local-loopback wire 测试覆盖四协议精确匹配、provider/model/endpoint/protocol 错配、primary/fallback 独立映射、unknown/unsupported/无映射/低证据、profile 摘要变化拒绝；知识调用与恢复绑定定向回归 443 项通过。整仓 `.venv\Scripts\python.exe scripts\run_unit_tests.py` 运行 1,609 项、退出码 0；mock E2E 7 项通过；`py_compile` 与 `git diff --check` 通过。
+- `边界` evidence 字段是配置者来源声明且只经过本地 schema 校验；没有证明任意真实中转 endpoint 支持字段/值。本轮未读真实 profile/Key、未访问 Credential Manager、未发真实服务请求。Windows profile TTY v15 保存/回读已在 R8c-3 验收；配置到四协议 runtime 请求的一次性 TTY composite 尚未验收。
+- `下一步` R8c-5 执行 Windows keyboard TTY composite smoke，验证隔离 saved-profile 意图、精确能力命中与 unknown 默认分支及四协议 loopback payload；不读取用户真实 profile/凭据，不访问真实 endpoint。
+
+## 2026-11-28 R8c-3 职责推理意图配置
+
+- `基线` Windows checkout 分支 `codex/translation-workflow-audit-20261117`，HEAD `3d38478334d6dbe37a98ab792fa904efb51c35b5`；工作树含已有 API、Gemini、评测与文档混合改动，本阶段只追加职责意图配置、测试及交接，不暂存、提交、重置或清理。用户已告知 API 池配置完成；本阶段未读取其 profile、Key 或 Windows Credential Manager，实际 profile 版本未知。
+- `已实现` API profile 当前代码版本为 v15，新增非秘密 `reasoning_intents` 对象，将已分配职责映射到 `light`、`medium`、`high`、`extra_high`。v1–v14 继续读取；普通编辑保留旧 schema，不隐式升级。新向导保存 v15 空意图对象；已保存池的“配置职责推理意图”菜单须逐职责选择并再次输入 `yes` 才显式升级。编辑现有 v15 profile 时保留已分配职责意图并清除已取消分配的职责。
+- `安全边界` 保存沿用 profile 原子替换和凭据重绑/旧凭据清理事务；取消或凭据写入失败不得改变旧 profile 与旧凭据。交互会明确提示内部意图不是供应商原生值，v15 在当前阶段不改变请求。Gemini Decision 1 与 Embedding 2 的专用 API 不因此得到任何推理参数。
+- `已验证` Windows keyboard TTY 命令 `.venv\Scripts\python.exe tests\run_windows_api_pool_tui_smoke.py --unified-keyboard-reasoning-intents` 实际创建隔离 synthetic API profile，设置初译 High、重新打开菜单回读高亮值，确认其他职责为 unset；runner 校验 profile v15、Key 未明文落盘、临时 Credential Manager 引用清理、未创建能力 registry、无 endpoint 请求。跨配置/协议/runtime/CLI 定向回归 556 项运行、1 项能力跳过；整仓单测 1,598 项运行、9 项能力跳过；mock E2E 7 项通过。
+- `边界` 当前没有 runtime 消费该字段，能力 registry 也不会自动套用。用户已配置的真实 API profile 和 Gemini 服务连通性仍未经本阶段检查；TTY 和单测仅证明隔离配置保存/回读契约。
+- `下一步` R8c-4 在实际主/备用 route 上按职责意图与 `provider_id + endpoint_sha256 + protocol + request_model_id` 精确 join registry；unknown、unsupported、错误路由或缺少证据时必须省略原生参数。随后 R8c-5 完成四协议生成 payload 的 Windows keyboard TTY loopback 与集成回归。执行路线和验收边界见下方阶段表。
+
+## 2026-11-28 R8c 分阶段实施计划与 R8c-2 状态
+
+- `历史快照` 本节记录 R8c-2 完成时的基线与证据；当前阶段以本文件顶部 R8c-3 条目为准。
+- `基线` 当前 Windows checkout 为 `codex/translation-workflow-audit-20261117`、HEAD `3d38478334d6dbe37a98ab792fa904efb51c35b5`；工作树包含既有混合修改，本轮在其上完成 registry v2、能力管理与诊断同步，不暂存、提交、重置或清理。用户已告知 API 池配置完成；本轮未读取本机 profile、密钥或 Credential Manager，也未发出真实请求。
+- `已核实` 当前 `api_protocols.py` 为 Chat Completions、Responses、Anthropic Messages、Google Interactions 分别生成请求体；`api_protocol_client.py` 仅承载后三种 REST 适配器；`pipeline.UnifiedAgent._call_primary()` 只传温度、top-p、token 限制及 JSON 选项。`model_capability_store.py` 已有 `endpoint × protocol × model` 非秘密 registry，但现有登记仅含 tokenizer/context/output/source 信息，不能证明 reasoning 能力。API profile 当前为 v14。
+- `已实现` R8c-1 仅加入适配器的显式 `native_reasoning_effort` 参数：Chat Completions 写 `reasoning_effort`；Responses 写 `reasoning.effort`；Anthropic Messages 将值并入 `output_config.effort` 且保留原 JSON schema；Google Interactions 写 `generation_config.thinking_level`。调用方不提供时四协议均不输出该字段。原生值只做短 ASCII 标识符校验，不从内部意图、模型名或厂商名称推导。
+- `已验证` `.venv\Scripts\python.exe -m unittest tests.test_api_protocols -q`：20 项通过，含四协议字段形状、Anthropic JSON schema 共存、无配置时字段缺席、非法值拒绝及三种 REST loopback 请求体检查；跨模块定向回归 343 项通过；整仓单测 1,583 项运行、9 项 Windows 能力跳过、0 失败；`.venv\Scripts\python.exe tests\run_tests.py` 的 mock E2E 7 项通过、0 失败（226.121 秒，退出码 0）。测试服务仅为本机 synthetic loopback；本轮未运行 Windows TTY，也未请求真实 Provider。
+- `当前边界` R8c-1 是序列化基础，不是用户可配置或运行时启用的推理策略。`UnifiedAgent`、API profile、能力 registry、Windows 向导和默认请求行为均未变；未知能力不得传 `native_reasoning_effort`。上游字段和具体模型可用值分别以 [OpenAI reasoning guide](https://developers.openai.com/api/docs/guides/reasoning)、[Anthropic adaptive thinking](https://platform.claude.com/docs/en/build-with-claude/adaptive-thinking)、[Gemini Interactions](https://ai.google.dev/gemini-api/docs/interactions) 與 [Gemini thinking guide](https://ai.google.dev/gemini-api/docs/thinking) 为契约参考，但这些材料不能证明用户配置的中转 endpoint 接受同一字段和值。
+- `已实现` R8c-2 将 capability registry 升至 v2，并将身份键固定为 `provider_id + endpoint_sha256 + protocol + request_model_id`。每条记录增加 `reasoning.status`（`unknown`/`supported`/`unsupported`）、协议原生字段、四档内部意图映射和证据等级；原有来源引用/类型/日期作为整条能力声明的证据。字段和值校验严格；supported/unsupported 必须有非 unknown 来源与证据等级，unknown 不带字段或映射。
+- `兼容` v1 registry 仍可读取且原样返回旧记录；只有显式保存才将记录写为 v2，并给旧记录补入 unknown reasoning 声明。原子保存继续使用现有 `write_text_atomically`；重复记录按四元组检测。不同协议即使复用相同 endpoint/model 也不共用能力声明。
+- `已实现` Windows/line-mode 独立能力管理向导只操作当前选定的生成池绑定；可登记 reasoning 状态、四档原生值和证据等级。诊断只报告状态/证据等级，不输出原生值、来源引用或本机路径。向导不读 Key、不联网、不改 API profile/凭据；资料及 evidence grade 是配置者声明，系统不认证。Gemini Decision 1 与 Embedding 2 仍走专用 API，不适用生成协议 reasoning 字段。
+- `已验证` 存储/向导/诊断/四协议最终定向回归 82 项通过；整仓单测 1,589 项运行、9 项 Windows 能力跳过，另有最后新增的原子写失败回归在最终定向集合通过；mock E2E 7 项通过。完整命令和时间点见[开发记录](development.md#2026-11-28-r8c-2-推理能力登记)。
+- `当时的边界` registry 仅存能力声明，既不自动启用请求参数，也不能证明官方文档与中转端点等价。没有精确 registry 声明时仍为 unknown；本记录时 R8c-3 尚未实施。
+
+R8c 后续按以下依赖实施；任何阶段都不得仅因 API 池已配置而读取凭据或联网：
+
+| 阶段 | 目标、交付物与依赖 | 验收标准 | 风险、回退 |
+| --- | --- | --- | --- |
+| R8c-1 协议序列化 | `api_protocols.py` 与 `api_protocol_client.py` 增加显式原生值出口；不触及 profile、职责或 runtime。 | 四协议精确字段、无配置保持旧 payload、无效值发送前拒绝、loopback 无正文/密钥泄漏；本阶段已通过 20 项定向测试。 | 无保存数据或默认行为变化；仅回退本阶段源码/测试即可。 |
+| R8c-2 能力登记 `已实现` | 扩展当前非秘密能力 registry，精确绑定 `provider_id + endpoint_sha256 + protocol + request_model_id`；记录 unknown/supported/unsupported、协议原生字段、四档内部 intent 映射和证据等级。兼容读取 v1，显式保存迁移至 v2；不把中转端点当作官方 endpoint。 | 存储/向导/诊断/四协议最终定向回归 82 项通过：严格字段与来源校验、秘密样式拒绝、unknown 与 unsupported 分离、v1 读取与 v2 保存、错 endpoint/model/protocol 不匹配、写入失败不覆盖旧数据；line-mode 子进程断言不读取 Key 且 profile 字节不变。 | 该登记仍是配置者声明，不认证资料或远端行为；失败保留旧 registry，不影响 API profile。 |
+| R8c-3 职责意图配置 `已实现` | API profile v15 增加职责级内部意图；`scripts/configure_api_pool.py` 提供已保存池显式设置入口。新建 profile 使用空映射；旧 v1–v14 不自动迁移；v15 普通编辑保留已分配意图。 | v1–v14 读取、普通编辑不升级、v15 往返、无效值拒绝、取消/拒绝确认/凭据写入失败保留旧 profile 与凭据均由定向测试覆盖；Windows keyboard TTY 完成隔离新建、明确保存、菜单重开回读、Key 隔离与无 endpoint request。跨配置/协议/runtime/CLI 定向 556 项通过、1 项能力跳过；整仓单测 1,598 项、9 项能力跳过；mock E2E 7 项通过。 | profile 升级涉及凭据引用和 digest；显式确认继续复用既有事务。取消或失败保持原状态；若需回退，只恢复阶段前 profile 文件和测试/代码，不清理用户凭据。 |
+| R8c-4 精确 runtime 映射 `已实现` | 将职责意图与当前实际主/备用 route 精确 join 到能力登记；仅采用有来源证据的 native value。未知/不支持/证据等级不足/绑定不匹配时省略参数，保持服务默认；不加温度/top-p兼容假设。 | 合成测试覆盖四协议、primary/fallback 独立 route、unknown/unsupported/无映射/owner-only evidence/身份错配/profile digest 失效；请求转发、profile runtime 传递、语法检查通过。Windows TTY loopback、全量回归仍属 R8c-5。 | 不兼容声明仍可能导致实际 endpoint 拒绝请求；未验证线上行为。失败不重试 alternate 值、不扩大授权。清除/改为 unknown 能力声明可回到服务默认。 |
+| R8c-5 Windows 端到端验收 `已验证` | API 向导配置 synthetic route 与能力登记，在 Windows keyboard TTY loopback 中逐协议走保存、回读、生成；随后运行定向、整仓单测和 mock E2E。真实 Provider probe 另需明确确认。 | 四协议 supported/unknown payload、profile/registry 往返、profile 字节稳定、凭据隔离与清理、loopback 单次请求；四协议 smoke、242 项定向、1,609 项整仓单测、7 项 mock E2E 均通过。拒绝授权路径由既有 API 配置测试覆盖；本轮未进行真实网络请求。 | loopback 不证明线上兼容性/语义/成本；生产启用须另按 endpoint 与模型显式试验并设预算。 |
+
+R8c-1 至 R8c-5 的本地配置、runtime 与 Windows TTY 验收已完成；真实 endpoint 的兼容性、实际翻译质量、其他操作系统 TTY/Secret Service 与部署仍需另外验证。
+
+## 2026-11-28 Gemini Embedding 2 任意支持维度
+
+- `已实现` Windows API 向导保留 API 默认、3072、1536、768 快捷选项，并增加 128–3072 范围内的自定义整数维度。运行时、profile v9、probe 和异步 batch state 共用同一范围校验；向量身份继续绑定实际返回维度，不迁移旧 profile、不重建或切换索引。
+- `已验证` `tests.test_embedding_provider_unit`、`tests.test_api_pool`、`tests.test_api_pool_probe`、`tests.test_gemini_embedding_batch` 定向回归 218 项通过；其中 SDK loopback 验证自定义 1024 维进入同步/异步请求，向导与 profile 往返接受该维度，127、3073、浮点和布尔值拒绝。无真实 Google 请求。
+- `边界` Google 文档允许 128–3072 输出，并推荐 768/1536/3072；开放自定义值只是 API 配置能力，不能证明某维度的召回、延迟、存储或费用更优。仍须按隔离索引完成 development/held-out 评测后才切换。
+
+## 2026-11-28 Gemini 联合评测 E2 增量
+
+- `已实现` `scripts/evaluate_tm_model_ablation.py` 组合一份 Embedding gold 和两份分别从 baseline/candidate index 排名采集的 D1 gold，运行 2x2 `Embedding index x {cosine, Noul, Choice, Score}` 比较。调用契约和输入约束见[Decision 排序评测](decision-ranking-evaluation.md#2026-11-28-embedding-2-与-decision-1-联合评测)。
+- `已验证` 64 项相关评测测试和整仓 1,546 项单测（9 项 Windows 能力跳过）通过。该命令只重算已捕获结果；不持有 Provider binding、不联网、不发送内容，也不更换 production Embedding identity 或 D1 策略。
+- `未验证` 没有真实 Google D1/Embedding 2 服务测量或项目质量结论；gold 需来自获准数据与独立评审。G3 的用途/接收方授权、held-out、标签仲裁、预算和事前门槛仍是进入真实评测的硬前置。
+
+## 2026-11-28 Gemini Decision 1 trial cached-token v6
+
+- `已实现` Production observation 可保存兼容 endpoint 额外返回、但当前未列入 Google 公开 usage 示例的 `usage.total_cached_tokens`，进入 request intent v2 和 stage report；只作未验证的兼容遥测。Controlled trial 新写 `translatorai.tm-decision-gold.v6`，evaluator 同时读 v5/v6；v5 原字段和报告 schema v3-v6 不变，v6 按 sidecar 组合生成 report v7-v10 cached-token aggregate。
+- `兼容` 新 checkpoint/intent 使用 v4，仍读 v3 并将旧记录缺少的 cached-token 规范化为 `null`。新输出是 `tm-decision-gold-v6.json`；旧 `tm-decision-gold-v5.json` 保持不读取、不覆盖、不删除，`.d1-trial-v5-*` 继续作为恢复状态命名空间。
+- `边界` cached-token 仅是兼容响应可能附带的未验证额外字段，不等于已确认的 SDK/API usage 契约、server-side cache hit、缓存控制、费用折扣或质量收益；不改请求数、Noul 策略、排序与 fallback。真实 Google 计量和 G3 质量评估仍未验证。
+- `验证` evaluator/trial 定向 62 项通过；Windows 整仓单测 1,539 项运行、9 项能力跳过、0 失败；mock E2E 7 项通过、0 失败。契约和命令详见[Decision 排序评测](decision-ranking-evaluation.md#2026-11-28-gemini-decision-1-cached-token-trial-v6)。
+
+## 2026-11-28 R8b-1 Windows route 矩阵对照与本地验收
+
+- `基线` Windows checkout `D:\OWN\Programming\AI\TranslatorAI\Light Novel Translation Workflow System`，branch `codex/translation-workflow-audit-20261117`，HEAD `3d38478334d6dbe37a98ab792fa904efb51c35b5`。工作树含既有混合修改；本次只追加阶段证据，不暂存、提交、重置或清理。
+- `已核实` 将实际 Provider 调用入口与现有 payload/grant/source/protocol/fallback 测试交叉映射如下：
+
+| 外发职责 | 实际 payload / 最低类别 | 本地拒绝与 route 契约覆盖 |
+| --- | --- | --- |
+| 常规翻译、标注、常规/复杂校对、反思、润色 | 依阶段声明 `source_text`、`translation_text`、`book_knowledge`；复杂校对仅 `severe` 触发一次且不允许 fallback | `pipeline.py::_configured_pipeline_stage_requests()`；`tests.test_pipeline_contracts` 覆盖逐阶段类别、domestic/unknown 来源先于 Key、可达 fallback、授权拒绝不 fallback 与 retryable 分类 |
+| AI 终审与返工 | `source_text`、`translation_text`、`book_knowledge` | `tests.test_translation_review` 与 `tests.test_pipeline_contracts` 覆盖缺 grant/unknown 来源、Key 与审核上下文顺序、终审/rework route 独立性 |
+| 知识抽取与候选审核 | 抽取发送 source；使用既有知识时增加 `book_knowledge`；审核发送 source 与知识候选 | `tests.test_knowledge_extraction_unit`、`tests.test_knowledge_ai_review` 覆盖类别、来源、route identity、Key/输入读取及拒绝前置 |
+| Metadata 翻译 | 仅 `source_text` | `tests.test_metadata_translation`、`tests.test_translator_cli` 覆盖来源/授权、overseas 限定、精确 route fingerprint、preflight 后 route 漂移拒绝 |
+| Gemini Decision 1 rerank、风险 shadow、受控 trial | reviewed source 与 translation；Google tier 必须为已配置的 `paid` 或明确批准的 `free_approved` | `tests.test_gemini_decision`、`tests.test_translation_decision_shadow`、`tests.test_tm_decision_trial` 覆盖 grant/source/tier、Key/client/request-intent 顺序与未知请求恢复边界 |
+| Embedding 2 同步/异步及 TM paired trial | `source_text`；Embedding 2 先 countTokens，异步发送须显式确认 | `tests.test_embedding_provider_unit`、`tests.test_gemini_embedding_batch`、`tests.test_tm_embedding_trial` 覆盖 grant/source、Key/intent/send 顺序、向量身份及失败关闭 |
+| `/api` 模型/生成/Decision/Embedding probe | 固定 synthetic 输入；发送前显式确认，不发送项目文本 | `tests.test_api_pool_probe`、`tests.test_api_pool` 与 Windows TTY smoke 覆盖保存配置读取、协议请求、probe 响应和 loopback 隔离 |
+
+- `已核实` 通用生成 adapter 的四种协议（Chat Completions、Responses、Anthropic Messages、Google Interactions）由 `tests.test_api_protocols` 和 API pool 配置测试覆盖；Windows 键盘 TTY loopback 已分别完成四协议目录/保存/生成路径。Decision 1 和 Embedding 2 使用专用 Google SDK endpoint，不冒充生成协议。pipeline fallback 测试覆盖授权失败不降级、只对可重试错误降级以及不可达职责不预检；API profile 的历史版本迁移/拒绝由 `tests.test_api_pool` 覆盖。
+- `已验证` Windows 当前工作树整仓 `.venv\Scripts\python.exe scripts\run_unit_tests.py`：1,532 项运行、9 项平台能力跳过、0 失败（156.907 秒）；`.venv\Scripts\python.exe tests\run_tests.py`：7 项 mock E2E 通过、0 失败（223.097 秒，退出码 0）。同日 D1/Embedding/RAG/API pool 定向回归另有 506 项通过记录。所有该类证据是本机测试或 loopback，不是真实 Provider 验收。
+- `阶段判定` R8b-1 的本地调用入口、payload 类别、授权/来源拒绝顺序、生成协议及 fallback 契约达到仓库可验证验收；未扩大 grants、profile schema 或职责。R8b-3 的四协议 Windows TTY loopback 子项已验证。真实凭据、账户、外部网络和服务兼容性不在此本地完成判定内。
+- `后续` R8b-2 不新增复杂模型职责，除非有明确业务触发条件、调用上限和失败边界；当前只保留已存在的 `severe` 复杂校对及显式 strict-reflection 开关。Gemini G3 仍须获准样本、独立标签/仲裁、Google 接收用途授权、预算及预先量化门槛。
+
+## 2026-11-28 Embedding 2 countTokens 限流诊断
+
+- `已实现` Gemini Embedding 2 saved-binding probe 会将 countTokens 预检中的有效 HTTP 状态映射到统一 probe 类别；HTTP 429 显示为 `rate_limited` / HTTP 429，并确认未发送 embedding。SDK 错误正文和凭据不显示；无可用状态时保持 `token_preflight`。
+- `已验证` `.venv\Scripts\python.exe -m unittest tests.test_api_pool_probe tests.test_api_pool tests.test_embedding_provider_unit -q`：203 项通过；Windows keyboard TTY `tests\run_windows_api_pool_tui_smoke.py --loopback-embedding-count-tokens-429` 显示 `rate_limited`/HTTP 429，profile 不变，loopback 只收一条 countTokens 请求。TTY/probe 定向 46 项、整仓单测 1,532 项（9 项 Windows 能力跳过）通过。
+- `已验证` mock E2E runner `tests\run_tests.py` 退出码 0。
+- `边界` 未运行真实 Google endpoint；本变更不验证真实账号配额、计费或 Embedding/Decision 质量。
+
+## 2026-11-28 Embedding 2 probe token 计数可见
+
+- `已实现` Gemini Embedding 2 saved-binding probe 复用共享 `countTokens` 预检的精确总数，并在 `/api` 结果中显示为“预检输入 tokens”；缺失时显示“未返回”。Decision 1 仍单独显示 SDK 响应中的 `usage.total_input_tokens`。
+- `已验证` API probe/API 向导 173 项与 Embedding runtime 29 项通过；Windows keyboard TTY loopback 成功显示 8 tokens，且 profile 不变、synthetic credential 隔离；整仓单测 1,530 项（9 项 Windows 能力跳过）和 mock E2E 7 项均通过。
+- `边界` 仅本机 SDK loopback，不证明真实 Google 计数、费用、限制执行、召回或质量。`prompt_tokens` 字段复用于结果载体，但界面标签区分它来自预检而非 embedding 响应用量。
+- `下一步` 按 G3 前置条件，另行验证获准账户下的实际 token/费用与 Embedding 召回；在 held-out 质量门槛满足前，不切换生产 snapshot。
+
+## 2026-11-28 Windows TUI D1 binding 到 trial 闭环
+
+- `已验证` `tests\run_windows_tm_decision_trial_tui_smoke.py --loopback-configure-and-send` 从统一 Windows 键盘 TUI `/api` 配置 synthetic Gemini Decision binding，再执行 `/tm-decision-trial` 的 development split；profile v14 保存/回读、授权/来源声明、显式发送确认和 trial capture 全部通过。
+- `已验证` 真实 `google-genai` SDK 被隔离 harness 导向本机 loopback，严格一条 `/v1beta/decisions` 请求；trial 输入哈希未变、输出只含无正文聚合结果、无残留 request intent。runner 报告 external provider requests 为 0。
+- `边界` paid tier、overseas origin 和标签均为临时 synthetic fixture，不是用户账号或生产方核验。此链路不验证真实模型效果、费用、endpoint 支持或 held-out 质量门槛。
+- `下一步` G3 仍需获准 development/held-out 数据、独立标签/仲裁、接收用途授权、预算和预设门槛；满足后再验证真实 endpoint 与开销并完成检索/译文盲评。
+
+## 2026-11-28 Gemini Decision 1 probe 输入 token 观测
+
+- `已实现` `/api` 保存的 Decision binding probe 会将 SDK 返回的有效 `usage.total_input_tokens` 通过现有 probe 结果字段传给 TUI；无效或缺失时不补值。摘要明确这是 SDK 报告的输入 token 数，不是费用金额，也不表示 completion token 数。
+- `已验证` API pool/probe/Windows TTY 定向测试 180 项通过；Windows keyboard TTY 本机 loopback 显示 fixture 返回的 37 input tokens，并确认 Noul/Choice/Score、profile 不变和合成凭据隔离。整仓单测 1,528 项运行、9 项能力跳过、0 失败。
+- `已验证` mock E2E runner `tests\run_tests.py`：7 项通过、0 失败（220.506 秒，退出码 0）；负向内容拦截/段落错配日志是预期 fixture 输出，未调用真实 Google。
+- `范围` 不改 profile schema、Decision 用途、授权或请求 payload；没有真实 Google 请求。缺少 token 观测不阻止 probe 成功，也不能由 token 数推算费用或模型质量。
+- `下一步` G3 仍需获批 development/held-out 数据、独立标签/仲裁、接收用途授权、预算与事前门槛；须另行确认真实端点用量字段及费用，再做检索和译文质量评测。
+
+## 2026-11-28 Embedding 2 probe 与 runtime token gate 对齐
+
+- `已实现` saved-binding `/api` probe 在发送 Gemini Embedding 2 向量请求前调用与运行时相同的 `countTokens` fail-closed 预检。计数与 embedding 使用同一份带 document 前缀的内容；预检失败时 probe 明确失败且不发向量请求。
+- `已验证` API pool/probe/Windows TTY 定向回归 178 项通过；Windows 真实键盘 TTY 的 loopback 成功与 429 场景均核验 countTokens → embedding 顺序、profile 不变和凭据隔离。整仓单测 1,526 项运行、9 项平台能力跳过、0 失败。
+- `范围` 该增量只修正配置 probe 与运行时的契约一致性；不改 profile schema、授权、向量身份或 D1 策略。loopback 不等于真实 Google endpoint 验证。
+- `未完成` Gemini D1 的实际排序收益、Embedding 2 的真实 token endpoint 兼容性/调用开销、检索指标及其对译文质量的影响仍未知。G3 继续等待获批样本、独立标签/仲裁、接收用途授权、预算与事前门槛。
+- `下一步` G3 前置齐备后先做 synthetic endpoint probe 与成本/延迟记录，再冻结 development 策略并在 held-out 上评估；扩展 D1 生产用途或切换 Embedding snapshot 必须通过对应质量门槛。
+
+## 2026-11-28 Google Interactions 当前版本复核
+
+- `已核对` Google 当前文档仍推荐新项目使用 Interactions API；核心 endpoint 同时支持稳定版 `v1` 与 `v1beta`。截至 2026 年 11 月 SDK major release 默认使用 `v1`，而 Models API 的模型列表仍为 `/v1beta/models`。
+- `已确认` 仓库默认 `/v1/interactions`、显式 beta Base URL 保留 `/v1beta/interactions`、模型目录 `/v1beta/models`，与当前 API reference 一致，无需切换协议或改造 profile。此前方案已限定此 adapter 只覆盖 stateless text generation (`store=false`)，不代表已实现 Interactions 的状态会话、工具、多模态或流式能力。
+- `已核对` Decisions API 当前仍为 Beta (`POST /v1beta/decisions`)，对共享输入支持 `noul`、`choice`、`score` 三类 typed question；现有 D1 专用 SDK 路由和 API probe 符合该契约。
+- `验证边界` 依据 Google 官方文档于 2026-11-28 复核；未访问真实 endpoint、账户或模型。详细来源与代码对照见[开发记录](development.md#2026-11-28-google-interactions-当前版本复核)。
+
+## 2026-11-28 R8b-1 普通知识抽取来源拒绝顺序
+
+- `已补齐` 普通知识抽取 route 在 `source_text` grant 已授权、模型来源为 `unknown` 时，须于 Key 读取、章节发现/读取和 client 创建前拒绝。新增入口回归并断言没有创建输出目录；全书预算化抽取已有独立 unknown-origin 测试。
+- `已补齐` TM Embedding paired trial 默认 route 在写入 `sent_unknown` intent 前验证来源与 grant；新增测试使用合成 Gemini binding 和 `unknown` model origin，确认不解析 Key、不创建 client、不写任何 trial artifact。该测试直接调用 `execute_trial()`；原 CLI happy-path 用例 mock 了 `_query_binding()`，因此不足以验证 CLI 的真实 route 预检顺序。
+- `已补齐` TM Embedding 双 profile CLI 的拒绝顺序覆盖 candidate origin 为 `unknown` 和缺少 `source_text` grant 两种情况；baseline route 先完成授权预检，candidate 拒绝后不解析 candidate Key、不写 candidate map 或 trial intent/artifact，也不启动向量请求。
+- `已验证` 知识抽取模块 48 项、TM Embedding trial 模块 19 项通过；R8b 外发职责组合 618 项运行、2 项 Windows 能力跳过；整仓单测 1,524 项运行、9 项能力跳过、0 失败。没有运行真实 Provider；本次未重跑 E2E。
+- `当前边界` 本条补齐知识抽取与 TM Embedding trial 的两个拒绝顺序单元，不等于 R8b-1 总矩阵完成。
+- `下一步` 继续核实其余实际 Provider 调用入口的 payload、grant、source/protocol、Key 读取顺序及可达 fallback；不扩授权或添加未经业务规则支持的复杂路由。
+
+## 2026-11-28 R8b-1 AI rework 来源拒绝顺序
+
+- `已补齐` 返工职责的显式 route 在完整三类 grants 但来源 `unknown` 时，于 API Key 读取前拒绝；由 `tests/test_pipeline_contracts.py` 锁定这一契约。
+- `已验证` `tests.test_pipeline_contracts`：185 项通过；pipeline、review/rework、knowledge、metadata、Decision、Embedding、API runtime 与 CLI 外发职责组合回归：615 项运行、2 项平台能力跳过、0 失败。本次仅增测试，整仓验证沿用前一检查点记录，不作为本次全量重跑结果。
+- `当前边界` R8b-1 仍需完成其他外发入口的 payload/grant/source/protocol/fallback 矩阵；本测试不代表矩阵整体验收。
+- `下一步` 继续逐入口核对具体外发 payload 与拒绝路径。G3 质量评测继续要求获批样本、独立标签/仲裁、接收用途授权、预算和事前门槛。
+
+## 2026-11-28 Windows Gemini Decision 1 typed probe 补齐
+
+- `已实现` `/api` 保存后 Decision probe 现在以一条固定 synthetic 输入，在一次 `client.decisions.create()` 请求中同时调用 Noul、Choice、Score。它验证回答类型、概率分布、confidence、Score legend 与期望值一致性；不会用答案是否“正确”推断模型质量。
+- `已实现` 向导发送前说明一次请求内包含三类问题；成功摘要列出已验证类型。Embedding probe 保持独立的单输入路径；profile、职责、grants、正式 RAG 策略均未改变。
+- `已验证` Windows keyboard TTY `tests\run_windows_api_pool_tui_smoke.py --loopback-decision-probe` 实走 saved-binding `/api` 管理菜单，完成显式发送确认和一条本机 `/v1beta/decisions` SDK 请求；probe 显示三类响应并保持 profile 字节不变。loopback fixture 与 runner 的 profile 快照断言已同步修正。
+- `已验证` Windows 定向 `tests.test_api_pool_probe tests.test_api_pool tests.test_api_protocols`：187 项通过；D1/Embedding/RAG/evaluator/API/TTY 扩展回归：393 项通过。整仓 `.venv\Scripts\python.exe scripts\run_unit_tests.py`：1,520 项运行、9 项平台能力跳过、0 失败（158.910 秒）；`.venv\Scripts\python.exe tests\run_tests.py`：7 项 mock E2E 通过、0 失败（224.207 秒，退出码 0）。SDK loopback 只访问随机 `127.0.0.1`，无外部 Google 请求。
+- `验证边界` 一次 synthetic probe 仅证明当前 endpoint 返回三类可解析结构，不代表 Decision 排序准确、Embedding 召回变好、账户配额/费用或生产可用性。用户仍须显式确认发送；不发送项目原文/译文/TM。
+- `下一步` 继续 G3 隔离评测：须先有获准 development/held-out 样本、独立标签/仲裁、Google 接收用途授权、预算和预先量化门槛；不要据 probe 放宽 D1 生产排序/审核用途。当前接入与阶段边界见[Decision 评测契约](decision-ranking-evaluation.md)及[路线图](roadmap.md#2026-11-28-windows-gemini-decision-1-typed-probe-补齐)。
+
+## 2026-11-28 R8b-1 终审来源拒绝顺序
+
+- `已补齐` AI 终审入口新增来源为 `unknown` 时的拒绝顺序回归：provider grants 已含 `source_text`、`translation_text`、`book_knowledge`，仍必须在读 reviewer Key、建 client 或加载审核上下文前拒绝。运行时代码原有 preflight 顺序未改。
+- `已验证` `tests.test_translation_review.TranslationReviewTests.test_ai_review_rejects_unknown_origin_before_key_or_context_access` 与缺 grant 配对用例通过；整个 `tests.test_translation_review` 为 83 项运行、1 项平台能力跳过、0 失败。当前全量单测为 1,519 项运行、9 项平台能力跳过、0 失败。
+- `当前边界` 这只补齐 AI 终审入口的一种拒绝边界，不代表 R8b-1 的 action × payload × grant × source/protocol × fallback 矩阵完成。未运行真实 Provider；G3 仍等待获准样本、用途授权、独立标签/仲裁、预算和事前门槛。
+- `下一步` 继续逐项检查其他外部调用入口缺少的来源、协议和 fallback 拒绝断言；按[开发记录](development.md#2026-11-28-r8b-1-终审来源拒绝顺序)续接。
+
 ## 2026-11-27 Windows HTTP consent 按活动 action 路由限定
 
 - `已实现` runtime 对完整 profile 的 HTTP route 继续做结构校验，但公网 HTTP 同意只针对进入当前 Provider 子进程环境的已分配职责及 fallback routes。未分配 route 不读取 Key，也不要求本次运行同意；子进程包含全部已分配职责 routes，故确认范围不一定只对应单个阶段的请求。
@@ -42,7 +458,7 @@
 
 | 阶段 | 范围与交付物 | 依赖 | 完成标准与验证 | 风险与回滚 |
 | --- | --- | --- | --- | --- |
-| R8b-1 payload 与 grant 矩阵 | 为每个实际执行入口固定其 payload 类别、role 最低 grant、Key 读取顺序和 route identity；补足缺失的旧 profile/拒绝回归 | 从当前调用点及 prompt/context 构造确认真实输入 | 每个外部调用均在取 Key 前通过同一类别/来源门禁；逐入口授权拒绝测试及 pipeline/API pool 定向测试通过 | 不自动扩权或迁移旧 profile；回滚只撤销本阶段代码，不改用户 grants |
+| R8b-1 payload 与 grant 矩阵 | `已验证：本地完成`；实际执行入口与 payload 类别、role 最低 grant、Key 读取顺序、route identity、protocol 与 fallback 测试映射见本页顶部 2026-11-28 交叉表 | 以当前代码、prompt/context 和对应拒绝回归为依据；旧 profile 只验证兼容/拒绝，不自动扩权 | `已通过` 当前 Windows 整仓单测、mock E2E 及各职责/协议定向测试；这不代表真实外部 Provider 验收 | 不自动扩权或迁移旧 profile；仅撤销本阶段变更，不改用户 grants |
 | R8b-2 复杂度职责策略 | 仅在有业务触发条件和收益证据的职责新增复杂 route；先保留现有校对 severe 升级与 strict reflection | 需要明确哪些职责可升复杂、触发条件、额外调用上限及失败门禁；未确认前不新增职责槽 | 每个启用职责有可复现触发器、候选来源/授权检查、协议契约和不回退测试；Windows 隔离 TTY 保存/回读通过 | 多一次调用会增加费用/延迟及数据发送面；可通过关闭新职责恢复原路径，不静默降低 gate |
 | R8b-3 协议、fallback 与 Windows 集成 | 对已配置主/备用 route 验证 provider、endpoint、protocol、payload grants 与可达性；覆盖错误分类、取消/拒绝、保存回读 | R8b-1 完成；按职责确定 fallback 是否允许 | 四种生成协议本地 loopback contract、专用 Google SDK loopback、fallback 边界和隔离 TTY 场景通过；真实 Provider 不作为本地阶段的隐含前提 | URL/protocol 或 fallback 冲突应 fail closed；不改现有 profile，回退本次代码改动即可 |
 | G3 Gemini 质量验收 | D1 的排序/弃权和 Embedding 检索/超长输入策略隔离评测 | 获准 development/held-out 样本、独立标签/仲裁、Google 接收端与用途授权、预算及预设门槛 | dry-run 后冻结策略；held-out 达到事前门槛；译文收益须另做配对盲评 | 条件未齐不发送项目文本；未通过保留 cosine、现有 snapshot 和当前审核边界 |
@@ -223,8 +639,10 @@
 
 ### Gemini Decision 1 集成顺序
 
-- `已核对` 截至 2026-11-26，Google Decisions API reference 仍标为 beta，接口是 `/v1beta/decisions`；一份共享输入可带多项 `noul`、`choice`、`score` 问题，答案携带概率/置信度，输入拦截可由 `prompt_feedback.block_reason` 表示。官方文档：[Decisions API reference](https://ai.google.dev/api/decisions)、[Decisions API guide](https://ai.google.dev/gemini-api/docs/decisions-api)、[官方公告](https://blog.google/innovation-and-ai/technology/developers-tools/gemini-decisions-api/)。
+- `已核对` 2026-11-28 官方 reference 与 guide 仍标 Decisions API 为 Beta、路径 `/v1beta/decisions`。一次共享输入可带独立评估的 `noul`、`choice`、`score` 问题；Choice 必须考虑“无适用选项”的情形，Score 需保存/评估完整等级概率而非只使用期望分。当前指南将 1,000 个问题描述为 API 上限，不能据此放宽本项目数据、候选或 query 边界；官方还说明输入 token 计费、输出 token 为 0。官方来源：[Decisions API reference](https://ai.google.dev/api/decisions)、[Decisions API guide](https://ai.google.dev/gemini-api/docs/decisions-api)、[2026-11-11 公告](https://blog.google/innovation-and-ai/technology/developers-tools/gemini-decisions-api/)。
 - `已实现` 项目数据流是 Embedding/RAG 先产生 cosine 候选，D1 只对 reviewed TM 的至多 8 条原译对做一次共享输入判定，排序后才把 few-shot 例子放入生成模型上下文。生产问题最多 16 个 Noul；隔离 trial 再加 1 个 Choice 与每候选 1 个 Score，最多 25 个问题。继续保持本地 8 候选上限；不以供应商理论问题上限扩大上下文、候选量或外发数据。
+- `已实现` Windows `/api` Decision probe 在兼容端点额外返回该字段时显示 `total_cached_tokens`，用于诊断兼容响应；当前公开 usage 示例未列该字段或 cache binding，因此不把它视为 Google 标准 usage/cache 契约，也不估算费用。
+- `已核对` Decision API 的 create request 使用一个共享输入；本项目已将生产 Noul 和 trial 的 Choice/Score 放在各自的单次请求中。reference 当前列单请求 `POST /v1beta/decisions`，未列独立 Decisions batch route。跨 query 合并会扩大同一次请求的隐私及恢复范围；只有先有端到端性能瓶颈证据和获准 development 评测，才考虑隔离试验。
 - `策略` 第一优先级是在现有 retrieval 用途内比较 Noul、Choice 的 `none_usable` 弃权及 Score 的五档人工校准。若 held-out 证明弃权能降低错误示例污染，再单独实现“本次不注入 TM”的受控开关；若 Score 在人工 0–4 复用等级上有稳定优势，再评估替代排序。两者都不能从 `confidence` 直接推断质量或自动修改当前 `0.8/0.15` 门槛。
 - `策略` 第二优先级才是对已生成译文做封闭 rubric 预检，并把风险项送入现有终审/人工复核。它需要独立的用途授权、source/draft 对照标签、严重问题漏检门槛及请求审计；模型只可升级复核，不能通过、返工或发布。其后才能评估知识证据 triage；它需要 `book_knowledge` 类别授权和候选知识到原文证据的可追溯绑定，当前 Decision binding 不具备此授权。
 - `已实现` G4a 以独立 CLI 执行三项固定译文风险 Noul shadow；当前仅保存数值信号，不接入以上自动/半自动分流。须先检查脱敏 preview 并在统一 CLI 与子命令分别确认；未配置 D1 或数据 tier/grant 不满足时停止。
@@ -954,6 +1372,7 @@ R6–R11 是路线图阶段 0–3 的模型/API 细化工作包，依赖关系�
 | Profile 状态 | `default_profile_path()` 指向的 API 池 JSON | schema 版本、profile 是否可解析；不存在/畸形/旧版本明确报出。禁止输出原始 JSON、credential reference、API Key、完整敏感路径或请求头。 |
 | 职责路由 | JSON allowlist 提取 `assignments`、pool slot 的 `model`、`fallback` | 显示角色→slot→请求 model ID；报告未配置职责。可脱敏 URL，仅显示协议与 host。不得调用 `load_profile()` 或 `read_secret()`。 |
 | 数据授权与来源 | `grants` 和 v6 profile 中的来源声明字段 | 逐 Provider 显示类别集合和来源声明状态/日期；缺失标为 `unknown` 并提示当前高暴露门禁会拒绝，不代替授权或迁移。 |
+| Google 专用路由 | 已保存的 Decision / Google GenAI Embedding binding | 显示 request model ID、protocol、grants 和 Google 数据层级声明；Embedding 另显示 `output_dimensionality` 或 `API 默认`。层级是本机操作者声明，未远端核验；`unknown` 时输出 `API_DIAG_GOOGLE_TIER_UNKNOWN`，明确对应真实请求会被运行时预检拒绝。不显示凭据引用或来源依据文本。 |
 | Tokenizer/模型能力 | `/api-capabilities` 写入的 profile sibling `model-capabilities.json` 和用户指定本地 tokenizer 文件 | 只显示精确 provider/model/endpoint/protocol 绑定、tokenizer 文件名/hash 匹配状态、未认证的来源类型/日期及 context/output 声明。没有登记或 evidence 显示 `未知`；诊断不暴露 tokenizer 路径或来源引用。 |
 | 运行预算/成本 | 当前显式 run 配置或后续只读预算登记 | 调用数/token 上限与费用硬上限（未设置则显示“未设置，按用户默认策略不限”）、计价来源和币种；字段缺失显示 `未知/未设置`。D1 不包含 call/cost 信息，也不查询账户余额。 |
 | 总结 | 上述各区块 | 分列“可继续本地预检”“需要本机非秘密配置”“需要外部网络/服务商验证”，不打印正文或秘密。 |
@@ -1107,3 +1526,11 @@ v6 协议字段已贯通序列化、加载、校验、profile digest 绑定及 v
 - v6 协议字段已从配置到请求构造端到端贯通；未来目录、能力或 reasoning policy 等新字段须在实现前定义 profile 迁移和兼容行为。
 
 W0–W4 在当前 checkout 均有本地实现；W4 的 HTTP 合约与手动失败回退仅用 loopback/synthetic fixture 验证，未访问真实 endpoint，模型目录/能力与服务兼容性仍`未验证`。交互 model ID 长度约束只应用于向导录入，不改 legacy profile schema。W5 因 Ubuntu 交互、真实 D-Bus 和当前 dirty worktree hosted CI 未验收而保持`部分实现`。以上状态不代表本机 profile 已迁移、真实 endpoint 可用或 Provider 能力/质量已确认。
+
+# 历史快照：离线模型资料目录（2026-11-29 实时目录实施前）
+
+- `历史快照` 本节只记录静态小目录首次落地时的状态；当前实现与验证见本文顶部 `2026-11-29 官方公开模型目录自动匹配`。下列命令及能力描述不再代表当前接口。
+- `official_model_catalog.py` 收录少量按官方页面核验的模型规格；匹配使用精确模型 ID。渠道别名可在运行 `scripts/configure_api_pool.py --manage-capabilities --official-model-id <官方模型ID>` 时显式指定，登记前需确认；该映射不证明渠道实际模型身份。
+- 能力登记 v3 分别记录 tokenizer、上下文和最大输出的来源，保留 v1/v2 读取；混合保存时旧记录携带既有来源迁移，不推断新的来源。官方资料未证实的字段保持未知。Google 的输入 token 上限不等同于本项目的总上下文窗口。
+- 目录随代码发布，当前没有自动或手动网络刷新、tokenizer 下载、Provider token 计数回退或完整厂商覆盖；也不会自动填写国内/海外模型来源分类。现有知识预算仍要求匹配的本地 tokenizer，缺失时继续阻断。以上能力属于后续工作，不能视为已实现。
+- 官方资料核验入口：[OpenAI GPT-4.1](https://developers.openai.com/api/docs/models/gpt-4.1)、[Gemini 2.5 Flash](https://ai.google.dev/gemini-api/docs/models/gemini-2.5-flash)、[Claude Sonnet 4.5](https://platform.claude.com/docs/en/models/sonnet-4-5/overview)；后者页面标记模型已弃用。官方型号规格不保证第三方渠道实现一致。
