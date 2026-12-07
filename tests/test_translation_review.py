@@ -1857,6 +1857,7 @@ class TranslationReviewTests(unittest.TestCase):
             ),
             patch.object(ai_translation_review.Config, "PROOFREAD_MODEL", None),
             patch.object(ai_translation_review.Config, "REWORK_MODEL", None),
+            patch.object(ai_translation_review.Config, "STYLE_MODEL", None),
             patch.object(
                 ai_translation_review.Config,
                 "COMPLEX_PROOFREAD_MODEL",
@@ -1950,6 +1951,7 @@ class TranslationReviewTests(unittest.TestCase):
             ),
             patch.object(ai_translation_review.Config, "PROOFREAD_MODEL", None),
             patch.object(ai_translation_review.Config, "REWORK_MODEL", None),
+            patch.object(ai_translation_review.Config, "STYLE_MODEL", None),
             patch.object(
                 ai_translation_review.Config,
                 "COMPLEX_PROOFREAD_MODEL",
