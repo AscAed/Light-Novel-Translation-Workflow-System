@@ -2869,14 +2869,14 @@ async def extract_knowledge(
                 os.path.basename(provenance_path): _sha256_text(provenance_text),
             }
         )
-        
+
     print(
         "Extraction complete!\n"
         f"Draft glossary saved to: {glossary_path}\n"
         f"Draft summary saved to: {summary_path}\n"
         f"Draft provenance saved to: {provenance_path}"
     )
-        
+
 def main():
     try:
         import argparse
