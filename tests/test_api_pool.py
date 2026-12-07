@@ -3215,6 +3215,7 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
             clear=True,
         ), patch.object(Config, "INITIAL_MODEL", "pool:translator"), \
              patch.object(Config, "FINAL_REVIEW_MODEL", "pool:reviewer"), \
+             patch.object(Config, "STYLE_MODEL", None), \
              patch.object(Config, "PROVIDER_DATA_POLICY", policy):
             with self.assertRaisesRegex(PermissionError, "origin is unknown"):
                 validate_final_review_provider_configuration()

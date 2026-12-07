@@ -1665,12 +1665,17 @@ def validate_final_review_provider_configuration(
     reviewer, reviewer_url, reviewer_identity = _resolve_provider_route_identity(
         model
     )
-    compared_routes = (
+    compared_routes = [
         ("translation", Config.INITIAL_MODEL),
         ("proofreading", Config.PROOFREAD_MODEL),
         ("rework", Config.REWORK_MODEL),
         ("complex proofreading", Config.COMPLEX_PROOFREAD_MODEL),
-    )
+        ("polishing", Config.STYLE_MODEL),
+    ]
+    if Config.STRICT_REFLECTION_MODE and Config.REFLECTION_MODEL:
+        compared_routes.append(
+            ("reflection", Config.REFLECTION_MODEL)
+        )
     for role, configured_model in compared_routes:
         if not configured_model:
             continue

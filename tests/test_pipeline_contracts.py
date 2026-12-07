@@ -290,6 +290,7 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
                     patch.object(Config, "PROOFREAD_MODEL", None),
                     patch.object(Config, "REWORK_MODEL", None),
                     patch.object(Config, "COMPLEX_PROOFREAD_MODEL", None),
+                    patch.object(Config, "STYLE_MODEL", None),
                 ):
                     with self.assertRaisesRegex(
                         ValueError,
@@ -297,7 +298,7 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
                     ):
                         validate_final_review_provider_configuration()
 
-    def test_final_review_rejects_shared_proofread_rework_and_complex_routes(self):
+    def test_final_review_rejects_shared_draft_generation_routes(self):
         reviewer_identity = (
             "https",
             "reviewer.example",
@@ -309,6 +310,8 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
             ("PROOFREAD_MODEL", "pool:proofreader"),
             ("REWORK_MODEL", "pool:reworker"),
             ("COMPLEX_PROOFREAD_MODEL", "pool:complex"),
+            ("STYLE_MODEL", "pool:style"),
+            ("REFLECTION_MODEL", "pool:reflection"),
         )
         identities = {
             "pool:reviewer": reviewer_identity,
@@ -340,6 +343,20 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
                 "/v1",
                 "complex",
             ),
+            "pool:style": (
+                "https",
+                "style.example",
+                443,
+                "/v1",
+                "style",
+            ),
+            "pool:reflection": (
+                "https",
+                "reflection.example",
+                443,
+                "/v1",
+                "reflection",
+            ),
         }
 
         for role, conflicting_model in route_models:
@@ -348,8 +365,13 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
                 "PROOFREAD_MODEL": "pool:proofreader",
                 "REWORK_MODEL": None,
                 "COMPLEX_PROOFREAD_MODEL": None,
+                "STYLE_MODEL": "pool:style",
+                "REFLECTION_MODEL": None,
+                "STRICT_REFLECTION_MODE": False,
             }
             configured_models[role] = conflicting_model
+            if role == "REFLECTION_MODEL":
+                configured_models["STRICT_REFLECTION_MODE"] = True
             case_identities = dict(identities)
             case_identities[conflicting_model] = reviewer_identity
             routes = {
@@ -400,6 +422,13 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
             "/v1",
             "translator",
         )
+        style_identity = (
+            "https",
+            "style.example",
+            443,
+            "/v1",
+            "stylist",
+        )
         reviewer_route = SimpleNamespace(
             provider_id="reviewer",
             api_key_env="REVIEWER_API_KEY",
@@ -407,6 +436,10 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
         translator_route = SimpleNamespace(
             provider_id="translator",
             api_key_env="TRANSLATOR_API_KEY",
+        )
+        style_route = SimpleNamespace(
+            provider_id="stylist",
+            api_key_env="STYLE_API_KEY",
         )
         with (
             patch(
@@ -418,6 +451,11 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
                         "http://127.0.0.1:6006/v1",
                         translator_identity,
                     ),
+                    (
+                        style_route,
+                        "http://127.0.0.1:6006/v1",
+                        style_identity,
+                    ),
                 ],
             ) as resolve_route,
             patch("pipeline._is_loopback_url", return_value=True),
@@ -426,13 +464,18 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
             patch.object(Config, "PROOFREAD_MODEL", None),
             patch.object(Config, "REWORK_MODEL", None),
             patch.object(Config, "COMPLEX_PROOFREAD_MODEL", None),
+            patch.object(Config, "STYLE_MODEL", "pool:stylist"),
             patch.object(Config, "PROVIDER_DATA_POLICY", {}),
         ):
             validate_final_review_provider_configuration("pool:reviewer-override")
 
         self.assertEqual(
             [call.args[0] for call in resolve_route.call_args_list],
-            ["pool:reviewer-override", "pool:translator"],
+            [
+                "pool:reviewer-override",
+                "pool:translator",
+                "pool:stylist",
+            ],
         )
         authorize.assert_called_once()
 
@@ -480,6 +523,7 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
             patch.object(Config, "PROOFREAD_MODEL", None),
             patch.object(Config, "REWORK_MODEL", None),
             patch.object(Config, "COMPLEX_PROOFREAD_MODEL", None),
+            patch.object(Config, "STYLE_MODEL", None),
             patch.object(
                 Config,
                 "PROVIDER_DATA_POLICY",
