@@ -202,6 +202,7 @@ class ApiPoolPlatformTests(unittest.TestCase):
             None,
         )
         vault = {}
+        output = io.StringIO()
 
         def save_secret(target, value):
             vault[target] = value
@@ -222,13 +223,14 @@ class ApiPoolPlatformTests(unittest.TestCase):
         ), patch(
             "api_pool_store.read_secret",
             side_effect=lambda target: vault[target],
-        ):
+        ), contextlib.redirect_stdout(output):
             result = configure_api_pool.main([])
 
             profile_path = default_profile_path()
+            self.assertEqual(result, 0, output.getvalue())
+            self.assertTrue(profile_path.is_file(), output.getvalue())
             profile = json.loads(profile_path.read_text(encoding="utf-8"))
 
-        self.assertEqual(result, 0)
         self.assertEqual(profile["version"], CURRENT_PROFILE_VERSION)
         self.assertNotIn("synthetic-key", profile_path.read_text(encoding="utf-8"))
         self.assertEqual(len(vault), 1)

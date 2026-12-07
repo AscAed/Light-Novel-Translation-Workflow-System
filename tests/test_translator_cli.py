@@ -850,21 +850,24 @@ class TranslatorCliTests(unittest.TestCase):
 
         argv = runner.call_args.args[0]
         self.assertEqual(
-            argv,
+            argv[:2],
             [
                 translator_cli.sys.executable,
                 str(translator_cli.REPO_ROOT / "scripts" / "label_tm_decision.py"),
-                str(worksheet.resolve()),
-                str(output_path),
-                "--reviewer",
-                "reviewer-01",
-                "--human-score-output",
-                str(score_path.resolve()),
             ],
         )
+        self.assertTrue(Path(argv[2]).samefile(worksheet))
+        self.assertEqual(Path(argv[3]).name, output_path.name)
+        self.assertTrue(Path(argv[3]).parent.samefile(root))
+        self.assertEqual(
+            argv[4:7],
+            ["--reviewer", "reviewer-01", "--human-score-output"],
+        )
+        self.assertEqual(Path(argv[7]).name, score_path.name)
+        self.assertTrue(Path(argv[7]).parent.samefile(root))
         self.assertFalse(runner.call_args.kwargs["shell"])
         self.assertIn("不读取 API profile/凭据、不联网", output.getvalue())
-        self.assertIn(str(score_path.resolve()), output.getvalue())
+        self.assertIn(score_path.name, output.getvalue())
         translator_cli.load_saved_provider_environment.assert_not_called()
 
     def test_tm_decision_label_rejects_existing_default_score_sidecar(self):
