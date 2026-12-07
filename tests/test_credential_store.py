@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import credential_store
-from api_pool_store import default_profile_path
+from api_pool_store import CURRENT_PROFILE_VERSION, default_profile_path
 from pipeline import validate_provider_base_url
 from scripts import configure_api_pool
 from windows_credentials import CredentialStoreError
@@ -229,7 +229,7 @@ class ApiPoolPlatformTests(unittest.TestCase):
             profile = json.loads(profile_path.read_text(encoding="utf-8"))
 
         self.assertEqual(result, 0)
-        self.assertEqual(profile["version"], 6)
+        self.assertEqual(profile["version"], CURRENT_PROFILE_VERSION)
         self.assertNotIn("synthetic-key", profile_path.read_text(encoding="utf-8"))
         self.assertEqual(len(vault), 1)
         self.assertEqual(stat.S_IMODE(profile_path.stat().st_mode), 0o600)

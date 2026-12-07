@@ -536,7 +536,11 @@ class ModelCapabilityStoreTests(unittest.TestCase):
     def test_legacy_tokenizer_is_marked_unverified_on_v5_migration(self):
         legacy_record = {
             **_record(
-                tokenizer_path="C:/synthetic/tokenizer.json",
+                tokenizer_path=str(
+                    Path(tempfile.gettempdir())
+                    / "synthetic-tokenizers"
+                    / "tokenizer.json"
+                ),
                 tokenizer_sha256="a" * 64,
             ),
             "reasoning": unknown_reasoning_capability(),
@@ -569,7 +573,11 @@ class ModelCapabilityStoreTests(unittest.TestCase):
         record = {
             **_record(
                 request_model_id="gemini-3.6-flash",
-                tokenizer_path="C:/synthetic/tokenizer.json",
+                tokenizer_path=str(
+                    Path(tempfile.gettempdir())
+                    / "synthetic-tokenizers"
+                    / "tokenizer.json"
+                ),
                 tokenizer_sha256="a" * 64,
             ),
             "reasoning": unknown_reasoning_capability(),

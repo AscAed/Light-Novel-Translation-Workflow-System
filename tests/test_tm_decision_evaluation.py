@@ -1046,7 +1046,10 @@ class TranslationMemoryDecisionEvaluationTests(unittest.TestCase):
             self.assertNotIn("q-dev-1", captured["stdout"])
             self.assertNotIn('"a"', captured["stdout"])
             self.assertEqual(captured["stderr"], "")
-            self.assertIn(os.fspath(labels_path), output.getvalue())
+            self.assertIn(
+                os.fspath(labels_path.resolve()),
+                output.getvalue(),
+            )
 
     def test_cli_prints_aggregate_report_and_rejects_invalid_input(self):
         with tempfile.TemporaryDirectory() as temporary_directory:

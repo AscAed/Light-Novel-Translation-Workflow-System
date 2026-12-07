@@ -25,17 +25,27 @@
 
 ## 验证结果
 
-- 完整单元测试：1,808 项，11 项跳过，0 失败。
-- 本机 loopback mock E2E：7 项通过，约 267 秒。
+- 初始自检快照：完整单元测试 1,808 项、11 项跳过、0 失败；loopback mock E2E 7 项通过，约 267 秒。
 - 定向测试：`story_summary_review` 29 项通过；`translation_plan_content_review` 8 项、1 项跳过；恢复脚本 10 项、1 项跳过。
 - 44 个变更 Python 文件编译通过；依赖检查、CLI 帮助、`git diff --check` 通过。
 - Markdown 本地链接目标检查结果见[开发与验证](../development.md)。
 - 测试使用合成数据和本机 mock。测试通过不证明真实 Provider 可用、作品语义质量合格或生产部署可运行。
+
+## PR #71 review 跟进
+
+- 复核基线：分支 `codex/translation-workflow-audit-20261117`，HEAD `8f9f51b5ffe0a2eae05850ab96a1fdad0ef3aa17`。Codex review 的 3 条活动意见均对应当前代码问题。
+- `已修复` `api_protocol_client.py`：按网络块读完响应后再解析 JSON，并持续执行 16 MiB 总量限制，避免一次 `read(n)` 只收到首块时误判为完整响应。新增分块 loopback HTTP 回归。
+- `已修复` `scripts/generate_metadata_translation_candidate.py`：适配没有 `close` 方法、同步关闭及异步关闭的客户端；关闭也失败时保留原始生成异常。新增对应回归。
+- `已修复` `scripts/review_knowledge_candidates.py`：将超预算候选按实际 tokenizer 和请求预算拆成完整覆盖的证据包，逐包校验并保存 checkpoint，再保守汇总候选决定。报告校验会重建并核对分片决定；恢复测试确认无需重复调用 Provider。
+- 同轮保留 7 个跨平台测试修正，针对 Windows/Unix 临时路径和 profile 配置差异。
+- 跟进验证：完整单元测试 1,811 项、11 项跳过、0 失败；loopback mock E2E 7 项通过，用时 236.547 秒；上述 3 个修复模块共 82 项定向测试通过。负向 E2E 子进程失败是被测试断言的预期场景，不计作 unittest 失败。
+- 仅使用合成数据和本机 mock；没有调用真实 Provider、读取作品正文或验证生产环境。当前提交的 hosted CI 结果应以 GitHub 对应 commit 的工作流记录为准。
 
 ## 未验证与后续边界
 
 - 未发现仓库内有 Web、应用安装包、容器编排或云平台部署配置；实际目标环境及生产运行未知。
 - Provider endpoint、账号额度、凭据、模型映射、外发授权和真实翻译质量未验证。
 - 作品级 K5-5 状态只知截至 2026-12-02 的历史记录；本轮未访问作品目录，当前状态未知。
-- CI 工作流配置已检查，但本轮没有触发 hosted CI。跨平台本机行为、Linux Secret Service 和未锁定依赖的未来解析组合未由 Windows 测试覆盖。
-- 截至 2026-12-07 的只读 GitHub 查询，PR #71 仍为开放且 mergeable，没有正式审批；本轮本地提交不推送、不更新该 PR，也不合并。
+- 初始自检没有触发 hosted CI；本轮后续提交的 CI 状态按推送后的精确 commit 查询。Windows 本机验证不覆盖 Linux Secret Service 和未锁定依赖的未来解析组合。
+- 上述 PR 状态描述只记录各自查询时点；审批、CI 和合并状态以 GitHub 当前记录为准。
+- 先前对 `b0978ff` 的 Codex Security 扫描因审查 artifact 不可用而未完成（0/40 receipts）；该失败不代表扫描通过，本轮变更也没有独立安全扫描结论。

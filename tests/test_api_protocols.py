@@ -1,6 +1,7 @@
 import json
 import os
 import threading
+import time
 import unittest
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -567,7 +568,17 @@ class _ProtocolHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(response_body)))
         self.end_headers()
-        self.wfile.write(response_body)
+        chunks = self.server.response_chunks.get(self.path)
+        if chunks is None:
+            self.wfile.write(response_body)
+            return
+        if b"".join(chunks) != response_body:
+            raise AssertionError("Configured response chunks do not match the body.")
+        for index, chunk in enumerate(chunks):
+            self.wfile.write(chunk)
+            self.wfile.flush()
+            if index + 1 < len(chunks):
+                time.sleep(0.02)
 
     def log_message(self, _format, *_args):
         return
@@ -578,6 +589,7 @@ def _protocol_server():
     server = ThreadingHTTPServer(("127.0.0.1", 0), _ProtocolHandler)
     server.requests = []
     server.responses = {}
+    server.response_chunks = {}
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -589,6 +601,44 @@ def _protocol_server():
 
 
 class ApiProtocolClientTests(unittest.IsolatedAsyncioTestCase):
+    async def test_response_json_is_accumulated_across_network_chunks(self):
+        payload = {
+            "id": "response-chunked",
+            "status": "completed",
+            "output_text": "chunked response",
+            "usage": {"input_tokens": 4, "output_tokens": 2},
+        }
+        response_body = json.dumps(payload).encode("utf-8")
+        with _protocol_server() as server:
+            server.responses["/v1/responses"] = (200, payload)
+            server.response_chunks["/v1/responses"] = [
+                response_body[:7],
+                response_body[7:19],
+                response_body[19:],
+            ]
+            client = ApiProtocolClient(
+                base_url=f"http://127.0.0.1:{server.server_port}/v1",
+                api_key="synthetic-key",
+                protocol="openai-responses",
+                timeout=2,
+                max_retries=0,
+            )
+            with patch.dict(
+                os.environ,
+                {
+                    "NO_PROXY": "127.0.0.1,localhost",
+                    "no_proxy": "127.0.0.1,localhost",
+                },
+            ):
+                response = await client.chat.completions.create(
+                    model="synthetic-model",
+                    messages=[{"role": "user", "content": "synthetic"}],
+                )
+        self.assertEqual(
+            response.choices[0].message.content,
+            "chunked response",
+        )
+
     async def test_gemini_fallback_posts_stable_interactions_contract(self):
         from pipeline import Config, UnifiedAgent
 

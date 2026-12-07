@@ -671,7 +671,7 @@ class TranslatorCliTests(unittest.TestCase):
                 "--review-form",
                 str(forms[1].resolve()),
                 "--output",
-                str(target),
+                str(target.resolve()),
             ],
         )
         self.assertFalse(kwargs["shell"])
@@ -859,12 +859,12 @@ class TranslatorCliTests(unittest.TestCase):
                 "--reviewer",
                 "reviewer-01",
                 "--human-score-output",
-                str(score_path),
+                str(score_path.resolve()),
             ],
         )
         self.assertFalse(runner.call_args.kwargs["shell"])
         self.assertIn("不读取 API profile/凭据、不联网", output.getvalue())
-        self.assertIn(str(score_path), output.getvalue())
+        self.assertIn(str(score_path.resolve()), output.getvalue())
         translator_cli.load_saved_provider_environment.assert_not_called()
 
     def test_tm_decision_label_rejects_existing_default_score_sidecar(self):
@@ -1182,12 +1182,25 @@ class TranslatorCliTests(unittest.TestCase):
 
     def test_metadata_import_and_review_use_fixed_script_arguments(self):
         runner = Mock(return_value=Mock(returncode=0))
-        context = {"metadata_plan": "D:\\project\\Workflow\\Plans\\plan.json"}
+        project_root = Path(self.profile_directory.name).resolve()
+        plan_path = (
+            project_root
+            / "Workflow"
+            / "Plans"
+            / "plan.json"
+        )
+        source_root = project_root / "SourceArchive"
+        translation_path = (
+            project_root
+            / "Translations"
+            / "translated.json"
+        )
+        context = {"metadata_plan": str(plan_path)}
         output = io.StringIO()
         import_answers = iter(
             (
                 "",
-                "D:\\translation input\\translated.json",
+                str(translation_path),
                 "imported.json",
                 "yes",
             )
@@ -1208,12 +1221,12 @@ class TranslatorCliTests(unittest.TestCase):
             ),
         )
         self.assertIn(
-            "D:\\translation input\\translated.json",
+            str(translation_path.resolve()),
             runner.call_args.args[0],
         )
         self.assertEqual(
             context["metadata_candidate"],
-            "D:\\project\\Workflow\\Plans\\imported.json",
+            str((plan_path.parent / "imported.json").resolve()),
         )
 
         runner.reset_mock()
@@ -1222,7 +1235,7 @@ class TranslatorCliTests(unittest.TestCase):
                 "1",
                 "",
                 "imported.json",
-                "D:\\project\\SourceArchive",
+                str(source_root),
                 "catalog.json",
                 "",
                 "review-template.json",
@@ -1252,11 +1265,13 @@ class TranslatorCliTests(unittest.TestCase):
 
     def test_metadata_review_finalize_and_publish_update_context(self):
         runner = Mock(return_value=Mock(returncode=0))
+        project_root = Path(self.profile_directory.name).resolve()
+        plan_path = project_root / "Workflow" / "Plans" / "plan.json"
+        candidate_path = plan_path.parent / "candidate.json"
+        source_root = project_root / "SourceArchive"
         context = {
-            "metadata_plan": "D:\\project\\Workflow\\Plans\\plan.json",
-            "metadata_candidate": (
-                "D:\\project\\Workflow\\Plans\\candidate.json"
-            ),
+            "metadata_plan": str(plan_path),
+            "metadata_candidate": str(candidate_path),
         }
         output = io.StringIO()
         review_answers = iter(
@@ -1264,7 +1279,7 @@ class TranslatorCliTests(unittest.TestCase):
                 "2",
                 "",
                 "",
-                "D:\\project\\SourceArchive",
+                str(source_root),
                 "catalog.json",
                 "",
                 "review-template.json",
@@ -1285,7 +1300,7 @@ class TranslatorCliTests(unittest.TestCase):
         self.assertIn("--report-name", review_command)
         self.assertEqual(
             context["metadata_review"],
-            "D:\\project\\Workflow\\Plans\\review.json",
+            str((plan_path.parent / "review.json").resolve()),
         )
 
         runner.reset_mock()
@@ -1294,7 +1309,7 @@ class TranslatorCliTests(unittest.TestCase):
                 "",
                 "",
                 "",
-                "D:\\project\\SourceArchive",
+                str(source_root),
                 "catalog.json",
                 "",
                 "approved-metadata.json",
@@ -1321,38 +1336,47 @@ class TranslatorCliTests(unittest.TestCase):
         self.assertIn("approved-metadata.json", publish_command)
         self.assertEqual(
             context["metadata_artifact"],
-            "D:\\project\\Metadata\\approved-metadata.json",
+            str(
+                (project_root / "Metadata" / "approved-metadata.json").resolve()
+            ),
         )
 
     def test_metadata_epub_candidate_binds_approved_inputs_and_limits(self):
         runner = Mock(return_value=Mock(returncode=0))
         output = io.StringIO()
         with tempfile.TemporaryDirectory() as temporary_root:
-            input_root = Path(temporary_root) / "Translations"
+            project_root = Path(temporary_root).resolve()
+            input_root = project_root / "Translations"
             input_root.mkdir()
             (input_root / "catalog.json").write_text("{}", encoding="utf-8")
+            metadata_plan = (
+                project_root / "Workflow" / "Plans" / "plan.json"
+            )
+            metadata_candidate = metadata_plan.parent / "candidate.json"
+            metadata_review = metadata_plan.parent / "review.json"
+            metadata_artifact = project_root / "Metadata" / "approved.json"
+            source_root = project_root / "SourceArchive"
+            output_root = project_root / "EPUBCandidates"
             context = {
                 "translation_root": str(input_root),
-                "metadata_plan": "D:\\project\\Workflow\\Plans\\plan.json",
-                "metadata_candidate": (
-                    "D:\\project\\Workflow\\Plans\\candidate.json"
-                ),
-                "metadata_review": "D:\\project\\Workflow\\Plans\\review.json",
-                "metadata_artifact": "D:\\project\\Metadata\\approved.json",
+                "metadata_plan": str(metadata_plan),
+                "metadata_candidate": str(metadata_candidate),
+                "metadata_review": str(metadata_review),
+                "metadata_artifact": str(metadata_artifact),
             }
             prompts = []
             answers = iter(
                 (
                     "",
                     "catalog.json",
-                    "D:\\project\\SourceArchive",
+                    str(source_root),
                     "catalog.json",
                     "",
                     "",
                     "",
                     "",
                     "",
-                    "D:\\project\\EPUBCandidates",
+                    str(output_root),
                     "",
                     "",
                     "",
@@ -1382,7 +1406,10 @@ class TranslatorCliTests(unittest.TestCase):
             ),
         )
         self.assertIn("--metadata-artifact", command)
-        self.assertIn("approved.json", command)
+        self.assertEqual(
+            command[command.index("--metadata-artifact") + 1],
+            metadata_artifact.name,
+        )
         self.assertIn("--max-chapter-bytes", command)
         self.assertIn("16777216", command)
         self.assertIn("--timeout-seconds", command)
@@ -1412,6 +1439,10 @@ class TranslatorCliTests(unittest.TestCase):
         self.assertIn("未启动构建", output.getvalue())
 
     def test_metadata_generation_preflights_then_executes_exact_registered_route(self):
+        project_root = Path(self.profile_directory.name).resolve()
+        metadata_plan = project_root / "Workflow" / "Plans" / "plan.json"
+        metadata_candidate = metadata_plan.parent / "candidate.json"
+        archive_root = project_root / "archive"
         route = {
             "slot": "main",
             "provider_id": "pool-main",
@@ -1423,7 +1454,7 @@ class TranslatorCliTests(unittest.TestCase):
             "protocol": "openai-compatible-chat",
             "model_origin_class": "overseas",
             "roles": ("METADATA_TRANSLATION_MODEL",),
-            "tokenizer_path": "D:\\tokenizers\\synthetic.json",
+            "tokenizer_path": str(project_root / "tokenizers" / "synthetic.json"),
             "tokenizer_sha256": "a" * 64,
             "context_window_tokens": 8192,
             "max_output_tokens": 2048,
@@ -1458,7 +1489,7 @@ class TranslatorCliTests(unittest.TestCase):
             "PROVIDER_DATA_POLICY": json.dumps(
                 {"pool-main": ["source_text"]}
             ),
-            "TRANSLATORAI_API_PROFILE_PATH": "C:\\synthetic\\api-pool.json",
+            "TRANSLATORAI_API_PROFILE_PATH": str(project_root / "api-pool.json"),
             "TRANSLATORAI_API_PROFILE_SHA256": "d" * 64,
             "METADATA_TRANSLATION_MODEL": "pool:main",
         }
@@ -1469,11 +1500,11 @@ class TranslatorCliTests(unittest.TestCase):
             )
         )
         output = io.StringIO()
-        context = {"metadata_plan": "D:\\project\\Workflow\\Plans\\plan.json"}
+        context = {"metadata_plan": str(metadata_plan)}
         answers = iter(
             (
                 "1",
-                "D:\\archive",
+                str(archive_root),
                 "catalog.json",
                 "",
                 "",
@@ -1528,7 +1559,7 @@ class TranslatorCliTests(unittest.TestCase):
         )
         self.assertEqual(
             context["metadata_candidate"],
-            "D:\\project\\Workflow\\Plans\\candidate.json",
+            str(metadata_candidate.resolve()),
         )
         self.assertIn("服务商不会强制执行", output.getvalue())
         self.assertNotIn("synthetic-key", output.getvalue())
@@ -3170,7 +3201,10 @@ class TranslatorCliTests(unittest.TestCase):
         self.assertIn("必填项为空", output.getvalue())
 
     def test_translation_review_prepare_uses_run_default_and_fixed_arguments(self):
-        context = {"translation_run": "D:\\Runs\\run 1"}
+        run_directory = (
+            Path(self.profile_directory.name).resolve() / "Runs" / "run 1"
+        )
+        context = {"translation_run": str(run_directory)}
         runner = Mock(return_value=Mock(returncode=0))
         output = io.StringIO()
         answers = iter(("", "episode-0001", "yes"))
@@ -3194,16 +3228,16 @@ class TranslatorCliTests(unittest.TestCase):
                     / "prepare_translation_review.py"
                 ),
                 "--run-directory",
-                "D:\\Runs\\run 1",
+                str(run_directory),
                 "--episode-id",
                 "episode-0001",
             ],
         )
         self.assertFalse(kwargs["shell"])
-        self.assertEqual(context["translation_run"], "D:\\Runs\\run 1")
+        self.assertEqual(context["translation_run"], str(run_directory))
         self.assertEqual(
             context["draft_review"],
-            "D:\\Runs\\run 1\\Reviews\\episode-0001.json",
+            str(run_directory / "Reviews" / "episode-0001.json"),
         )
         self.assertIn("所有决定保持 pending", output.getvalue())
         self.assertIn("不调用 Provider", output.getvalue())
@@ -3416,7 +3450,10 @@ class TranslatorCliTests(unittest.TestCase):
         self.assertIn("检查该运行目录的 ReviewDecisions/", output.getvalue())
 
     def test_translation_review_finalize_uses_fixed_arguments_and_updates_context(self):
-        context = {"translation_run": "D:\\Runs\\run 1"}
+        run_directory = (
+            Path(self.profile_directory.name).resolve() / "Runs" / "run 1"
+        )
+        context = {"translation_run": str(run_directory)}
         runner = Mock(return_value=Mock(returncode=0))
         output = io.StringIO()
         answers = iter(
@@ -3450,19 +3487,23 @@ class TranslatorCliTests(unittest.TestCase):
                     / "finalize_translation_review.py"
                 ),
                 "--run-directory",
-                "D:\\Runs\\run 1",
+                str(run_directory),
             ],
         )
         self.assertIn("--independence-confirmed", args[0])
         self.assertIn('"sensitive_content":"pass"', args[0][-1])
         self.assertFalse(kwargs["shell"])
-        self.assertEqual(context["translation_run"], "D:\\Runs\\run 1")
-        self.assertTrue(
-            context["draft_review"].endswith(
-                "\\ReviewApprovals\\"
-                + hashlib.sha256(b"episode-0001").hexdigest()
-                + ".json"
-            )
+        self.assertEqual(context["translation_run"], str(run_directory))
+        self.assertEqual(
+            Path(context["draft_review"]).resolve(),
+            (
+                run_directory
+                / "ReviewApprovals"
+                / (
+                    hashlib.sha256(b"episode-0001").hexdigest()
+                    + ".json"
+                )
+            ).resolve(),
         )
         self.assertIn("未经身份认证", output.getvalue())
 

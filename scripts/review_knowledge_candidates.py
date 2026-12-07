@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from book_bundles import load_verified_ai_book_bundle  # noqa: E402
 from knowledge_ai_review import (  # noqa: E402
     KNOWLEDGE_REVIEW_SYSTEM_PROMPT,
+    _MAX_CANDIDATES,
     build_knowledge_review_candidates,
     candidate_paragraphs,
     render_knowledge_review_prompt,
@@ -29,6 +30,7 @@ from knowledge_batching import (  # noqa: E402
     plan_paragraph_batches,
     validate_batch_budget,
 )
+from knowledge_contracts import MAX_KNOWLEDGE_EVIDENCE_PER_ITEM  # noqa: E402
 from knowledge_cost_budget import estimate_knowledge_cost_budget  # noqa: E402
 from knowledge_evidence_scope import synthesis_evidence_contract_sha256  # noqa: E402
 from knowledge_extraction_execution import lock_knowledge_review  # noqa: E402
@@ -439,7 +441,13 @@ def _review_plan(
         safety_margin_tokens=safety_margin_tokens,
         message_overhead_tokens=message_overhead_tokens,
     )
-    paragraphs = candidate_paragraphs(candidates)
+    review_candidates = _packetize_review_candidates(
+        candidates,
+        tokenizer=tokenizer,
+        input_token_limit=input_token_limit,
+        message_overhead_tokens=message_overhead_tokens,
+    )
+    paragraphs = candidate_paragraphs(review_candidates)
     batches = plan_paragraph_batches(
         paragraphs,
         tokenizer=tokenizer,
@@ -467,6 +475,7 @@ def _review_plan(
         "message_overhead_tokens": message_overhead_tokens,
         "max_input_tokens_per_request": input_token_limit,
         "review_candidate_count": len(candidates),
+        "review_packet_count": len(review_candidates),
         "review_batch_count": len(batches),
         "minimum_provider_calls": len(batches),
         "estimated_review_input_tokens": sum(batch_tokens),
@@ -498,6 +507,259 @@ def _review_plan(
             "Approximate tokenizer opt-in requires an approximate capability."
         )
     return plan
+
+
+def _packetize_review_candidates(
+    candidates: list[dict],
+    *,
+    tokenizer,
+    input_token_limit: int,
+    message_overhead_tokens: int,
+) -> list[dict]:
+    if not isinstance(candidates, list) or not candidates:
+        raise ValueError("Knowledge review requires candidates.")
+    candidate_ids = []
+    for candidate in candidates:
+        if not isinstance(candidate, dict):
+            raise ValueError("Knowledge review candidate is malformed.")
+        candidate_id = candidate.get("candidate_id")
+        if not isinstance(candidate_id, str):
+            raise ValueError("Knowledge review candidate ID is invalid.")
+        candidate_ids.append(candidate_id)
+    if len(set(candidate_ids)) != len(candidate_ids):
+        raise ValueError("Knowledge review candidate IDs must be unique.")
+
+    packet_ids = set(candidate_ids)
+    review_candidates = []
+
+    def packet_candidate(candidate, packet_index, packet_count, evidence):
+        source_id = candidate["candidate_id"]
+        packet_digest = hashlib.sha256(
+            f"{source_id}\0{packet_index}".encode("utf-8")
+        ).hexdigest()
+        packet_id = f"P{packet_digest[:32]}"
+        if packet_id in packet_ids:
+            packet_id = f"P{packet_digest}"
+        if packet_id in packet_ids:
+            raise ValueError("Knowledge review packet ID collision.")
+        result = {
+            **candidate,
+            "candidate_id": packet_id,
+            "source_candidate_id": source_id,
+            "evidence_packet_index": packet_index,
+            "evidence_packet_count": packet_count,
+            "evidence": list(evidence),
+        }
+        return result
+
+    def packet_size(candidate):
+        paragraph = candidate_paragraphs([candidate])
+        user_text = render_knowledge_review_prompt(paragraph)
+        return (
+            count_message_tokens(
+                tokenizer,
+                KNOWLEDGE_REVIEW_SYSTEM_PROMPT,
+                user_text,
+            )
+            + message_overhead_tokens
+        )
+
+    for candidate in candidates:
+        if not isinstance(candidate, dict):
+            raise ValueError("Knowledge review candidate is malformed.")
+        if packet_size(candidate) <= input_token_limit:
+            review_candidates.append(candidate)
+            continue
+
+        evidence = candidate.get("evidence")
+        if not isinstance(evidence, list) or not evidence:
+            raise BatchBudgetError(
+                "A knowledge review candidate exceeds the configured "
+                "per-request token budget."
+            )
+
+        evidence_groups = []
+        current_group = []
+        for item in evidence:
+            trial_group = [*current_group, item]
+            trial = packet_candidate(
+                candidate,
+                len(evidence_groups) + 1,
+                len(evidence),
+                trial_group,
+            )
+            if packet_size(trial) <= input_token_limit:
+                current_group = trial_group
+                continue
+            if not current_group:
+                raise BatchBudgetError(
+                    "A knowledge review evidence paragraph exceeds the "
+                    "configured per-request token budget."
+                )
+            evidence_groups.append(current_group)
+            current_group = [item]
+            trial = packet_candidate(
+                candidate,
+                len(evidence_groups) + 1,
+                len(evidence),
+                current_group,
+            )
+            if packet_size(trial) > input_token_limit:
+                raise BatchBudgetError(
+                    "A knowledge review evidence paragraph exceeds the "
+                    "configured per-request token budget."
+                )
+        evidence_groups.append(current_group)
+
+        packet_count = len(evidence_groups)
+        for packet_index, group in enumerate(evidence_groups, start=1):
+            packet = packet_candidate(
+                candidate,
+                packet_index,
+                packet_count,
+                group,
+            )
+            if packet_size(packet) > input_token_limit:
+                raise BatchBudgetError(
+                    "A knowledge review evidence packet exceeds the "
+                    "configured per-request token budget."
+                )
+            packet_id = packet["candidate_id"]
+            if packet_id in packet_ids:
+                raise ValueError("Knowledge review packet ID collision.")
+            packet_ids.add(packet_id)
+            review_candidates.append(packet)
+
+    if len(review_candidates) > _MAX_CANDIDATES:
+        raise ValueError("Knowledge review packet count exceeds the limit.")
+    return review_candidates
+
+
+def _aggregate_packet_decisions(
+    packet_candidates: list[dict],
+    packet_decisions: list[dict],
+    candidates: list[dict],
+) -> list[dict]:
+    original_by_id = {item["candidate_id"]: item for item in candidates}
+    grouped = {candidate_id: [] for candidate_id in original_by_id}
+
+    if len(packet_candidates) != len(packet_decisions):
+        raise ValueError("Knowledge review packet decisions are incomplete.")
+    for packet, decision in zip(packet_candidates, packet_decisions):
+        source_id = packet.get("source_candidate_id", packet.get("candidate_id"))
+        if source_id not in original_by_id:
+            raise ValueError("Knowledge review packet has an unknown source candidate.")
+        original = original_by_id[source_id]
+        if "source_candidate_id" not in packet:
+            if packet != original:
+                raise ValueError("Knowledge review candidate changed during planning.")
+            grouped[source_id].append((packet, decision))
+            continue
+
+        packet_index = packet.get("evidence_packet_index")
+        packet_count = packet.get("evidence_packet_count")
+        if (
+            isinstance(packet_index, bool)
+            or not isinstance(packet_index, int)
+            or packet_index < 1
+            or isinstance(packet_count, bool)
+            or not isinstance(packet_count, int)
+            or packet_count < 2
+            or packet_index > packet_count
+            or packet.get("candidate_id") == source_id
+        ):
+            raise ValueError("Knowledge review evidence packet identity is invalid.")
+        expected = {
+            **original,
+            "candidate_id": packet["candidate_id"],
+            "source_candidate_id": source_id,
+            "evidence_packet_index": packet_index,
+            "evidence_packet_count": packet_count,
+            "evidence": packet.get("evidence"),
+        }
+        if _canonical_json(packet) != _canonical_json(expected):
+            raise ValueError("Knowledge review evidence packet changed during planning.")
+        grouped[source_id].append((packet, decision))
+
+    aggregated = []
+    for candidate in candidates:
+        candidate_id = candidate["candidate_id"]
+        rows = grouped[candidate_id]
+        if not rows:
+            raise ValueError("Knowledge review omitted a candidate or evidence packet.")
+        packetized_rows = [
+            "source_candidate_id" in packet
+            for packet, _decision in rows
+        ]
+        if not any(packetized_rows):
+            if len(rows) != 1:
+                raise ValueError("Knowledge review duplicated a candidate decision.")
+            aggregated.append(rows[0][1])
+            continue
+        if not all(packetized_rows):
+            raise ValueError("Knowledge review mixed complete and packetized candidates.")
+
+        rows.sort(key=lambda row: row[0]["evidence_packet_index"])
+        packet_count = rows[0][0]["evidence_packet_count"]
+        if (
+            len(rows) != packet_count
+            or any(row[0]["evidence_packet_count"] != packet_count for row in rows)
+            or [row[0]["evidence_packet_index"] for row in rows]
+            != list(range(1, packet_count + 1))
+        ):
+            raise ValueError("Knowledge review evidence packet set is incomplete.")
+        packet_evidence = [
+            item
+            for packet, _decision in rows
+            for item in packet["evidence"]
+        ]
+        original_evidence = candidate.get("evidence", [])
+        if packet_evidence != original_evidence:
+            raise ValueError("Knowledge review evidence packets do not cover the source.")
+
+        decisions = [decision for _packet, decision in rows]
+        if all(item["decision"] == "approved" for item in decisions):
+            outcome = "approved"
+            rationale = "Every evidence packet directly supports the candidate."
+        elif any(item["decision"] == "rejected" for item in decisions):
+            outcome = "rejected"
+            rationale = "At least one evidence packet contradicts the candidate."
+        else:
+            outcome = "escalated"
+            rationale = "At least one evidence packet lacks sufficient direct support."
+        citation_decisions = decisions
+        if outcome in {"rejected", "escalated"}:
+            citation_decisions = [
+                *[
+                    item
+                    for item in decisions
+                    if item["decision"] == outcome
+                ],
+                *[
+                    item
+                    for item in decisions
+                    if item["decision"] != outcome
+                ],
+            ]
+        evidence_ids = []
+        seen_evidence_ids = set()
+        for item in citation_decisions:
+            for evidence_id in item["evidence_ids"]:
+                if evidence_id not in seen_evidence_ids:
+                    seen_evidence_ids.add(evidence_id)
+                    evidence_ids.append(evidence_id)
+        aggregated.append(
+            {
+                "candidate_id": candidate_id,
+                "decision": outcome,
+                "evidence_ids": evidence_ids[:MAX_KNOWLEDGE_EVIDENCE_PER_ITEM],
+                "rationale": rationale,
+            }
+        )
+    return validate_knowledge_review_decisions(
+        {"decisions": aggregated},
+        candidates,
+    )
 
 
 def _run_identity(
@@ -812,6 +1074,15 @@ def _validate_existing_report(
     provider_fingerprint: str,
     generation_options: dict,
 ) -> dict:
+    packet_candidates = [
+        json.loads(paragraph.text)
+        for batch in plan["batches"]
+        for paragraph in batch["paragraphs"]
+    ]
+    packetized = any(
+        "source_candidate_id" in item
+        for item in packet_candidates
+    )
     expected_fields = {
         "schema_version",
         "artifact_status",
@@ -835,11 +1106,18 @@ def _validate_existing_report(
         "decisions",
         "reviewed_at_utc",
     }
+    if packetized:
+        expected_fields.update(
+            {
+                "review_packet_count",
+                "packet_decisions_sha256",
+            }
+        )
     if (
         not isinstance(existing, dict)
         or set(existing) != expected_fields
         or type(existing.get("schema_version")) is not int
-        or existing["schema_version"] != 1
+        or existing["schema_version"] != (2 if packetized else 1)
     ):
         raise ValueError("Existing knowledge review output does not match.")
 
@@ -901,15 +1179,31 @@ def _validate_existing_report(
             }
         )
 
-    checkpoint_decisions = validate_knowledge_review_decisions(
-        {"decisions": checkpoint_decisions},
-        candidates,
-    )
+    if packetized:
+        checkpoint_decisions = validate_knowledge_review_decisions(
+            {"decisions": checkpoint_decisions},
+            packet_candidates,
+        )
+        expected_packet_decisions_sha256 = hashlib.sha256(
+            _canonical_json(checkpoint_decisions)
+        ).hexdigest()
+        report_source_decisions = _aggregate_packet_decisions(
+            packet_candidates,
+            checkpoint_decisions,
+            candidates,
+        )
+    else:
+        checkpoint_decisions = validate_knowledge_review_decisions(
+            {"decisions": checkpoint_decisions},
+            candidates,
+        )
+        expected_packet_decisions_sha256 = None
+        report_source_decisions = checkpoint_decisions
     report_decisions = validate_knowledge_review_decisions(
         {"decisions": existing.get("decisions")},
         candidates,
     )
-    if report_decisions != checkpoint_decisions:
+    if report_decisions != report_source_decisions:
         raise ValueError(
             "Existing knowledge review decisions do not match their checkpoints."
         )
@@ -946,6 +1240,15 @@ def _validate_existing_report(
         or existing.get("candidate_completeness_assessed") is not False
         or existing.get("independent_reviewer_established") is not False
         or existing.get("candidate_count") != len(candidates)
+        or (
+            packetized
+            and (
+                type(existing.get("review_packet_count")) is not int
+                or existing.get("review_packet_count") != len(packet_candidates)
+                or existing.get("packet_decisions_sha256")
+                != expected_packet_decisions_sha256
+            )
+        )
         or _canonical_json(existing.get("decision_counts"))
         != _canonical_json(decision_counts)
         or any(
@@ -1099,7 +1402,16 @@ async def _execute_review_locked(
             generation_options=generation_options or {},
         )
 
-    all_decisions = []
+    packet_candidates = [
+        json.loads(paragraph.text)
+        for batch in plan["batches"]
+        for paragraph in batch["paragraphs"]
+    ]
+    packetized = any(
+        "source_candidate_id" in item
+        for item in packet_candidates
+    )
+    packet_decisions = []
     batch_records = []
     calls_made = 0
     calls_reused = 0
@@ -1299,7 +1611,7 @@ async def _execute_review_locked(
         else:
             calls_reused += 1
 
-        all_decisions.extend(checkpoint["decisions"])
+        packet_decisions.extend(checkpoint["decisions"])
         batch_records.append(
             {
                 "batch_index": batch_index,
@@ -1311,9 +1623,18 @@ async def _execute_review_locked(
             }
         )
 
-    all_decisions = validate_knowledge_review_decisions(
-        {"decisions": all_decisions},
-        candidates,
+    packet_decisions = validate_knowledge_review_decisions(
+        {"decisions": packet_decisions},
+        packet_candidates,
+    )
+    all_decisions = (
+        _aggregate_packet_decisions(
+            packet_candidates,
+            packet_decisions,
+            candidates,
+        )
+        if packetized
+        else packet_decisions
     )
     counts = {
         decision: sum(
@@ -1323,7 +1644,7 @@ async def _execute_review_locked(
         for decision in ("approved", "rejected", "escalated")
     }
     report = {
-        "schema_version": 1,
+        "schema_version": 2 if packetized else 1,
         "artifact_status": "complete",
         "run_id": run_id,
         "status": (
@@ -1360,6 +1681,15 @@ async def _execute_review_locked(
         "decisions": all_decisions,
         "reviewed_at_utc": datetime.now(timezone.utc).isoformat(),
     }
+    if packetized:
+        report.update(
+            {
+                "review_packet_count": len(packet_candidates),
+                "packet_decisions_sha256": hashlib.sha256(
+                    _canonical_json(packet_decisions)
+                ).hexdigest(),
+            }
+        )
     report_bytes = _canonical_json(report)
     if len(report_bytes) > _MAX_REVIEW_ARTIFACT_BYTES:
         raise ValueError("Knowledge AI review report exceeds the size limit.")

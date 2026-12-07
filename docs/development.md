@@ -51,11 +51,12 @@ git diff --check
 - `依赖` 当前 Windows 环境 `pip check` 通过。已检查版本：`aiohttp 3.14.5`、`google-genai 3.7.0`、`numpy 2.5.5`、`openai 3.50.0`、`tokenizers 0.23.3`、`prompt_toolkit 3.0.53`、`hf-xet 1.8.0`。
 - `平台` `keyring` 按 `sys_platform == "linux"` 条件安装，本次 Windows 环境未安装；Linux 条件依赖未在本机核验。
 - `范围` 本轮不调用真实 Provider，不读取作品正文，不运行部署或线上服务。
-- `单元测试` `scripts/run_unit_tests.py`：1,808 项，11 项跳过，0 失败，退出码 0。
-- `E2E` `tests/run_tests.py`：7 项 loopback mock 测试通过，退出码 0，用时 266.683 秒。
+- `单元测试` `scripts/run_unit_tests.py`：1,811 项，11 项跳过，0 失败，退出码 0。
+- `E2E` `tests/run_tests.py`：7 项 loopback mock 测试通过，退出码 0，用时 236.547 秒。负向场景会打印子进程失败输出；测试断言其非零退出、阻止部分译文落盘等预期结果。
+- `PR #71 review 回归`：82 项 API 协议、metadata 翻译和知识审核定向测试通过；新增覆盖分块 HTTP 响应、无 `close` 协议适配器、关闭异常保留原始错误、超预算 glossary 证据分片及恢复。
 - `定向测试` `tests.test_story_summary_review` 29 项通过；`tests.test_translation_plan_content_review` 8 项、1 项跳过；`tests.test_recover_legacy_synthesis_checkpoint` 10 项、1 项跳过。跳过项由当前 Windows 符号链接能力限制。
-- `静态检查` 44 个变更 Python 文件编译通过；`pip check`、`run_translator.py --help`、`git diff --check` 通过。
-- `文档` 全仓 Markdown 本地链接目标检查覆盖 482 个文件、1,426 个链接，0 个失效目标。
+- `静态检查` 初始自检的 44 个变更 Python 文件编译通过；本轮 PR review 影响的源码与测试文件编译通过；`pip check`、`run_translator.py --help`、`git diff --check` 通过。
+- `文档` 初始自检记录的 Markdown 本地链接检查覆盖 482 个文件、1,426 个链接。PR review 跟进另检查 Git 已跟踪的 114 个 Markdown 文件、1,425 个本地链接，0 个失效目标；未扫描项目作品数据目录。
 - 发现、修复和验证边界汇总于[2026-12-07 项目自检](audits/2026-12-07-project-self-check.md)。
 
 ## 配置与数据

@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import inspect
 import json
 import os
 import re
@@ -181,12 +182,27 @@ def _load_execution_route(
 
 async def _execute_and_close(client, **kwargs):
     try:
-        return await execute_metadata_translation_generation(
+        result = await execute_metadata_translation_generation(
             client=client,
             **kwargs,
         )
-    finally:
-        await client.close()
+    except BaseException as operation_error:
+        try:
+            await _close_client(client)
+        except BaseException as close_error:
+            raise operation_error from close_error
+        raise
+    await _close_client(client)
+    return result
+
+
+async def _close_client(client):
+    close = getattr(client, "close", None)
+    if not callable(close):
+        return
+    result = close()
+    if inspect.isawaitable(result):
+        await result
 
 
 def main(argv: list[str] | None = None) -> int:

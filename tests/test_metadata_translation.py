@@ -7,7 +7,7 @@ import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from metadata_translation import (
     create_metadata_translation_candidate,
@@ -56,6 +56,7 @@ from scripts.publish_metadata_translation import (
     publish_metadata_translation_artifact,
 )
 from scripts.generate_metadata_translation_candidate import (
+    _execute_and_close,
     main as generate_candidate_main,
 )
 from scripts.build_epub_candidate_with_metadata import (
@@ -108,6 +109,39 @@ class MetadataTranslationTests(unittest.TestCase):
 
         async def close(self):
             return None
+
+    def test_metadata_execution_cleanup_supports_adapters_without_close(self):
+        result = {"status": "completed"}
+        client = SimpleNamespace()
+        with patch(
+            "scripts.generate_metadata_translation_candidate.execute_metadata_translation_generation",
+            new_callable=AsyncMock,
+            return_value=result,
+        ) as execute:
+            self.assertEqual(
+                asyncio.run(_execute_and_close(client)),
+                result,
+            )
+        self.assertIs(execute.await_args.kwargs["client"], client)
+
+        client = SimpleNamespace(close=AsyncMock())
+        with patch(
+            "scripts.generate_metadata_translation_candidate.execute_metadata_translation_generation",
+            new_callable=AsyncMock,
+            return_value=result,
+        ):
+            self.assertEqual(asyncio.run(_execute_and_close(client)), result)
+        client.close.assert_awaited_once()
+
+        original_error = RuntimeError("synthetic generation failure")
+        client = SimpleNamespace(close=AsyncMock(side_effect=OSError("close failed")))
+        with patch(
+            "scripts.generate_metadata_translation_candidate.execute_metadata_translation_generation",
+            new_callable=AsyncMock,
+            side_effect=original_error,
+        ), self.assertRaisesRegex(RuntimeError, "synthetic generation failure"):
+            asyncio.run(_execute_and_close(client))
+        client.close.assert_awaited_once()
 
     def _verified_bundle(self, **overrides):
         work_id = "work-1"

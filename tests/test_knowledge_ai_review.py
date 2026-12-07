@@ -17,6 +17,7 @@ from knowledge_ai_review import (
 )
 from knowledge_batching import SourceParagraph
 from scripts.review_knowledge_candidates import (
+    _aggregate_packet_decisions,
     _execute_review,
     _review_budget,
     _review_plan,
@@ -283,6 +284,172 @@ class KnowledgeAIReviewTests(unittest.TestCase):
         self.assertEqual(plan["minimum_provider_calls"], 1)
         self.assertEqual(plan["max_provider_calls"], 10)
         self.assertEqual(len(plan["batches"]), 1)
+
+    def test_recurring_glossary_evidence_is_packetized_and_aggregated(self):
+        filename = "editions/ai/chapter-1.md"
+        evidence_count = 24
+        paragraphs = {}
+        occurrences = []
+        for index in range(1, evidence_count + 1):
+            source_id = f"C0001P{index:05d}"
+            paragraphs[source_id] = SourceParagraph(
+                source_id=source_id,
+                filename=filename,
+                paragraph_index=index,
+                text=f"Alice speaks about synthetic event {index}.",
+            )
+            occurrences.append(index)
+        candidates = build_knowledge_review_candidates(
+            {"Alice": "爱丽丝"},
+            {
+                "source_files": [{"filename": filename, "source_index": 1}],
+                "glossary_evidence": [
+                    {
+                        "src": "Alice",
+                        "occurrences": [
+                            {
+                                "chapter": filename,
+                                "paragraph_indices": occurrences,
+                            }
+                        ],
+                    }
+                ],
+                "claim_evidence": [],
+            },
+            paragraphs,
+        )
+        plan = _review_plan(
+            candidates,
+            model_id="synthetic-model-v1",
+            tokenizer=CharacterTokenizer(),
+            tokenizer_sha256="a" * 64,
+            context_window_tokens=1300,
+            max_output_tokens=200,
+            safety_margin_tokens=100,
+            message_overhead_tokens=20,
+            max_provider_calls=100,
+        )
+        packets = [
+            json.loads(paragraph.text)
+            for batch in plan["batches"]
+            for paragraph in batch["paragraphs"]
+        ]
+        self.assertGreater(plan["review_packet_count"], plan["review_candidate_count"])
+        self.assertEqual(
+            [
+                evidence["source_id"]
+                for packet in packets
+                for evidence in packet["evidence"]
+            ],
+            [f"C0001P{index:05d}" for index in occurrences],
+        )
+        self.assertTrue(
+            all(
+                batch["input_tokens"] <= plan["max_input_tokens_per_request"]
+                for batch in plan["batches"]
+            )
+        )
+        approved_packet_decisions = [
+            {
+                "candidate_id": packet["candidate_id"],
+                "decision": "approved",
+                "evidence_ids": [packet["evidence"][0]["source_id"]],
+                "rationale": "The cited passage directly supports the term.",
+            }
+            for packet in packets
+        ]
+        self.assertEqual(
+            _aggregate_packet_decisions(
+                packets,
+                approved_packet_decisions,
+                candidates,
+            )[0]["decision"],
+            "approved",
+        )
+
+        async def respond(**request):
+            user_text = request["messages"][1]["content"]
+            packet_records = json.loads(
+                user_text.split("[候选与引用段落 JSON]\n", 1)[1]
+            )
+            decisions = []
+            for packet in packet_records:
+                final_packet = (
+                    packet.get("evidence_packet_index")
+                    == packet.get("evidence_packet_count")
+                )
+                decisions.append(
+                    {
+                        "candidate_id": packet["candidate_id"],
+                        "decision": "escalated" if final_packet else "approved",
+                        "evidence_ids": [
+                            packet["evidence"][0]["source_id"]
+                        ],
+                        "rationale": (
+                            "This evidence packet is inconclusive."
+                            if final_packet
+                            else "The cited passage directly supports the term."
+                        ),
+                    }
+                )
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        finish_reason="stop",
+                        message=SimpleNamespace(
+                            content=json.dumps({"decisions": decisions})
+                        ),
+                    )
+                ],
+                usage=SimpleNamespace(prompt_tokens=None),
+            )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            create = AsyncMock(side_effect=respond)
+            client = SimpleNamespace(
+                chat=SimpleNamespace(
+                    completions=SimpleNamespace(create=create),
+                )
+            )
+            arguments = {
+                "knowledge_root": str(root),
+                "plan": plan,
+                "candidates": candidates,
+                "bundle_identity": {
+                    "source_snapshot_id": "source-v1-" + "b" * 64,
+                    "ai_bundle_id": "ai-v1-" + "c" * 64,
+                    "bundle_set_relative_path": "collections/set/bundle-set.json",
+                    "bundle_set_sha256": "d" * 64,
+                    "ai_bundle_relative_path": "collections/ai/book.json",
+                    "ai_bundle_sha256": "e" * 64,
+                    "episode_count": 1,
+                },
+                "glossary_bytes": b'{"Alice":"Alice"}',
+                "summary_bytes": b"# Summary",
+                "provenance_bytes": b'{"schema_version":1}',
+                "provider_id": "synthetic-provider",
+                "provider_fingerprint": "f" * 64,
+                "generation_options": {},
+                "client": client,
+            }
+            result = asyncio.run(_execute_review(**arguments))
+            self.assertEqual(result["status"], "resolution_required")
+            self.assertEqual(create.await_count, len(plan["batches"]))
+            report_path = root / result["output"]
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertEqual(report["schema_version"], 2)
+            self.assertEqual(report["review_packet_count"], len(packets))
+            self.assertEqual(report["decisions"][0]["candidate_id"], "G000001")
+            self.assertEqual(report["decisions"][0]["decision"], "escalated")
+            self.assertRegex(
+                report["packet_decisions_sha256"],
+                r"^[0-9a-f]{64}$",
+            )
+            resumed = asyncio.run(_execute_review(**arguments))
+            self.assertEqual(resumed["status"], "already_reviewed")
+            self.assertEqual(resumed["provider_calls_made"], 0)
+            self.assertEqual(create.await_count, len(plan["batches"]))
 
     def test_approximate_review_plan_requires_opt_in_and_binds_identity(self):
         options = {

@@ -165,6 +165,7 @@ class ModelCapabilityUiTests(unittest.TestCase):
             profile_path.write_bytes(profile_bytes)
             environment = os.environ.copy()
             environment["LOCALAPPDATA"] = directory
+            environment["XDG_CONFIG_HOME"] = directory
             environment["PYTHONIOENCODING"] = "utf-8"
             script = (
                 Path(__file__).resolve().parents[1]
@@ -280,6 +281,7 @@ class ModelCapabilityUiTests(unittest.TestCase):
             cache_bytes = cache_path.read_bytes()
             environment = os.environ.copy()
             environment["LOCALAPPDATA"] = directory
+            environment["XDG_CONFIG_HOME"] = directory
             environment["PYTHONIOENCODING"] = "utf-8"
             script = (
                 Path(__file__).resolve().parents[1]

@@ -212,7 +212,7 @@ def _tokenizer_identity(
 ):
     return {
         "tokenizer_path": tokenizer_path
-        or str(Path("C:/synthetic-tokenizers") / f"{model_id}.json"),
+        or str(Path(tempfile.gettempdir()) / "synthetic-tokenizers" / f"{model_id}.json"),
         "tokenizer_sha256": tokenizer_sha256,
         "tokenizer_source_model_id": model_id,
         "tokenizer_compatibility": "exact",

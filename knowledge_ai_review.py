@@ -222,6 +222,7 @@ def candidate_paragraphs(candidates: list[dict]) -> list[SourceParagraph]:
 
 def render_knowledge_review_prompt(paragraphs: list[SourceParagraph]) -> str:
     records = []
+    has_evidence_packets = False
     for paragraph in paragraphs:
         try:
             candidate = json.loads(paragraph.text)
@@ -232,8 +233,18 @@ def render_knowledge_review_prompt(paragraphs: list[SourceParagraph]) -> str:
             or candidate.get("candidate_id") != paragraph.source_id
         ):
             raise ValueError("Knowledge review batch candidate identity is invalid.")
+        has_evidence_packets = has_evidence_packets or (
+            "source_candidate_id" in candidate
+            and "evidence_packet_index" in candidate
+        )
         records.append(candidate)
-    return (
+    packet_instruction = (
+        "部分候选是同一候选的证据分片；每次只依据当前分片中的证据判断，"
+        "不得假设其他分片的内容。当前证据不足时必须 escalated。"
+        if has_evidence_packets
+        else ""
+    )
+    return packet_instruction + (
         "审核下列候选。每项必须返回且只能返回一个决定。"
         "evidence_ids 必须来自该候选提供的 source_id；"
         "rationale 简洁说明判定依据，不引用或复述任何来源原文。\n"

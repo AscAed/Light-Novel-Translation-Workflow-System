@@ -853,8 +853,8 @@ class TranslationReviewTests(unittest.TestCase):
         self.assertEqual(report["episode_id"], self.episode_id)
         self.assertEqual(report["translation_file"], "episode-0001.md")
         self.assertEqual(
-            Path(report["output_path"]),
-            self.translation_root / "episode-0001.md",
+            Path(report["output_path"]).resolve(),
+            (self.translation_root / "episode-0001.md").resolve(),
         )
         self.assertFalse(report["output_exists"])
         self.assertFalse((self.translation_root / "episode-0001.md").exists())

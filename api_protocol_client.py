@@ -16,6 +16,7 @@ from api_protocols import (
 
 
 _MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+_RESPONSE_READ_CHUNK_BYTES = 64 * 1024
 # Generation POSTs do not share a cross-provider idempotency contract.
 _DEFAULT_RETRIES = 0
 
@@ -156,11 +157,18 @@ class ApiProtocolClient:
                         raise ApiProtocolResponseError(
                             "Provider response exceeded the configured size limit."
                         )
-                    body = await response.content.read(_MAX_RESPONSE_BYTES + 1)
-                    if len(body) > _MAX_RESPONSE_BYTES:
-                        raise ApiProtocolResponseError(
-                            "Provider response exceeded the configured size limit."
-                        )
+                    body_chunks = []
+                    body_size = 0
+                    async for chunk in response.content.iter_chunked(
+                        _RESPONSE_READ_CHUNK_BYTES
+                    ):
+                        body_size += len(chunk)
+                        if body_size > _MAX_RESPONSE_BYTES:
+                            raise ApiProtocolResponseError(
+                                "Provider response exceeded the configured size limit."
+                            )
+                        body_chunks.append(chunk)
+                    body = b"".join(body_chunks)
         except ApiProtocolStatusError:
             raise
         except ApiProtocolResponseError:
