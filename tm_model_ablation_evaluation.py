@@ -98,17 +98,6 @@ def evaluate_model_ablation(
         index_order_field="candidate_order",
         label="candidate Decision",
     )
-    if {
-        query_id: record["split"]
-        for query_id, record in baseline_decisions.items()
-    } != {
-        query_id: record["split"]
-        for query_id, record in candidate_decisions.items()
-    }:
-        raise ValueError(
-            "Baseline and candidate Decision captures must cover the same queries."
-        )
-
     joined = []
     for embedding_record in embedding_records:
         query_id = embedding_record["query_id"]

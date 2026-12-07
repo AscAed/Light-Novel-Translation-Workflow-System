@@ -218,6 +218,11 @@ def _read_chapter(
         text = content.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise ValueError("A translation chapter is not valid UTF-8.") from exc
+    _validate_chapter_text(text, chapter, expected_title)
+    return content
+
+
+def _validate_chapter_text(text, chapter, expected_title=None):
     first_line = next((line.strip() for line in text.splitlines() if line.strip()), "")
     title = chapter["title"] if expected_title is None else expected_title
     if first_line != f"# {title}":
@@ -228,7 +233,6 @@ def _read_chapter(
         raise ValueError(
             "Embedded media and resource references are not supported by this candidate builder."
         )
-    return content
 
 
 def _replace_chapter_h1(content, title):
@@ -790,6 +794,12 @@ def build_epub_candidate(
             source_content
             if source_title == chapter["title"]
             else _replace_chapter_h1(source_content, chapter["title"])
+        )
+        if len(content) > max_chapter_bytes:
+            raise ValueError("A translation chapter exceeds its byte limit.")
+        _validate_chapter_text(
+            content.decode("utf-8"),
+            chapter,
         )
         total_bytes += len(content)
         if total_bytes > max_total_bytes:

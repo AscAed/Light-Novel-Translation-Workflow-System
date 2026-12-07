@@ -858,6 +858,53 @@ class EpubCandidateTests(unittest.TestCase):
 
         self.assertFalse(self.output_root.exists())
 
+    def test_rejects_resource_markup_in_approved_chapter_titles(self):
+        provenance = {
+            "artifact_sha256": "a" * 64,
+            "plan_sha256": "b" * 64,
+            "candidate_sha256": "c" * 64,
+            "review_sha256": "d" * 64,
+            "quality_rules_sha256": "e" * 64,
+            "artifact_source_snapshot": {
+                "catalog_sha256": "f" * 64,
+                "manifest_sha256": "0" * 64,
+            },
+            "current_source_snapshot": {
+                "catalog_sha256": "1" * 64,
+                "manifest_sha256": "2" * 64,
+            },
+            "field_lineage": {
+                "episode.episode-1.title": {
+                    "source_version_id": "episode-v1",
+                    "source_sha256": "3" * 64,
+                }
+            },
+        }
+        malicious_titles = (
+            "![title](https://example.invalid/image.png)",
+            '<img src="https://example.invalid/image.png">',
+            '<audio src="https://example.invalid/audio.mp3"></audio>',
+        )
+
+        for title in malicious_titles:
+            with self.subTest(title=title):
+                self.catalog["chapters"][0]["title"] = title
+                self._write_catalog()
+
+                with self.assertRaisesRegex(
+                    ValueError,
+                    "Image markup|resource references",
+                ):
+                    self._build(
+                        metadata_translation_provenance=provenance,
+                        chapter_source_titles={
+                            "episode-1": "Chapter One",
+                            "episode-2": "Chapter Two",
+                        },
+                    )
+
+                self.assertFalse(self.output_root.exists())
+
     def test_rejects_reference_style_markdown_images(self):
         (self.input_root / "chapter-1.md").write_text(
             "# Chapter One\n\n![cover][cover]\n\n[cover]: cover.png\n",

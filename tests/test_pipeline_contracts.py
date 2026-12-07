@@ -1353,7 +1353,14 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
                 await agent.call("source text")
         agent._call_gemini.assert_not_awaited()
 
-    @patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}, clear=True)
+    @patch.dict(
+        os.environ,
+        {
+            "GEMINI_API_KEY": "test-key",
+            FALLBACK_ENV: "pool:backup",
+        },
+        clear=True,
+    )
     async def test_agent_can_disable_all_provider_fallbacks(self):
         error = make_api_status_error(503)
         agent = UnifiedAgent(
@@ -1369,6 +1376,7 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
                 await agent.call("source text")
 
         self.assertIs(raised.exception, error)
+        agent._call_primary.assert_awaited_once()
         agent._call_gemini.assert_not_awaited()
 
     @patch.dict(os.environ, {}, clear=True)

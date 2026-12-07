@@ -75,7 +75,7 @@ G2 用于回答：在同一组查询和候选上，当前 cosine、现有 Noul �
   --query-groups C:\private\d1\query-groups.json
 ```
 
-三个 gold 必须属于同一 dataset；Embedding index ID 必须分别匹配 D1 gold 的 `cosine_index_id`；两份 D1 gold 必须使用完全相同的 Decision model、policy 与阈值。对每条被比较 query，D1 `cosine_order` 和 candidate IDs 必须与对应 Embedding 的实际排名完全相符，人工标签也必须一致。排名至少含两个候选的 query 必须同时有两份 D1 capture；少于两个候选时按运行时行为视为未调用并保留 cosine。任何不匹配均拒绝整份评测。CLI/TUI 要求三份 gold 与可选 group sidecar 都只含当前选择的一个 split，因此 development 阶段不会读取 held-out 标签。
+三个 gold 必须属于同一 dataset；Embedding index ID 必须分别匹配 D1 gold 的 `cosine_index_id`；两份 D1 gold 必须使用完全相同的 Decision model、policy 与阈值。对每条被比较 query，D1 `cosine_order` 和 candidate IDs 必须与对应 Embedding 的实际排名完全相符，人工标签也必须一致。每个 embedding arm 独立校验：该 arm 排名至少含两个候选时必须有对应 D1 capture；少于两个候选时按运行时行为视为未调用并保留 cosine。因此两份 capture 不必覆盖完全相同的 query，但每个符合调用条件的 arm/query 组合都必须有 capture。任何不匹配均拒绝整份评测。CLI/TUI 要求三份 gold 与可选 group sidecar 都只含当前选择的一个 split，因此 development 阶段不会读取 held-out 标签。
 
 报告分别比较两种向量索引上的 cosine、Noul、Choice、Score，计算 relevance、faithfulness、usable 的 top-1、Hit Rate@k、MRR@k，以及 Embedding 主效应、各索引下的 D1 增益和两者交互差值。它同时汇总每侧 D1 请求/状态、input/cached token、已提供的账单金额和 Embedding+D1 配对耗时；缺失费用不推算。CLI/TUI 提供三个操作：只看 development；重新计算并展示 development 报告后，输入 `FREEZE DEVELOPMENT` 创建冻结；以及冻结后输入 `RUN HELD_OUT ONCE` 运行并登记 held-out。
 

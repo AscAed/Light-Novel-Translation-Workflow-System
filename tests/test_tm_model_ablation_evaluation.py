@@ -414,6 +414,37 @@ class TranslationMemoryModelAblationTests(unittest.TestCase):
                 missing,
             )
 
+    def test_allows_independent_decision_capture_coverage_per_embedding_arm(self):
+        embedding = copy.deepcopy(self.embedding)
+        embedding["records"][0]["candidate_order"] = ["b"]
+        candidate_decision = copy.deepcopy(self.candidate_decision)
+        candidate_decision["records"] = [
+            record
+            for record in candidate_decision["records"]
+            if record["query_id"] != "q-one"
+        ]
+
+        report = evaluate_model_ablation(
+            embedding,
+            self.baseline_decision,
+            candidate_decision,
+        )
+
+        development = report["splits"]["development"]
+        self.assertEqual(development["query_count"], 3)
+        self.assertEqual(
+            development["decision_requests"]["baseline_embedding"][
+                "request_count"
+            ],
+            3,
+        )
+        self.assertEqual(
+            development["decision_requests"]["candidate_embedding"][
+                "request_count"
+            ],
+            2,
+        )
+
     def test_held_out_requires_matching_held_out_decision_captures(self):
         with self.assertRaisesRegex(ValueError, "capture is required exactly"):
             evaluate_model_ablation(
