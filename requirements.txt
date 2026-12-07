@@ -1,4 +1,7 @@
 aiohttp
-google-genai
+google-genai>=3.6.1,<4
 numpy
 openai
+tokenizers
+prompt_toolkit>=3.0.53,<4
+keyring>=25.7,<26; sys_platform == "linux"

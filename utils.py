@@ -11,9 +11,23 @@ from typing import List, Optional
 PROVIDER_DATA_CATEGORIES = frozenset(
     {"source_text", "translation_text", "book_knowledge", "evaluation_samples"}
 )
+HIGH_EXPOSURE_DATA_CATEGORIES = PROVIDER_DATA_CATEGORIES
+LOW_EXPOSURE_DATA_CATEGORIES = frozenset()
+PROVIDER_DATA_EXPOSURE_LEVELS = frozenset({"low", "high", "unknown"})
 KNOWLEDGE_DRAFT_FILENAMES = frozenset(
     {"glossary_draft.json", "story_summary_draft.md"}
 )
+
+
+def _reject_duplicate_json_object_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(
+                "PROVIDER_DATA_POLICY contains duplicate JSON object keys."
+            )
+        result[key] = value
+    return result
 
 
 def reject_knowledge_draft_path(path, role: str) -> None:
@@ -45,7 +59,10 @@ def parse_provider_data_policy(value) -> dict[str, frozenset[str]]:
     """Parse explicit per-provider grants for book-data categories."""
     if isinstance(value, str):
         try:
-            value = json.loads(value)
+            value = json.loads(
+                value,
+                object_pairs_hook=_reject_duplicate_json_object_keys,
+            )
         except json.JSONDecodeError as exc:
             raise ValueError("PROVIDER_DATA_POLICY must be a JSON object.") from exc
     if not isinstance(value, dict):
@@ -54,7 +71,7 @@ def parse_provider_data_policy(value) -> dict[str, frozenset[str]]:
     policy = {}
     for provider, categories in value.items():
         if not isinstance(provider, str) or not re.fullmatch(
-            r"[A-Za-z0-9_-]+", provider
+            r"[A-Za-z0-9_.-]+", provider
         ):
             raise ValueError("PROVIDER_DATA_POLICY contains an invalid provider ID.")
         provider_id = provider.lower()
@@ -80,20 +97,8 @@ def parse_provider_data_policy(value) -> dict[str, frozenset[str]]:
     return policy
 
 
-def require_provider_data_authorized(
-    provider_id: Optional[str],
-    data_categories,
-    policy: dict[str, frozenset[str]],
-    *,
-    endpoint_is_local: bool = False,
-) -> None:
-    """Block external provider calls unless every data category is authorized."""
-    if endpoint_is_local:
-        return
-    if not provider_id:
-        raise PermissionError(
-            "External provider calls require a provider ID and explicit data categories."
-        )
+def classify_provider_data_exposure(data_categories) -> str:
+    """Classify provider payload data; unclassified content is never low exposure."""
     if isinstance(data_categories, str):
         requested_categories = {data_categories}
     elif data_categories is None:
@@ -103,16 +108,95 @@ def require_provider_data_authorized(
         if any(not isinstance(category, str) for category in category_values):
             raise ValueError("Provider data categories must be text values.")
         requested_categories = set(category_values)
-    if not requested_categories:
-        raise PermissionError(
-            f"External provider '{provider_id}' requires declared data categories."
-        )
+
     unknown_categories = requested_categories - PROVIDER_DATA_CATEGORIES
     if unknown_categories:
         raise ValueError(
             "Unknown provider data categories: "
             + ", ".join(sorted(unknown_categories))
             + "."
+        )
+    if not requested_categories:
+        return "unknown"
+    if requested_categories <= LOW_EXPOSURE_DATA_CATEGORIES:
+        return "low"
+    if requested_categories & HIGH_EXPOSURE_DATA_CATEGORIES:
+        return "high"
+    return "unknown"
+
+
+def require_provider_origin_for_exposure(
+    provider_id,
+    model_id,
+    exposure: str,
+) -> None:
+    """Require explicit overseas model origin for high or unknown exposure."""
+    if (
+        not isinstance(exposure, str)
+        or exposure not in PROVIDER_DATA_EXPOSURE_LEVELS
+    ):
+        raise ValueError("Provider data exposure must be low, high, or unknown.")
+    if exposure == "low":
+        return
+
+    from api_pool import model_origin_class_for_provider
+
+    origin_class = model_origin_class_for_provider(provider_id, model_id)
+    if origin_class != "overseas":
+        label = "High" if exposure == "high" else "Unknown"
+        raise PermissionError(
+            f"{label}-exposure book data requires a model explicitly "
+            "classified as overseas; configured model origin is "
+            f"{origin_class}."
+        )
+
+
+def select_model_for_complexity(normal_model, complex_model, complexity: str):
+    """Select only an explicitly configured complex route; never infer fallback."""
+    if complexity == "normal":
+        if not normal_model:
+            raise ValueError("Normal-complexity tasks require a normal model.")
+        return normal_model
+    if complexity == "complex":
+        return complex_model or None
+    raise ValueError("Task complexity must be normal or complex.")
+
+
+def require_provider_data_authorized(
+    provider_id: Optional[str],
+    data_categories,
+    policy: dict[str, frozenset[str]],
+    *,
+    model_id: Optional[str] = None,
+    endpoint_is_local: bool = False,
+) -> None:
+    """Block external provider calls unless every data category is authorized."""
+    if isinstance(data_categories, str):
+        requested_categories = {data_categories}
+    elif data_categories is None:
+        requested_categories = set()
+    else:
+        category_values = list(data_categories)
+        if any(not isinstance(category, str) for category in category_values):
+            raise ValueError("Provider data categories must be text values.")
+        requested_categories = set(category_values)
+
+    exposure = classify_provider_data_exposure(requested_categories)
+    if requested_categories:
+        require_provider_origin_for_exposure(
+            provider_id,
+            model_id,
+            exposure,
+        )
+    if endpoint_is_local:
+        return
+    if not provider_id:
+        raise PermissionError(
+            "External provider calls require a provider ID and explicit data categories."
+        )
+    if not requested_categories:
+        raise PermissionError(
+            f"External provider '{provider_id}' requires declared data categories."
         )
 
     granted_categories = policy.get(provider_id.lower(), frozenset())
@@ -229,6 +313,38 @@ def write_new_child_text(root: str, filename: str, content: str) -> None:
         stream.write(content)
 
 
+def write_new_child_bytes_atomically(
+    root: str,
+    filename: str,
+    content: bytes,
+) -> None:
+    """Publish complete bytes as a new child without replacing an existing file."""
+    if not isinstance(content, bytes):
+        raise TypeError("New child content must be bytes.")
+    root_path = Path(root)
+    root_path.mkdir(parents=True, exist_ok=True)
+    target = resolve_child_path(str(root_path), filename, allow_missing=True)
+    descriptor, temporary_path = tempfile.mkstemp(
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+        dir=str(target.parent),
+    )
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            descriptor = -1
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.link(temporary_path, target)
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+        try:
+            os.unlink(temporary_path)
+        except FileNotFoundError:
+            pass
+
+
 def write_new_relative_text(root: str, relative_path: str, content: str) -> None:
     """Create a mapped file under root without replacing an existing file."""
     path = resolve_relative_path(root, relative_path, allow_missing=True)
@@ -237,6 +353,19 @@ def write_new_relative_text(root: str, relative_path: str, content: str) -> None
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     descriptor = os.open(path, flags, 0o666)
     with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+        stream.write(content)
+
+
+def write_new_relative_bytes(root: str, relative_path: str, content: bytes) -> None:
+    """Create a mapped binary file under root without replacing an existing file."""
+    if not isinstance(content, bytes):
+        raise TypeError("Mapped binary content must be bytes.")
+    path = resolve_relative_path(root, relative_path, allow_missing=True)
+    if not path.parent.is_dir():
+        raise ValueError("Mapped output parent directory does not exist.")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, flags, 0o666)
+    with os.fdopen(descriptor, "wb") as stream:
         stream.write(content)
 
 
@@ -303,6 +432,7 @@ def write_bytes_atomically(path: str, content: bytes) -> None:
 
 
 def split_paragraphs(text: str) -> List[str]:
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
     paragraphs = []
     for paragraph in text.split("\n\n"):
         if not paragraph.strip():
@@ -408,6 +538,7 @@ def require_aligned_paragraphs(source: List, target: List, stage: str) -> None:
                 f"{stage} returned an empty or non-text paragraph at index {index}."
             )
         normalized = paragraph.strip(" \t\r\n\f\v")
+        normalized = normalized.replace("\r\n", "\n").replace("\r", "\n")
         split_result = split_paragraphs(normalized)
         if len(split_result) != 1 or split_result[0] != normalized:
             raise ValueError(

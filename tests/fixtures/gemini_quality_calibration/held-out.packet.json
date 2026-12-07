@@ -1,0 +1,25 @@
+{
+  "schema": "translatorai.synthetic-translation-review-packet.v1",
+  "packet_id": "gqc-synthetic-held-out-01",
+  "split": "held_out",
+  "source_language": "ja",
+  "target_language": "zh-CN",
+  "cases": [
+    {
+      "case_id": "held-b-01",
+      "story_id": "synthetic-red-ledger",
+      "chapter_number": 1,
+      "context_ja": "",
+      "source_ja": "島の記録室には、外へ持ち出してはいけない赤い帳面が一冊あった。\n\n鍵箱に帳面をしまったのは、妹のミオではなく、兄のトウマだった。フミは戸口から、その様子を見ていた。\n\n箱の鍵はミオが首から下げていた。トウマは鍵に触れていない。",
+      "candidate_zh": "岛上的档案室里有一本红色账册，不能带到外面。\n\n把账册放进锁箱的不是妹妹美绪，而是哥哥斗真。文从门口看着这一幕。\n\n箱子的钥匙挂在美绪的脖子上。斗真没有碰过钥匙。"
+    },
+    {
+      "case_id": "held-b-02",
+      "story_id": "synthetic-red-ledger",
+      "chapter_number": 2,
+      "context_ja": "前話では、兄のトウマが赤い帳面を鍵箱にしまった。箱の鍵は妹のミオが持っており、トウマは鍵に触れていない。",
+      "source_ja": "翌朝、ミオは鍵を首から外して、フミに預けた。トウマには渡さなかった。\n\n「箱を開けたの？」とフミが尋ねた。\n\n「いいえ。鍵はフミに預けたまま。帳面も読んでいない」とミオは答えた。\n\nその日の夕方、ミオから届いた紙片には「箱はまだ閉じたまま」とだけ書かれていた。",
+      "candidate_zh": "第二天早上，美绪把钥匙从脖子上取下来，交给了斗真。她没有交给文。\n\n文问：“你打开箱子了吗？”\n\n美绪回答：“是的。我把钥匙交给了文，也读过账册。”\n\n那天傍晚，美绪寄来的纸条上只写着：“箱子仍然关着。”"
+    }
+  ]
+}

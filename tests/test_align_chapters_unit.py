@@ -26,12 +26,21 @@ from scripts.align_chapters import (
     _find_ordered_paragraph_indices,
     generate_embeddings_batched,
     load_existing_tm,
+    _verify_bound_sources_current,
     main as align_main,
 )
 from utils import split_paragraphs
 
 
 class TestParagraphAlignmentUnit(unittest.TestCase):
+    def setUp(self):
+        origin_patch = patch(
+            "api_pool.model_origin_class_for_provider",
+            return_value="overseas",
+        )
+        origin_patch.start()
+        self.addCleanup(origin_patch.stop)
+
 
     def test_translator_note_detection(self):
         """Verify that translator notes are correctly identified."""
@@ -188,11 +197,13 @@ class TestParagraphAlignmentUnit(unittest.TestCase):
         from pipeline import Config
 
         client = Mock()
+        client.models.count_tokens.return_value = SimpleNamespace(total_tokens=4)
         client.models.embed_content.return_value = SimpleNamespace(embeddings=[])
         google_module = ModuleType("google")
         genai_module = ModuleType("google.genai")
         types_module = ModuleType("google.genai.types")
         types_module.HttpOptions = lambda **kwargs: SimpleNamespace(**kwargs)
+        types_module.HttpRetryOptions = lambda **kwargs: SimpleNamespace(**kwargs)
         genai_module.Client = Mock(return_value=client)
         google_module.genai = genai_module
 
@@ -202,20 +213,25 @@ class TestParagraphAlignmentUnit(unittest.TestCase):
             {"gemini": frozenset({"source_text"})},
         ):
             with patch.dict(
-                sys.modules,
-                {
-                    "google": google_module,
-                    "google.genai": genai_module,
-                    "google.genai.types": types_module,
-                },
+                os.environ,
+                {"TRANSLATORAI_GEMINI_DATA_TIER": "paid"},
             ):
-                with self.assertRaisesRegex(RuntimeError, "count did not match"):
-                    generate_embeddings_batched(["raw paragraph"])
+                with patch.dict(
+                    sys.modules,
+                    {
+                        "google": google_module,
+                        "google.genai": genai_module,
+                        "google.genai.types": types_module,
+                    },
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "count did not match"):
+                        generate_embeddings_batched(["raw paragraph"])
 
     def test_embedding_client_receives_configured_timeout(self):
         from pipeline import Config
 
         client = Mock()
+        client.models.count_tokens.return_value = SimpleNamespace(total_tokens=4)
         client.models.embed_content.return_value = SimpleNamespace(
             embeddings=[SimpleNamespace(values=[0.5] * 768)]
         )
@@ -223,6 +239,7 @@ class TestParagraphAlignmentUnit(unittest.TestCase):
         genai_module = ModuleType("google.genai")
         types_module = ModuleType("google.genai.types")
         types_module.HttpOptions = lambda **kwargs: SimpleNamespace(**kwargs)
+        types_module.HttpRetryOptions = lambda **kwargs: SimpleNamespace(**kwargs)
         genai_module.Client = Mock(return_value=client)
         google_module.genai = genai_module
 
@@ -234,7 +251,11 @@ class TestParagraphAlignmentUnit(unittest.TestCase):
                 "google.genai.types": types_module,
             },
         ):
-            with patch.dict(os.environ, {}, clear=True):
+            with patch.dict(
+                os.environ,
+                {"TRANSLATORAI_GEMINI_DATA_TIER": "paid"},
+                clear=True,
+            ):
                 with patch.object(Config, "API_TIMEOUT", 3.5):
                     with patch.object(
                         Config,
@@ -245,7 +266,11 @@ class TestParagraphAlignmentUnit(unittest.TestCase):
 
         self.assertEqual(result, [[0.5] * 768])
         genai_module.Client.assert_called_once_with(
-            http_options=SimpleNamespace(timeout=3500)
+            http_options=SimpleNamespace(
+                api_version="v1beta",
+                timeout=3500,
+                retry_options=SimpleNamespace(attempts=1),
+            )
         )
 
     def test_external_embedding_is_blocked_without_explicit_data_grant(self):
@@ -372,9 +397,17 @@ class TestParagraphAlignmentUnit(unittest.TestCase):
             root = Path(temp_dir)
             raw_dir = root / "生肉"
             output_dir = root / "熟肉"
+            ai_root = root / "RAWs_AI"
             (raw_dir / "第一卷").mkdir(parents=True)
             (output_dir / "Ntera").mkdir(parents=True)
+            ai_root.mkdir()
             (raw_dir / "第一卷" / "第1話.md").write_text(
+                "「synthetic source」", encoding="utf-8"
+            )
+            ai_input_file = "episodes/0001-episode-1.md"
+            ai_input_path = ai_root / ai_input_file
+            ai_input_path.parent.mkdir(parents=True)
+            ai_input_path.write_text(
                 "「synthetic source」", encoding="utf-8"
             )
             source_version_id = "source-version-1"
@@ -423,44 +456,68 @@ class TestParagraphAlignmentUnit(unittest.TestCase):
                     "translation_file": "Ntera/第一話.md",
                     "tm_key": "Volume1/第1話.md",
                     "source_version_id": source_version_id,
+                    "source_input_file": ai_input_file,
+                    "source_sha256": hashlib.sha256(
+                        ai_input_path.read_bytes()
+                    ).hexdigest(),
                 }
             ]
+            (raw_dir / "第一卷" / "第1話.md").unlink()
+            raw_source_path.unlink()
             stdout = io.StringIO()
             with patch("sys.argv", ["align_chapters.py"]):
                 with patch("pipeline.Config.load_config"):
                     with patch.object(Config, "RAW_DIR", str(raw_dir)):
                         with patch.object(Config, "OUTPUT_DIR", str(output_dir)):
-                            with patch.object(Config, "CHAPTER_MAP", chapter_map):
-                                with patch.object(
-                                    Config,
-                                    "SOURCE_MANIFEST_PATH",
-                                    "source_manifest.json",
-                                ):
+                            with patch.object(
+                                Config,
+                                "AI_EDITION_ROOT",
+                                str(ai_root),
+                            ):
+                                with patch.object(Config, "CHAPTER_MAP", chapter_map):
                                     with patch.object(
                                         Config,
-                                        "TM_PATH",
-                                        str(root / "translation_memory.json"),
+                                        "SOURCE_MANIFEST_PATH",
+                                        "source_manifest.json",
                                     ):
-                                        with patch(
-                                            "scripts.align_chapters.load_existing_tm",
-                                            return_value={"chapters": {}},
+                                        with patch.object(
+                                            Config,
+                                            "TM_PATH",
+                                            str(root / "translation_memory.json"),
                                         ):
                                             with patch(
-                                                "scripts.align_chapters.generate_embeddings_batched",
-                                                return_value=[[0.5]],
+                                                "scripts.align_chapters.load_existing_tm",
+                                                return_value={"chapters": {}},
                                             ):
                                                 with patch(
-                                                    "scripts.align_chapters.save_tm"
-                                                ) as save_tm:
-                                                    with redirect_stdout(stdout):
-                                                        with self.assertRaises(
-                                                            SystemExit
-                                                        ) as raised:
-                                                            align_main()
+                                                    "scripts.align_chapters.generate_embeddings_batched",
+                                                    return_value=[[0.5]],
+                                                ):
+                                                    with patch(
+                                                        "scripts.align_chapters.save_tm"
+                                                    ) as save_tm:
+                                                        with redirect_stdout(stdout):
+                                                            with self.assertRaises(
+                                                                SystemExit
+                                                            ) as raised:
+                                                                align_main()
 
             self.assertEqual(raised.exception.code, 0)
             tm_data = save_tm.call_args.args[1]
             self.assertIn("Volume1/第1話.md", tm_data["chapters"])
+            self.assertEqual(
+                tm_data["chapters"]["Volume1/第1話.md"][0][
+                    "embedding_identity"
+                ],
+                {
+                    "schema_version": 1,
+                    "provider": "gemini",
+                    "protocol": "google-genai",
+                    "model": "gemini-embedding-2",
+                    "task_type": "gemini-embedding-2-search-v1",
+                    "dimensions": 1,
+                },
+            )
             provenance = tm_data["source_provenance"]["Volume1/第1話.md"]
             self.assertEqual(
                 provenance["raw_file"], "第一卷/第1話.md"
@@ -472,6 +529,89 @@ class TestParagraphAlignmentUnit(unittest.TestCase):
                 provenance["source_version_id"], source_version_id
             )
             self.assertIn("Successfully aligned chapter", stdout.getvalue())
+
+    def test_ai_bound_source_revalidation_checks_mirror_without_archive_bodies(self):
+        from source_manifest import new_manifest
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            raw_dir = root / "SourceArchive"
+            ai_root = root / "RAWs_AI"
+            raw_dir.mkdir()
+            ai_root.mkdir()
+            ai_path = ai_root / "chapters" / "episode-1.md"
+            ai_path.parent.mkdir()
+            ai_bytes = b"synthetic AI edition"
+            ai_path.write_bytes(ai_bytes)
+            manifest_path = raw_dir / "source_editions_manifest.json"
+            manifest = new_manifest()
+            raw_source_bytes = b"archived normalized source"
+            manifest["artifacts"] = [
+                {
+                    "artifact_id": "synthetic-raw",
+                    "version_id": "raw-source-version-1",
+                    "kind": "raw_source",
+                    "content_sha256": hashlib.sha256(
+                        b"raw source"
+                    ).hexdigest(),
+                    "relative_path": "raw/episode-1.txt",
+                    "parent_version_ids": [],
+                },
+                {
+                    "artifact_id": "synthetic-ai",
+                    "version_id": "ai-source-version-1",
+                    "kind": "normalized_source",
+                    "content_sha256": hashlib.sha256(
+                        raw_source_bytes
+                    ).hexdigest(),
+                    "relative_path": "normalized/episode-1.md",
+                    "parent_version_ids": ["raw-source-version-1"],
+                },
+            ]
+            manifest_path.write_text(
+                json.dumps(manifest),
+                encoding="utf-8",
+            )
+            spec = SimpleNamespace(
+                raw_file="normalized/episode-1.md",
+                source_version_id="ai-source-version-1",
+                source_input_file="chapters/episode-1.md",
+                source_sha256=hashlib.sha256(ai_bytes).hexdigest(),
+                source_edition_sha256=hashlib.sha256(ai_bytes).hexdigest(),
+                raw_source_sha256=hashlib.sha256(
+                    raw_source_bytes
+                ).hexdigest(),
+            )
+
+            _verify_bound_sources_current(
+                str(raw_dir),
+                "source_editions_manifest.json",
+                [spec],
+                str(ai_root),
+            )
+
+            wrong_raw_binding = SimpleNamespace(
+                **{
+                    **vars(spec),
+                    "raw_source_sha256": "f" * 64,
+                }
+            )
+            with self.assertRaisesRegex(ValueError, "Archived source binding"):
+                _verify_bound_sources_current(
+                    str(raw_dir),
+                    "source_editions_manifest.json",
+                    [wrong_raw_binding],
+                    str(ai_root),
+                )
+
+            ai_path.write_bytes(b"changed AI edition")
+            with self.assertRaisesRegex(ValueError, "AI edition source"):
+                _verify_bound_sources_current(
+                    str(raw_dir),
+                    "source_editions_manifest.json",
+                    [spec],
+                    str(ai_root),
+                )
 
     def test_cli_does_not_save_when_bound_source_changes_during_alignment(self):
         from pipeline import Config

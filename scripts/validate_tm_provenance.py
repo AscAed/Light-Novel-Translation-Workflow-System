@@ -9,11 +9,14 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from source_manifest import (
+    StaleSourceVersionError,
     latest_artifacts_by_kind,
     latest_raw_parent_for_normalized,
     load_manifest,
     verify_manifest_artifact,
+    verify_current_normalized_source_metadata,
 )
+from source_editions import DEFAULT_EDITION_MANIFEST, verify_ai_edition_index
 from utils import (
     open_regular_file,
     read_relative_text,
@@ -49,6 +52,8 @@ def _audit_chapter(
     translation_dir: str,
     source_manifest: dict | None = None,
     latest_normalized_by_artifact_id: dict | None = None,
+    source_input_root: str | None = None,
+    source_input_map: dict[str, dict] | None = None,
 ) -> list[dict[str, str]]:
     findings = []
     try:
@@ -57,7 +62,32 @@ def _audit_chapter(
         return [_finding("invalid", chapter, str(exc))]
 
     try:
-        raw_text = read_relative_text(raw_dir, provenance["raw_file"])
+        if source_input_root is None:
+            raw_text = read_relative_text(raw_dir, provenance["raw_file"])
+        else:
+            source_input = (source_input_map or {}).get(provenance["raw_file"])
+            if (
+                not isinstance(source_input, dict)
+                or source_input.get("source_version_id")
+                != provenance.get("source_version_id")
+                or not isinstance(source_input.get("source_input_file"), str)
+                or source_input.get("source_sha256")
+                != provenance.get("raw_sha256")
+            ):
+                return [
+                    _finding(
+                        "mismatch",
+                        chapter,
+                        "TM source does not match the current AI edition map.",
+                    )
+                ]
+            from source_editions import read_verified_ai_edition_bytes
+
+            raw_text = read_verified_ai_edition_bytes(
+                source_input_root,
+                source_input["source_input_file"],
+                source_input["source_sha256"],
+            ).decode("utf-8")
         translation_text = read_relative_text(
             translation_dir, provenance["translation_file"]
         )
@@ -90,8 +120,24 @@ def _audit_chapter(
             )
         else:
             try:
-                source_artifact = verify_manifest_artifact(
-                    raw_dir, source_manifest, provenance["source_version_id"]
+                source_artifact = (
+                    verify_current_normalized_source_metadata(
+                        source_manifest, provenance["source_version_id"]
+                    )
+                    if source_input_root is not None
+                    else verify_manifest_artifact(
+                        raw_dir,
+                        source_manifest,
+                        provenance["source_version_id"],
+                    )
+                )
+            except StaleSourceVersionError:
+                findings.append(
+                    _finding(
+                        "stale",
+                        chapter,
+                        "Recorded normalized source version is no longer current.",
+                    )
                 )
             except ValueError:
                 findings.append(
@@ -105,6 +151,11 @@ def _audit_chapter(
                 if (
                     source_artifact["kind"] != "normalized_source"
                     or source_artifact["relative_path"] != provenance["raw_file"]
+                    or (
+                        source_input_root is not None
+                        and source_artifact["content_sha256"]
+                        != source_input["source_sha256"]
+                    )
                 ):
                     findings.append(
                         _finding(
@@ -125,39 +176,22 @@ def _audit_chapter(
                                 "Manifest has no current normalized source version.",
                             )
                         )
-                    elif latest_source["version_id"] != source_artifact["version_id"]:
-                        try:
-                            verify_manifest_artifact(
-                                raw_dir,
-                                source_manifest,
-                                latest_source["version_id"],
-                            )
-                        except ValueError:
-                            findings.append(
-                                _finding(
-                                    "invalid",
-                                    chapter,
-                                    "Latest normalized source version does not verify.",
-                                )
-                            )
-                        else:
-                            findings.append(
-                                _finding(
-                                    "stale",
-                                    chapter,
-                                    "A newer normalized source version exists than the one recorded.",
-                                )
-                            )
                     else:
                         try:
                             latest_raw = latest_raw_parent_for_normalized(
                                 source_manifest, latest_source
                             )
-                            verify_manifest_artifact(
-                                raw_dir,
-                                source_manifest,
-                                latest_raw["version_id"],
-                            )
+                            if source_input_root is None:
+                                verify_manifest_artifact(
+                                    raw_dir,
+                                    source_manifest,
+                                    latest_source["version_id"],
+                                )
+                                verify_manifest_artifact(
+                                    raw_dir,
+                                    source_manifest,
+                                    latest_raw["version_id"],
+                                )
                         except ValueError:
                             findings.append(
                                 _finding(
@@ -178,6 +212,22 @@ def _audit_chapter(
                                         "Latest normalized source was derived from an older raw source version.",
                                     )
                                 )
+                            elif latest_source["version_id"] != source_artifact["version_id"]:
+                                findings.append(
+                                    _finding(
+                                        "stale",
+                                        chapter,
+                                        "A newer normalized source version exists than the one recorded.",
+                                    )
+                                )
+    elif source_manifest is not None:
+        findings.append(
+            _finding(
+                "unverified",
+                chapter,
+                "No source_version_id is recorded for manifest-bound TM provenance.",
+            )
+        )
 
     source_paragraphs = {
         "raw": split_paragraphs(raw_text),
@@ -258,6 +308,9 @@ def audit_translation_memory(
     raw_dir: str,
     translation_dir: str,
     source_manifest_path: str | None = None,
+    *,
+    source_input_root: str | None = None,
+    source_input_map: dict[str, dict] | None = None,
 ) -> list[dict[str, str]]:
     """Compare indexed TM pairs with their local source files without writing."""
     if not isinstance(tm_data, dict) or not isinstance(tm_data.get("chapters"), dict):
@@ -312,6 +365,8 @@ def audit_translation_memory(
                 translation_dir,
                 source_manifest,
                 latest_normalized_by_artifact_id,
+                source_input_root,
+                source_input_map,
             )
         )
     return findings
@@ -325,30 +380,128 @@ def _load_tm(path: str) -> dict:
         return json.load(stream)
 
 
+def _source_input_map_from_ai_index(
+    *,
+    source_root: str,
+    ai_root: str,
+    manifest_relative_path: str,
+    edition_manifest_relative_path: str,
+    index_relative_path: str,
+) -> dict[str, dict]:
+    verified = verify_ai_edition_index(
+        source_root=source_root,
+        ai_root=ai_root,
+        source_manifest_relative_path=manifest_relative_path,
+        edition_manifest_relative_path=edition_manifest_relative_path,
+        index_relative_path=index_relative_path,
+    )
+    source_input_map = {}
+    for episode in verified["episodes_by_id"].values():
+        raw_file = episode.get("ai_archive_relative_path")
+        source_input_file = episode.get("ai_relative_path")
+        if (
+            not isinstance(raw_file, str)
+            or not isinstance(source_input_file, str)
+            or raw_file in source_input_map
+        ):
+            raise ValueError("Verified AI edition index has an invalid source map.")
+        source_input_map[raw_file] = {
+            "source_version_id": episode.get("source_version_id"),
+            "source_input_file": source_input_file,
+            "source_sha256": episode.get("output_sha256"),
+        }
+    return source_input_map
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Read-only validation of translation-memory source provenance."
     )
     parser.add_argument("--project", "-p", type=str)
     parser.add_argument("--config", "-c", type=str)
+    parser.add_argument("--tm", help="Explicit translation-memory JSON path.")
+    parser.add_argument("--source-root", help="Explicit source archive root.")
+    parser.add_argument("--translation-root", help="Explicit translation output root.")
+    parser.add_argument("--ai-root", help="Explicit RAWs_AI root.")
+    parser.add_argument("--manifest", help="Source manifest path relative to --source-root.")
+    parser.add_argument(
+        "--edition-manifest",
+        default=DEFAULT_EDITION_MANIFEST,
+        help="Edition manifest path relative to --source-root.",
+    )
+    parser.add_argument(
+        "--ai-index",
+        default="catalog.json",
+        help="AI edition index path relative to --ai-root.",
+    )
     args, _ = parser.parse_known_args(argv)
 
     try:
-        from pipeline import Config
-
-        if (
-            "TEST_WORKSPACE_DIR" in os.environ
-            and not os.environ["TEST_WORKSPACE_DIR"].strip()
-        ):
-            raise ValueError("TEST_WORKSPACE_DIR must be a non-empty path.")
-        Config.load_config(project=args.project, config_file=args.config)
-        tm_data = _load_tm(Config.TM_PATH)
-        findings = audit_translation_memory(
-            tm_data,
-            Config.RAW_DIR,
-            Config.OUTPUT_DIR,
-            Config.SOURCE_MANIFEST_PATH,
+        explicit_values = (
+            args.tm,
+            args.source_root,
+            args.translation_root,
+            args.ai_root,
+            args.manifest,
         )
+        explicit_mode = any(value is not None for value in explicit_values)
+        if explicit_mode:
+            if args.project or args.config:
+                raise ValueError(
+                    "Explicit TM paths cannot be combined with --project or --config."
+                )
+            if not all(explicit_values):
+                parser.error(
+                    "--tm, --source-root, --translation-root, --ai-root, and "
+                    "--manifest are required together."
+                )
+            tm_data = _load_tm(args.tm)
+            source_input_map = _source_input_map_from_ai_index(
+                source_root=args.source_root,
+                ai_root=args.ai_root,
+                manifest_relative_path=args.manifest,
+                edition_manifest_relative_path=args.edition_manifest,
+                index_relative_path=args.ai_index,
+            )
+            findings = audit_translation_memory(
+                tm_data,
+                args.source_root,
+                args.translation_root,
+                args.manifest,
+                source_input_root=args.ai_root,
+                source_input_map=source_input_map,
+            )
+        else:
+            from pipeline import Config
+
+            if (
+                "TEST_WORKSPACE_DIR" in os.environ
+                and not os.environ["TEST_WORKSPACE_DIR"].strip()
+            ):
+                raise ValueError("TEST_WORKSPACE_DIR must be a non-empty path.")
+            Config.load_config(project=args.project, config_file=args.config)
+            tm_data = _load_tm(Config.TM_PATH)
+            source_input_map = {
+                item["raw_file"]: {
+                    "source_version_id": item.get("source_version_id"),
+                    "source_input_file": item.get("source_input_file"),
+                    "source_sha256": item.get("source_sha256"),
+                }
+                for item in (Config.CHAPTER_MAP or [])
+                if isinstance(item, dict)
+                and isinstance(item.get("raw_file"), str)
+                and isinstance(item.get("source_input_file"), str)
+            }
+            findings = audit_translation_memory(
+                tm_data,
+                Config.RAW_DIR,
+                Config.OUTPUT_DIR,
+                Config.SOURCE_MANIFEST_PATH,
+                source_input_root=(
+                    Config.AI_EDITION_ROOT if source_input_map else None
+                ),
+                source_input_map=source_input_map,
+            )
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(f"ERROR: {_escape_nonprintable(str(exc))}", file=sys.stderr)
         return 1

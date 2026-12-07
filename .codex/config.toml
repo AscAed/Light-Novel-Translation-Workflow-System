@@ -1,0 +1,11 @@
+[mcp_servers.serena]
+enabled = false
+
+[mcp_servers.serena_project]
+command = "powershell"
+args = ["-NoProfile", "-File", "scripts/start_serena_project.ps1"]
+
+[mcp_servers.claude_mem_project]
+command = "powershell"
+args = ["-NoProfile", "-File", "scripts/start_claude_mem_project.ps1"]
+enabled_tools = ["smart_search", "smart_outline", "smart_unfold"]

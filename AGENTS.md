@@ -5,6 +5,7 @@
 - 本文件适用于整个仓库；更深目录中的 `AGENTS.md` 可补充局部约束。
 - 默认以仓库当前代码和测试为事实来源；文档、提示词和注释可能过时，须交叉核对。
 - `.agents/` 保存历史子任务记录，不是活动指令或当前状态证据；若与源码、测试或部署事实冲突，以当前可验证证据为准。
+- `.agents/skills/` 保存可发现的项目专用 Skills；其余 `.agents/` 内容仍按历史子任务记录处理。
 - 用户明确限定范围时，以用户本轮范围为准。不得把建议性路线图当成实施授权。
 
 ## 工作方式
@@ -38,6 +39,7 @@ $env:http_proxy = "http://127.0.0.1:7897"; $env:https_proxy = "http://127.0.0.1:
 ## 验证与工具
 
 - 测试入口及已知环境限制以[开发与验证](docs/development.md)为准。
+- 配置或排查本项目 Serena 时，先阅读 [Serena 恢复 Skill](.agents/skills/serena-project-recovery/SKILL.md)；工具可用状态和验证边界见[工作区与工具配置](docs/workspace-tools.md)。
 - `tests/test_e2e.py` 依赖本地 mock server；优先运行仓库 runner，不要直接把该模块当作自包含测试。
 - 不因安装依赖、服务名称或 `.env.example` 推断部署已就绪。
 - 需要改动代码时，按改动风险增加测试；不要只依赖 mock 证明真实 API/模型可用。

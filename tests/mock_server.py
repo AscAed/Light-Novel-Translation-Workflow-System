@@ -223,7 +223,78 @@ class MockServerRequestHandler(http.server.BaseHTTPRequestHandler):
             })
             return
 
-        # 2. Gemini Chat Completions (simulate API generateContent)
+        # 2. Gemini Interactions
+        if parsed_path.path == "/v1/interactions":
+            gemini_status = SERVER_STATE.get("gemini_status_code", 200)
+            if gemini_status != 200:
+                self._send_error(
+                    gemini_status,
+                    f"Simulated Gemini error {gemini_status}",
+                )
+                return
+
+            if SERVER_STATE.get("gemini_safety_blocked"):
+                self._send_json(
+                    {
+                        "id": "interaction-mock",
+                        "status": "blocked",
+                        "output_text": "Blocked by safety filter.",
+                    }
+                )
+                return
+
+            prompt = ""
+            input_steps = req_data.get("input", [])
+            if isinstance(input_steps, list):
+                for step in reversed(input_steps):
+                    if not isinstance(step, dict) or step.get("type") != "user_input":
+                        continue
+                    content = step.get("content", [])
+                    if isinstance(content, list):
+                        prompt = "".join(
+                            item.get("text", "")
+                            for item in content
+                            if isinstance(item, dict)
+                            and item.get("type") == "text"
+                            and isinstance(item.get("text"), str)
+                        )
+                    break
+
+            response_schema = req_data.get("response_format", {}).get("schema")
+            schema_text = json.dumps(response_schema, ensure_ascii=False)
+            if "annotated_paragraphs" in schema_text:
+                response_obj = _mock_stage_response(prompt, "annotation")
+            elif "translated_paragraphs" in schema_text:
+                response_obj = _mock_stage_response(
+                    prompt,
+                    "translation",
+                    "【Gemini初译】",
+                )
+            elif "corrected_text" in schema_text:
+                response_obj = _mock_stage_response(prompt, "proofread")
+            elif "polished_paragraphs" in schema_text:
+                response_obj = _mock_stage_response(prompt, "polish")
+            else:
+                response_obj = {"text": "【Gemini】mock response"}
+            output_text = (
+                json.dumps(response_obj, ensure_ascii=False)
+                if response_schema
+                else str(response_obj)
+            )
+            self._send_json(
+                {
+                    "id": "interaction-mock",
+                    "status": "completed",
+                    "output_text": output_text,
+                    "usage": {
+                        "total_input_tokens": 100,
+                        "total_output_tokens": 100,
+                    },
+                }
+            )
+            return
+
+        # 3. Gemini legacy generateContent compatibility fixture
         if parsed_path.path.endswith("/generateContent") or "generateContent" in parsed_path.path:
             gemini_status = SERVER_STATE.get("gemini_status_code", 200)
             if gemini_status != 200:
@@ -284,8 +355,25 @@ class MockServerRequestHandler(http.server.BaseHTTPRequestHandler):
             })
             return
 
-        # 3. Gemini Embedding Endpoint
+        # 4. Gemini Embedding Endpoint
         if parsed_path.path.endswith("/embedContent") or "embedContent" in parsed_path.path:
+            contents = req_data.get("contents", [])
+            if isinstance(contents, list) and len(contents) > 1:
+                self._send_json({
+                    "embeddings": [
+                        {
+                            "values": [
+                                value + (index / 1000)
+                                for value in SERVER_STATE.get(
+                                    "embed_values",
+                                    [0.1] * 768,
+                                )
+                            ]
+                        }
+                        for index, _ in enumerate(contents)
+                    ]
+                })
+                return
             self._send_json({
                 "embedding": {
                     "values": SERVER_STATE.get("embed_values", [0.1] * 768)
