@@ -90,6 +90,59 @@ class KnowledgeExtractionExecutionTests(unittest.TestCase):
         self.assertTrue(second_meta["reused"])
         provider_call.assert_not_awaited()
 
+    def test_new_synthesis_retry_can_adopt_exact_legacy_prompt_identity(self):
+        legacy_identity = {
+            **self.identity,
+            "system_prompt_sha256": "a" * 64,
+        }
+        legacy = KnowledgeExtractionLedger(self.root, legacy_identity)
+        asyncio.run(
+            self._execute(
+                legacy,
+                lambda: asyncio.sleep(0, result=_response('{"ok":true}')),
+            )
+        )
+        run_record_bytes = (self.root / "run.json").read_bytes()
+
+        current = KnowledgeExtractionLedger(
+            self.root,
+            {**self.identity, "system_prompt_sha256": "b" * 64},
+        )
+        self.assertTrue(
+            current.adopt_legacy_system_prompt_identity_for_new_retry(
+                "a" * 64
+            )
+        )
+        current.validate_output_directory(())
+        self.assertEqual(current.run_id, legacy.run_id)
+        self.assertEqual((self.root / "run.json").read_bytes(), run_record_bytes)
+
+    def test_legacy_retry_identity_does_not_adopt_other_identity_changes(self):
+        legacy_identity = {
+            **self.identity,
+            "system_prompt_sha256": "a" * 64,
+        }
+        legacy = KnowledgeExtractionLedger(self.root, legacy_identity)
+        asyncio.run(
+            self._execute(
+                legacy,
+                lambda: asyncio.sleep(0, result=_response('{"ok":true}')),
+            )
+        )
+        current = KnowledgeExtractionLedger(
+            self.root,
+            {
+                **self.identity,
+                "provider_id": "different-provider",
+                "system_prompt_sha256": "b" * 64,
+            },
+        )
+        self.assertFalse(
+            current.adopt_legacy_system_prompt_identity_for_new_retry(
+                "a" * 64
+            )
+        )
+
     def test_invalid_response_is_checkpointed_and_revalidated_without_resend(self):
         ledger = KnowledgeExtractionLedger(self.root, self.identity)
         invalid_response = "not valid synthetic JSON"
@@ -618,6 +671,41 @@ class KnowledgeExtractionExecutionTests(unittest.TestCase):
         self.assertNotIn("private source text", failure_text)
         self.assertNotIn("synthetic source", failure_text)
         self.assertFalse((self.root / "extract-B0001.checkpoint.json").exists())
+
+    def test_legacy_checkpoint_cannot_match_a_new_contract_payload(self):
+        ledger = KnowledgeExtractionLedger(self.root, self.identity)
+        asyncio.run(
+            ledger.execute(
+                "synthesis-R001B0001-retry-0006",
+                phase="synthesis",
+                model_id="synthetic-model",
+                request_payload=self.payload,
+                provider_call=lambda: asyncio.sleep(
+                    0, result=_response('{"ok":true}')
+                ),
+                validate_response=_validate,
+            )
+        )
+        updated_payload = {
+            **self.payload,
+            "synthesis_evidence_contract_version": 2,
+            "synthesis_prompt_version": "candidate-lineage-v2",
+        }
+        provider_call = AsyncMock()
+
+        with self.assertRaisesRegex(ValueError, "checkpoint does not match"):
+            asyncio.run(
+                ledger.execute(
+                    "synthesis-R001B0001-retry-0006",
+                    phase="synthesis",
+                    model_id="synthetic-model",
+                    request_payload=updated_payload,
+                    provider_call=provider_call,
+                    validate_response=_validate,
+                )
+            )
+
+        provider_call.assert_not_awaited()
 
     def test_pre_request_check_failure_creates_no_sent_unknown_intent(self):
         ledger = KnowledgeExtractionLedger(self.root, self.identity)

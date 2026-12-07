@@ -179,6 +179,10 @@ class TranslatorCliTests(unittest.TestCase):
             translator_cli.MENU_OPTIONS,
         )
         self.assertIn(
+            ("translation-plan-content-review", "审阅计划与来源内容"),
+            translator_cli.MENU_OPTIONS,
+        )
+        self.assertIn(
             ("translation-plan-approve", "审批翻译计划"),
             translator_cli.MENU_OPTIONS,
         )
@@ -2982,6 +2986,127 @@ class TranslatorCliTests(unittest.TestCase):
             self.assertIn("pending", output.getvalue())
             self.assertIn("不含章节正文", output.getvalue())
 
+    def test_translation_plan_content_review_runs_resumable_local_reviewer(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            template = Path(temporary) / "审核模板.json"
+            working_review = Path(temporary) / "内容审阅.json"
+            context = {
+                "translation_plan": "D:\\Workflow\\Plans\\plan.json",
+                "translation_review": str(template),
+                "translation_review_template": str(template),
+                "human_index": "D:\\人读版\\SOURCE_MAP.json",
+            }
+            def run_review(*args, **kwargs):
+                working_review.write_text("synthetic completed review")
+                return Mock(returncode=0)
+
+            runner = Mock(side_effect=run_review)
+            output = io.StringIO()
+            answers = iter(("", "", "", str(working_review), "yes"))
+
+            translator_cli.dispatch(
+                "translation-plan-content-review",
+                process_runner=runner,
+                input_fn=lambda _: next(answers),
+                output=output,
+                project_context=context,
+            )
+
+            args, kwargs = runner.call_args
+            self.assertEqual(
+                args[0],
+                [
+                    translator_cli.sys.executable,
+                    str(
+                        translator_cli.REPO_ROOT
+                        / "scripts"
+                        / "review_translation_plan_content.py"
+                    ),
+                    "--plan",
+                    "D:\\Workflow\\Plans\\plan.json",
+                    "--template",
+                    str(template),
+                    "--human-index",
+                    "D:\\人读版\\SOURCE_MAP.json",
+                    "--working-review",
+                    str(working_review),
+                ],
+            )
+            self.assertFalse(kwargs["shell"])
+            self.assertIsNone(kwargs["stdin"])
+            self.assertEqual(
+                context["translation_review_template"],
+                str(template),
+            )
+            self.assertEqual(
+                context["translation_review_working"],
+                str(working_review.resolve()),
+            )
+            self.assertEqual(
+                context["translation_review"],
+                str(working_review.resolve()),
+            )
+            self.assertIn("逐话读取并显示", output.getvalue())
+            self.assertIn("不创建审批回执", output.getvalue())
+
+    def test_translation_plan_content_review_allows_existing_work_file_resume(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            template = Path(temporary) / "template.json"
+            working_review = Path(temporary) / "working.json"
+            working_review.write_text("synthetic existing checkpoint")
+            runner = Mock(return_value=Mock(returncode=130))
+            output = io.StringIO()
+            context = {
+                "translation_plan": str(Path(temporary) / "plan.json"),
+                "translation_review_template": str(template),
+                "human_index": str(Path(temporary) / "SOURCE_MAP.json"),
+                "translation_review_working": str(working_review),
+            }
+            answers = iter(("", "", "", "", "yes"))
+
+            translator_cli.dispatch(
+                "translation-plan-content-review",
+                process_runner=runner,
+                input_fn=lambda _: next(answers),
+                output=output,
+                project_context=context,
+            )
+
+            runner.assert_called_once()
+            self.assertEqual(
+                context["translation_review"],
+                str(working_review.resolve()),
+            )
+            self.assertEqual(
+                working_review.read_text(),
+                "synthetic existing checkpoint",
+            )
+            self.assertIn("先检查工作文件再续审", output.getvalue())
+
+    def test_translation_plan_content_review_cannot_overwrite_template(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            template = Path(temporary) / "template.json"
+            template.write_text("{}")
+            runner = Mock()
+            output = io.StringIO()
+            context = {
+                "translation_plan": str(Path(temporary) / "plan.json"),
+                "translation_review_template": str(template),
+                "human_index": str(Path(temporary) / "SOURCE_MAP.json"),
+            }
+            answers = iter(("", "", "", str(template)))
+
+            translator_cli.dispatch(
+                "translation-plan-content-review",
+                process_runner=runner,
+                input_fn=lambda _: next(answers),
+                output=output,
+                project_context=context,
+            )
+
+            runner.assert_not_called()
+            self.assertIn("不得覆盖计划、模板或人读版索引", output.getvalue())
+
     def test_translation_plan_approval_uses_completed_review_and_create_only_receipt(self):
         with tempfile.TemporaryDirectory() as temporary:
             receipt_path = Path(temporary) / "审批回执.json"
@@ -5681,6 +5806,8 @@ class TranslatorCliTests(unittest.TestCase):
                 "D:\\RAWs_AI",
                 "D:\\项目 config.json",
                 "D:\\审批\\receipt.json",
+                "D:\\Plans\\review.json",
+                "D:\\人读版\\SOURCE_MAP.json",
                 "source_manifest.json",
                 "source_editions_manifest.json",
                 "",
@@ -5694,6 +5821,10 @@ class TranslatorCliTests(unittest.TestCase):
             return next(answers)
 
         with patch.object(
+            translator_cli,
+            "verify_plan_review_template",
+            return_value=({}, "b" * 64),
+        ) as verify_review, patch.object(
             translator_cli,
             "verify_approval_receipt",
             return_value={"approved_by": "local reviewer"},
@@ -5718,6 +5849,10 @@ class TranslatorCliTests(unittest.TestCase):
         )
         self.assertIn("--approval-receipt", execute_argv)
         self.assertIn("D:\\审批\\receipt.json", execute_argv)
+        self.assertIn("--review", execute_argv)
+        self.assertIn("D:\\Plans\\review.json", execute_argv)
+        self.assertIn("--human-index", execute_argv)
+        self.assertIn("D:\\人读版\\SOURCE_MAP.json", execute_argv)
         self.assertIn("--run-id", execute_argv)
         self.assertIn("a" * 32, execute_argv)
         self.assertFalse(execute_call.kwargs["shell"])
@@ -5740,7 +5875,12 @@ class TranslatorCliTests(unittest.TestCase):
         )
         self.assertFalse(any("上文列出的生成 Provider" in prompt for prompt in prompts))
         self.assertEqual(context["source_root"], "D:\\归档")
-        verify_receipt.assert_called_once()
+        verify_review.assert_called_once()
+        verify_receipt.assert_called_once_with(
+            "D:\\审批\\receipt.json",
+            plan,
+            current_review_sha256="b" * 64,
+        )
 
     def test_translation_execution_loads_profile_only_after_provider_confirmation(self):
         plan = {
@@ -5768,6 +5908,8 @@ class TranslatorCliTests(unittest.TestCase):
                 "RAWs_AI",
                 "config.json",
                 "receipt.json",
+                "review.json",
+                "human/SOURCE_MAP.json",
                 "source_manifest.json",
                 "source_editions_manifest.json",
                 "",
@@ -5790,6 +5932,11 @@ class TranslatorCliTests(unittest.TestCase):
                     events.append(("profile", None)) or environment
                 ),
             ) as load_profile,
+            patch.object(
+                translator_cli,
+                "verify_plan_review_template",
+                return_value=({}, "b" * 64),
+            ),
             patch.object(translator_cli, "verify_approval_receipt"),
         ):
             translator_cli.dispatch(
@@ -5825,6 +5972,8 @@ class TranslatorCliTests(unittest.TestCase):
                 "RAWs_AI",
                 "config.json",
                 "receipt.json",
+                "review.json",
+                "human/SOURCE_MAP.json",
                 "source_manifest.json",
                 "source_editions_manifest.json",
                 "",
@@ -5837,6 +5986,11 @@ class TranslatorCliTests(unittest.TestCase):
                 translator_cli,
                 "load_saved_provider_environment",
             ) as load_profile,
+            patch.object(
+                translator_cli,
+                "verify_plan_review_template",
+                return_value=({}, "b" * 64),
+            ),
             patch.object(translator_cli, "verify_approval_receipt"),
         ):
             translator_cli.dispatch(
@@ -5901,6 +6055,8 @@ class TranslatorCliTests(unittest.TestCase):
                 "RAWs_AI",
                 "config.json",
                 "receipt.json",
+                "review.json",
+                "human/SOURCE_MAP.json",
                 "source_manifest.json",
                 "source_editions_manifest.json",
                 "",
@@ -5908,7 +6064,14 @@ class TranslatorCliTests(unittest.TestCase):
                 "no",
             )
         )
-        with patch.object(translator_cli, "verify_approval_receipt"):
+        with (
+            patch.object(
+                translator_cli,
+                "verify_plan_review_template",
+                return_value=({}, "b" * 64),
+            ),
+            patch.object(translator_cli, "verify_approval_receipt"),
+        ):
             translator_cli.dispatch(
                 "translation-run",
                 process_runner=runner,
@@ -5940,16 +6103,25 @@ class TranslatorCliTests(unittest.TestCase):
                 "RAWs_AI",
                 "config.json",
                 "stale-receipt.json",
+                "review.json",
+                "human/SOURCE_MAP.json",
                 "source_manifest.json",
                 "source_editions_manifest.json",
                 "",
                 "",
             )
         )
-        with patch.object(
-            translator_cli,
-            "verify_approval_receipt",
-            side_effect=ValueError("approval mismatch"),
+        with (
+            patch.object(
+                translator_cli,
+                "verify_plan_review_template",
+                return_value=({}, "b" * 64),
+            ),
+            patch.object(
+                translator_cli,
+                "verify_approval_receipt",
+                side_effect=ValueError("approval mismatch"),
+            ),
         ):
             translator_cli.dispatch(
                 "translation-run",

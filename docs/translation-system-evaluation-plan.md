@@ -7,7 +7,7 @@
 - `已实现` 项目名模式使用 `SourceArchive/` 和 `RAWs_AI/` 的版本绑定输入，并要求 reviewed 全书概要、术语和章节知识；兼容 JSON 路径的约束不同。代码入口见 [pipeline.py](../pipeline.py)，流程与当前限制见[翻译流程](translation-workflow.md)和[知识库治理](knowledge-governance.md)。完整工作流有候选、审核、有限返工与发布路径；其本地结构保证不能证明译文正确。
 - `已实现` [Embedding 排名评测器](../scripts/evaluate_tm_embeddings.py)和[Decision 排名评测器](../scripts/evaluate_tm_decision.py)处理匿名标签、排名及可选章节分组统计；它们测的是特定 TM 检索/重排任务，不是完整小说质量评测。金标、候选池、计时和留出集的限制分别见[Embedding 评测](embedding-ranking-evaluation.md)与[Decision 评测](decision-ranking-evaluation.md)。
 - `部分实现` 本机是 Python CLI/TUI；依赖与 CI 分别见 [requirements.txt](../requirements.txt)和[测试工作流](../.github/workflows/tests.yml)。Windows/Ubuntu Python 3.14 的历史本地或 CI/mock 记录不能证明真实 Provider、当前账号、网络、模型、价格或完整部署可用；具体历史结果见[开发与验证](development.md)。
-- `已实现/验证` E1 合成双故事校准材料与 development 导出、E1 分析器、E2 Gemini Decision/Embedding 联合消融器及 split/freeze/held-out CLI/TUI 均已有本地实现和合成验证。当前整仓单测 1,717 项运行、9 项 Windows 能力跳过，其余通过；loopback mock E2E 7 项通过，详见[当前工作树复验](development.md#2026-11-30-当前工作树整仓复验)。
+- `已实现/验证` E1 合成双故事校准材料与 development 导出、E1 分析器、E2 Gemini Decision/Embedding 联合消融器及 split/freeze/held-out CLI/TUI 均已有本地实现和合成验证。当前整仓单测 1,717 项运行、9 项 Windows 能力跳过，其余通过；loopback mock E2E 7 项通过，详见[当前工作树复验](history/2026-12-07-pre-refactor/development.md#2026-11-30-当前工作树整仓复验)。
 - `未验证` 尚无独立评审者完成的盲评表、仲裁结果或冻结阈值；没有真实 Gemini 质量结果、完整轻小说评测集或专业译者对照。工具、合成测试和 loopback 均不替代这些证据。
 
 本文是端到端评测方案；具体来源采集、[知识治理](knowledge-governance.md)、[翻译工作流](translation-workflow.md)和两个 TM 专题仍分别维护其实现契约。整体实施顺序仍以[路线图](roadmap.md)为准。
@@ -17,7 +17,7 @@
 ### 目标和当前证据
 
 - `计划` 按用户选择，先发送已获准的原创合成材料，再在前置条件满足后使用试点《祝福のネトラレラ》第 1 话；首轮比较 JYQF `gemini-3.6-flash` 和 JOJO Code `gpt-6-luna` 两组低成本生成候选。比较的是具体渠道、模型 ID、协议与配置的组合，不预先断言真实底层模型或质量排名。
-- `已核实` [API 向导](../scripts/configure_api_pool.py)列有上下文标注、知识抽取、知识审核、元数据翻译、初译、校对、返工、反思和润色职责，以及可选独立终审和复杂校对；当前工作树的协议与外发类别交叉核对见[模型配置方案](model-provider-configuration-plan.md#2026-11-28-r8b-1-windows-route-矩阵对照与本地验收)。各入口、grant、来源、协议、fallback 及真实服务状态仍需在实际调用时重新预检。
+- `已核实` [API 向导](../scripts/configure_api_pool.py)列有上下文标注、知识抽取、知识审核、元数据翻译、初译、校对、返工、反思和润色职责，以及可选独立终审和复杂校对；当前工作树的协议与外发类别交叉核对见[模型配置方案](history/2026-12-07-pre-refactor/model-provider-configuration-plan.md#2026-11-28-r8b-1-windows-route-矩阵对照与本地验收)。各入口、grant、来源、协议、fallback 及真实服务状态仍需在实际调用时重新预检。
 - `已核实` [原创评审校准材料](evaluation/gemini-quality-calibration.md)与 [Gemini 预登记模板](templates/gemini-quality-preregistration.md)已在当前工作树；两话 development packet 是**评审者校准材料**，其中已含参考候选与植入错误，不能将参考译文当成模型输出。向真实模型发送源文前须独立确认合成材料可用于相应渠道、用途及隐私条款；答案键、held-out 和已有候选译文不作为生成提示输入。
 - `未知` 本轮没有读取实际 profile、密钥、私有能力登记、账户账单或作品正文，也没有访问真实 Provider；无法确认活动 route、模型来源、tokenizer 匹配、账号额度、当前设备和真实质量。来源证据与 grant 不足时失败关闭，不能通过模型名推断资格。
 
@@ -62,11 +62,11 @@
 
 ### 费用、失败与记录
 
-系统其他路径仍默认无货币上限。K5 的 `/knowledge-plan` 和 `/knowledge-generate` 已支持由操作者填写本次渠道单价与本地估算上限，并按请求 token 限额及最大调用数预估；这不是 Provider 或中转服务端强制限费，approximate tokenizer 也可能令实际 token/账单偏离估算。其他职责不得据此声称已有货币硬上限。每阶段预登记最大请求数、估算 token/费用、是否设置上限及操作人；若不能可靠执行约定的硬上限，就分批进行并人工核对，或先补齐控制能力。按输入/输出/缓存读取、token 计数、检索、审核、返工、重试分别记录单价、数量和账单；`gemini-3.6-flash` 的免费报价、缺失 usage、缓存计价或账户余额未经核实均写为未知，不写成零成本。公开 [Google 定价](https://ai.google.dev/gemini-api/docs/pricing)只作目标账户 tier 和条款的复核入口，不替代账单。K5 的当前实现与验证见[路线图](roadmap.md#2026-11-30-k5-本地费用预算门禁)。
+系统其他路径仍默认无货币上限。K5 的 `/knowledge-plan` 和 `/knowledge-generate` 已支持由操作者填写本次渠道单价与本地估算上限，并按请求 token 限额及最大调用数预估；这不是 Provider 或中转服务端强制限费，approximate tokenizer 也可能令实际 token/账单偏离估算。其他职责不得据此声称已有货币硬上限。每阶段预登记最大请求数、估算 token/费用、是否设置上限及操作人；若不能可靠执行约定的硬上限，就分批进行并人工核对，或先补齐控制能力。按输入/输出/缓存读取、token 计数、检索、审核、返工、重试分别记录单价、数量和账单；`gemini-3.6-flash` 的免费报价、缺失 usage、缓存计价或账户余额未经核实均写为未知，不写成零成本。公开 [Google 定价](https://ai.google.dev/gemini-api/docs/pricing)只作目标账户 tier 和条款的复核入口，不替代账单。K5 的当前实现与验证见[路线图](history/2026-12-07-pre-refactor/roadmap.md#2026-11-30-k5-本地费用预算门禁)。
 
 超时、认证失败、限流、配额不足、无效结构、超上下文和内容拦截分别记录；内容拦截不触发跨渠道规避。已发送但结果未知时按现有 intent/恢复契约对账，不能自动重复调用或声称无费用。实验记录仅保存不透明 ID、配置/源版本摘要、阶段、状态、计数、延迟、已知费用和人工结果；Key、原文和译文不进入公开报告。
 
-每阶段验收要有预登记、可追溯来源/route、实际调用或未运行记录、错误与费用、质量评审状态和明确限制。截至 2026-11-30，E1/E2 的合成材料、离线工具与本地入口已实现；人工盲评、仲裁和阈值冻结仍未完成，未运行真实质量评测或发布试点译文。K5 的 JYQF 外发和默认无本地费用上限已获用户明确授权。`-01` 对应的用户提供日志截图显示一次 70,063/6,597 token、34.0 秒、该行费用为 0 的调用，但无唯一 Provider request ID 和可恢复响应正文；`-02` 首批请求在本地超时并保留 `sent_unknown` intent。两项均须先做 Provider 侧对账，不能自动重发；翻译计划审批门禁实际翻译，不门禁候选生成。当前状态见[工作流交接](handoffs/2026-11-15-translation-workflow.md#2026-11-30-k5-jyqf-日志与超时续接更新)。
+每阶段验收要有预登记、可追溯来源/route、实际调用或未运行记录、错误与费用、质量评审状态和明确限制。截至 2026-11-30，E1/E2 的合成材料、离线工具与本地入口已实现；人工盲评、仲裁和阈值冻结仍未完成，未运行真实质量评测或发布试点译文。K5 的 JYQF 外发和默认无本地费用上限已获用户明确授权。`-01` 对应的用户提供日志截图显示一次 70,063/6,597 token、34.0 秒、该行费用为 0 的调用，但无唯一 Provider request ID 和可恢复响应正文；`-02` 首批请求在本地超时并保留 `sent_unknown` intent。两项均须先做 Provider 侧对账，不能自动重发；翻译计划审批门禁实际翻译，不门禁候选生成。当前状态见[工作流交接](history/2026-12-07-pre-refactor/2026-11-15-translation-workflow.md#2026-11-30-k5-jyqf-日志与超时续接更新)。
 
 ## 2026-11-28 E1 development reviewer 分析器
 
@@ -77,7 +77,7 @@
 ## 2026-11-28 TM 联合消融工具增量
 
 - `已实现` E2 工具 `scripts/evaluate_tm_model_ablation.py` 将已有 Embedding 排名金标与 baseline/candidate index 对应的两份 D1 排名 capture 配对，覆盖两个 Embedding index 与 cosine/Noul/Choice/Score。它汇总候选池内 relevance、faithfulness、usable 排名，Embedding/D1 主效应与交互、请求与可用 token/费用/延迟；不覆盖全库召回或端到端译文质量。
-- `已验证` 联合 evaluator 与现有 Embedding/D1/statistics evaluator 定向 64 项通过；Windows 整仓单测 1,546 项运行、9 项能力跳过、0 失败。详见[实现记录](development.md#2026-11-28-embedding-2-x-decision-1-联合消融评测器)和[输入/解释契约](decision-ranking-evaluation.md#2026-11-28-embedding-2-与-decision-1-联合评测)。
+- `已验证` 联合 evaluator 与现有 Embedding/D1/statistics evaluator 定向 64 项通过；Windows 整仓单测 1,546 项运行、9 项能力跳过、0 失败。详见[实现记录](history/2026-12-07-pre-refactor/development.md#2026-11-28-embedding-2-x-decision-1-联合消融评测器)和[输入/解释契约](decision-ranking-evaluation.md#2026-11-28-embedding-2-与-decision-1-联合评测)。
 - `仍计划` 本地测试不等于运行模型或评测真实数据。本文件中的权利核对、development/held-out 准备、独立双语标签/仲裁、预算及预登记阈值仍按 E0–E4 顺序完成；满足前不把工具输出解释为 Gemini 质量或翻译收益。
 
 ## 2026-11-28 E2 held-out 执行冻结

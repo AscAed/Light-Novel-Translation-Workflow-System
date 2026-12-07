@@ -2553,7 +2553,7 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
         }
         env = {POOL_ENV: json.dumps(pool), "TRANSLATORAI_POOL_FALLBACK": "pool:backup"}
         agent = UnifiedAgent("pool:primary", "instruction")
-        error = APIConnectionError(request=object())
+        error = APIConnectionError(request=SimpleNamespace(headers={}))
         with patch.dict(os.environ, env, clear=True):
             with patch.object(agent, "_call_primary", new_callable=AsyncMock,
                               side_effect=[error, "recovered"]) as call:
@@ -2573,7 +2573,8 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
             "GLOSSARY_PATH", "GUIDELINES_PATH", "INFO_PATH", "STORY_SUMMARY_PATH",
             "TM_PATH", "TM_REVIEWED_PATH", "AI_EDITION_ROOT", "CHAPTER_MAP",
             "SOURCE_MANIFEST_PATH", "REQUIRE_REVIEWED_PUBLICATION",
-            "TRANSLATION_RUN_ID", "REQUIRE_REVIEWED_STORY_SUMMARY",
+            "TRANSLATION_RUN_ID", "SOURCE_INPUT_MAP",
+            "REQUIRE_REVIEWED_STORY_SUMMARY",
             "EXPECTED_BOOK_BUNDLE", "REQUIRE_REVIEWED_CHAPTER_KNOWLEDGE",
             "REQUIRE_REVIEWED_GLOSSARY", "ALLOW_UNREVIEWED_TM",
             "INITIAL_MODEL", "PROOFREAD_MODEL", "STYLE_MODEL",

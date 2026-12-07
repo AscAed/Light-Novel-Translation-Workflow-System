@@ -17,9 +17,11 @@ from api_pool_diagnostics import (  # noqa: E402
 )
 from knowledge_batching import (  # noqa: E402
     SourceParagraph,
+    SYNTHESIS_BATCH_POLICY_VERSION,
     count_message_tokens,
     load_tokenizer_json,
     plan_paragraph_batches,
+    synthesis_candidate_batch_limit,
     validate_batch_budget,
 )
 from knowledge_cost_budget import estimate_knowledge_cost_budget  # noqa: E402
@@ -323,6 +325,16 @@ def plan_full_book_extraction(
         "estimated_extraction_input_tokens": sum(batch_tokens),
         "largest_estimated_batch_input_tokens": max(batch_tokens),
         "minimum_provider_calls": len(batches) + synthesis_calls_minimum,
+        "synthesis_batch_policy_version": (
+            SYNTHESIS_BATCH_POLICY_VERSION
+            if synthesis_calls_minimum
+            else None
+        ),
+        "synthesis_max_candidates_per_request": (
+            synthesis_candidate_batch_limit(max_output_tokens)
+            if synthesis_calls_minimum
+            else None
+        ),
         "max_provider_calls": max_provider_calls,
         "remaining_provider_call_budget_for_synthesis": synthesis_call_reserve,
         "provider_cost_estimate": provider_cost_estimate,

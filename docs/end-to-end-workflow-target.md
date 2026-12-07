@@ -1,13 +1,13 @@
 # 全书到单话翻译目标方案
 
-> 状态：`部分实现`。2026-11-18 初版基于 `07efed2` 和当时工作树，随后增量已纳入 `7ea8e10`；当前复核基准和验证范围见[项目现状](project-status.md#2026-11-18-文档复核基线)。本文区分用户目标、已验证能力和未实现目标；不是整条工作流完成证明。现状以[项目现状](project-status.md)、[翻译流程](translation-workflow.md)、[知识治理](knowledge-governance.md)和[来源方案](source-ingestion-and-publication-plan.md)为准。本方案映射既有路线图阶段 0–5、I0–I6，不另定义项目阶段。
+> 状态：`部分实现`。2026-11-18 初版基于 `07efed2` 和当时工作树，随后增量已纳入 `7ea8e10`；当前复核基准和验证范围见[项目现状](history/2026-12-07-pre-refactor/project-status.md#2026-11-18-文档复核基线)。本文区分用户目标、已验证能力和未实现目标；不是整条工作流完成证明。现状以[项目现状](project-status.md)、[翻译流程](translation-workflow.md)、[知识治理](knowledge-governance.md)和[来源方案](source-ingestion-and-publication-plan.md)为准。本方案映射既有路线图阶段 0–5、I0–I6，不另定义项目阶段。
 
 ## 2026-11-22 K5 当前状态
 
 - `已验证` 当前 88 话计划已完成 AI 结构审阅并生成匹配的 schema v2 审批回执：映射、来源 lineage、AI/人读文件字节与 profile 各 88 项通过、0 issue。该审阅解决了机器可复验的结构门禁，不是逐段语义、文学质量、阅读器视觉或站点公开目录之外完整性的结论。旧人工模板的 264 个 `pending` 值保留，不再作为当前结构审查阻塞。
-- `已实现` 知识发布及正式 RAG 路径现在绑定当前 AI bundle 与完整章节 map；审核 CLI 直接从 `load_verified_ai_book_bundle` 导出器获取验证身份，不信任调用者手写 map。AI 镜像 SHA 与 archive normalized SHA 分开核验。此项是来源/范围门禁，不产生知识候选，也不证明语义完整；全书审核入口、测试和限制见[开发记录](development.md#2026-11-21-k5-全书知识-bundle-绑定与审核入口)。
-- `已实现` 新增无 Provider 的全书知识抽取预检，复用当前 bundle loader 和抽取器的分批契约；报告调用下限及预算，不包含章节路径/正文，也不读取 `.env`、访问 key 或写文件。模型/tokenizer 匹配、实际调用总数与费用仍未验证；详见[开发与验证](development.md#2026-11-21-k5-全书知识抽取预检)。
-- `已实现` 新增全书知识候选语义审核入口，逐项绑定当前 AI bundle 和 claim/glossary 段落证据，支持严格的批准、拒绝、升级决定和批次 checkpoint；默认只读预检，显式执行才调用获准的 `PROOFREAD_MODEL`，且不自动发布 reviewed 知识。审核只证明候选与所引证据的关系，不证明整书完整性、独立审核者身份或语义质量；详见[开发与验证](development.md#2026-11-21-k5-全书知识候选语义审核)。
+- `已实现` 知识发布及正式 RAG 路径现在绑定当前 AI bundle 与完整章节 map；审核 CLI 直接从 `load_verified_ai_book_bundle` 导出器获取验证身份，不信任调用者手写 map。AI 镜像 SHA 与 archive normalized SHA 分开核验。此项是来源/范围门禁，不产生知识候选，也不证明语义完整；全书审核入口、测试和限制见[开发记录](history/2026-12-07-pre-refactor/development.md#2026-11-21-k5-全书知识-bundle-绑定与审核入口)。
+- `已实现` 新增无 Provider 的全书知识抽取预检，复用当前 bundle loader 和抽取器的分批契约；报告调用下限及预算，不包含章节路径/正文，也不读取 `.env`、访问 key 或写文件。模型/tokenizer 匹配、实际调用总数与费用仍未验证；详见[开发与验证](history/2026-12-07-pre-refactor/development.md#2026-11-21-k5-全书知识抽取预检)。
+- `已实现` 新增全书知识候选语义审核入口，逐项绑定当前 AI bundle 和 claim/glossary 段落证据，支持严格的批准、拒绝、升级决定和批次 checkpoint；默认只读预检，显式执行才调用获准的 `PROOFREAD_MODEL`，且不自动发布 reviewed 知识。审核只证明候选与所引证据的关系，不证明整书完整性、独立审核者身份或语义质量；详见[开发与验证](history/2026-12-07-pre-refactor/development.md#2026-11-21-k5-全书知识候选语义审核)。
 - `未验证` 当前没有与该 bundle 身份绑定的 reviewed 全书知识、translation run 或真实译文；没有调用真实 Provider。当前进程/User/Machine 中已检查的 Provider 环境变量均未设置；仓库根 `.env` 会由 `Config.load_config()` 读取，但本轮未读取内容。`api_pool_store.default_profile_path()` 使用 `%LOCALAPPDATA%\TranslatorAI\api-pool.json`；截至本轮该路径存在，但未读取其内容；`%APPDATA%\TranslatorAI\api-pool.json` 不存在。Credential Manager 未检查。因此活动 route、allowlist、目标模型和 tokenizer/context/template 匹配仍未知，不能从历史授权决定推断本机配置已启用。真实端点、预算、知识候选语义、译文质量和最终目录呈现仍待验收。
 - `计划` 下一步按依赖推进：先由配置所有者给出非秘密 model ID、可验证匹配 tokenizer 路径、context/output/message/safety/call 上限和费用预算；针对当前 bundle 运行无网络知识抽取预检。预检通过后，在本机确认活动 route 和 `source_text`/`book_knowledge` allowlist，再显式生成有逐段证据的全书候选；AI 审核覆盖、矛盾、证据和未决项，仅把无法可靠判定的问题升级。通过现有 create-only 发布器生成 reviewed 知识后，受控执行第 1 话，记录按职责的翻译/审核结果、返工、费用、故障恢复和目标目录产物。无可用真实服务时仅完成合成子项，不把它视为端到端试点通过。
 
@@ -15,29 +15,29 @@
 
 - `已实现` 当前 API 池 profile schema v5 保留 v4 的六项生成职责和可选终审，并为生成槽位及 embedding 保存显式模型来源证据。高暴露请求只有在来源明确为 `overseas` 且 Provider 获得相应类别授权时才放行；`domestic`、`unknown`、缺失来源和本地 endpoint 均不绕过门禁。
 - `已实现` legacy direct-provider 环境登记按 `(provider ID, request model ID)` 区分来源；流水线、知识抽取、metadata 和审核调用点把实际请求模型 ID 传入门禁。不同模型即使复用同一 endpoint，也不会继承彼此的来源声明。
-- `部分实现` 代码与合成回归已完成，但当前用户 profile 未读取或迁移，registry 尚无配置所有者核验的真实来源证据。K5 的匹配 tokenizer、context/调用/费用预算、活动 route/allowlist 与真实 Provider 能力仍未验证；本地 mock 结果不构成真实工作流验收。最新验证见[项目现状](project-status.md#2026-11-23-r6-类别收紧续验)和[开发记录](development.md#2026-11-23-r6-legacy-provider-来源登记与-embedding-runtime-修复)。
+- `部分实现` 代码与合成回归已完成，但当前用户 profile 未读取或迁移，registry 尚无配置所有者核验的真实来源证据。K5 的匹配 tokenizer、context/调用/费用预算、活动 route/allowlist 与真实 Provider 能力仍未验证；本地 mock 结果不构成真实工作流验收。最新验证见[项目现状](history/2026-12-07-pre-refactor/project-status.md#2026-11-23-r6-类别收紧续验)和[开发记录](history/2026-12-07-pre-refactor/development.md#2026-11-23-r6-legacy-provider-来源登记与-embedding-runtime-修复)。
 
 ## 2026-11-22 模型职责绑定增量
 
 - `部分实现` API 池 schema v4 支持独立标注、知识抽取、初译、校对、反思重译和润色绑定，保留可选终审。`pipeline.py` 使用独立标注与反思 role；知识抽取入口使用独立知识 role；缺少新环境变量时分别回退旧校对/初译绑定。显式 AI 定向返工仍使用 `PROOFREAD_MODEL`。
-- `已验证` v1–v3 profile 仍按旧角色/授权校验；只有操作者明确升级时才创建非秘密旧 profile 备份并写 v4，新增接收类别按 Provider 逐项确认。合成路由和兼容性测试详见[开发记录](development.md#2026-11-22-api-池职责拆分-v4)。
+- `已验证` v1–v3 profile 仍按旧角色/授权校验；只有操作者明确升级时才创建非秘密旧 profile 备份并写 v4，新增接收类别按 Provider 逐项确认。合成路由和兼容性测试详见[开发记录](history/2026-12-07-pre-refactor/development.md#2026-11-22-api-池职责拆分-v4)。
 - `未实现` 角色分开只提供模型路由配置，不代表已形成相互隔离的 Agent、独立质量审核或自动调度；metadata 仍无持久专属 role。模型目录、多协议与 reasoning 选择尚为计划。真实端点、试点质量和费用也未由本次实现验证。
 
 ## 2026-11-18 实施进度
 
-- `部分实现` 2026-11-20 用户已确认自动化方向：AI 审核后可自动发布；默认返工 2 次且可配置；耗尽时可选择人工放行当前版本或增加预算从断点继续。人工仲裁与预算续接回执、候选版本绑定发布门禁、可选内容寻址策略登记表、双次 AI 终审及有限 AI 返工循环均已实现；通过后调用既有 create-only 发布器。决策 schema v4 绑定策略和最终门，旧 v1/v2/v3 决策保持读取兼容；人工放行仍需八项 checklist，原始失败 verdict 保留。返工由 `PROOFREAD_MODEL` 按 findings 只改目标段落，候选和报告绑定原摘要并可恢复；此结构不证明语义修复有效。当前只用 `none`/`low` 作为定性收敛代理，没有实际边际收益计算、动态阈值、默认 taxonomy 或跨话目豁免；真实质量/Provider 验收仍未完成。验证见[AI 返工续审工作流](development.md#2026-11-20-k4-ai-返工续审工作流)、[AI 终审执行器](development.md#2026-11-20-k4-ai-终审执行器)、[策略文件绑定](development.md#2026-11-20-k4-策略文件绑定)、[结构化 issue code](development.md#2026-11-20-k4-结构化-issue-code)及[人工仲裁记录](development.md#2026-11-20-k4-人工仲裁与返工预算)。
-- `部分实现` 2026-11-19 K4 决策链现接入逐话发布门禁：链尾必须为 `passed`，最终候选必须经过绑定候选版本/路径/摘要/决策摘要的八项人工 checklist；返工版本隔离保存并通过相同发布核验。没有决策链的 schema v1 人工 checklist 保持兼容。显式预算与判定仍由调用方提供；尚未验证所选终审 Provider/model、语义阈值及人工升级责任。哈希不证明审核真实性。验证见[开发记录](development.md#2026-11-19-k4-决策链接入审核发布门禁)。
-- `部分实现` 2026-11-20 API 池可配置可选 `FINAL_REVIEW_MODEL` 路由并预检端点/模型区分、授权类别和凭据；终审 CLI 会显式使用该路由，但同 route 的两次评估不构成语义独立证明。schema v1/v2 的读取和原有三角色行为保持兼容；详细契约及验证见[API 池终审角色](development.md#2026-11-20-api-池可选终审角色)和[AI 终审执行器](development.md#2026-11-20-k4-ai-终审执行器)。
-- `已验证` 2026-11-19 正式项目审计轨迹把 `proofreading`、逐次 `reflection` 与 `polishing` 拆开记录状态、模型和输入/输出摘要，便于定位失败及重试。它只细分已有调用，不是三个独立语义审核或“信、达、雅”通过结论；验证见[开发记录](development.md#2026-11-19-正式项目校对反思润色分项轨迹)。
+- `部分实现` 2026-11-20 用户已确认自动化方向：AI 审核后可自动发布；默认返工 2 次且可配置；耗尽时可选择人工放行当前版本或增加预算从断点继续。人工仲裁与预算续接回执、候选版本绑定发布门禁、可选内容寻址策略登记表、双次 AI 终审及有限 AI 返工循环均已实现；通过后调用既有 create-only 发布器。决策 schema v4 绑定策略和最终门，旧 v1/v2/v3 决策保持读取兼容；人工放行仍需八项 checklist，原始失败 verdict 保留。返工由 `PROOFREAD_MODEL` 按 findings 只改目标段落，候选和报告绑定原摘要并可恢复；此结构不证明语义修复有效。当前只用 `none`/`low` 作为定性收敛代理，没有实际边际收益计算、动态阈值、默认 taxonomy 或跨话目豁免；真实质量/Provider 验收仍未完成。验证见[AI 返工续审工作流](history/2026-12-07-pre-refactor/development.md#2026-11-20-k4-ai-返工续审工作流)、[AI 终审执行器](history/2026-12-07-pre-refactor/development.md#2026-11-20-k4-ai-终审执行器)、[策略文件绑定](history/2026-12-07-pre-refactor/development.md#2026-11-20-k4-策略文件绑定)、[结构化 issue code](history/2026-12-07-pre-refactor/development.md#2026-11-20-k4-结构化-issue-code)及[人工仲裁记录](history/2026-12-07-pre-refactor/development.md#2026-11-20-k4-人工仲裁与返工预算)。
+- `部分实现` 2026-11-19 K4 决策链现接入逐话发布门禁：链尾必须为 `passed`，最终候选必须经过绑定候选版本/路径/摘要/决策摘要的八项人工 checklist；返工版本隔离保存并通过相同发布核验。没有决策链的 schema v1 人工 checklist 保持兼容。显式预算与判定仍由调用方提供；尚未验证所选终审 Provider/model、语义阈值及人工升级责任。哈希不证明审核真实性。验证见[开发记录](history/2026-12-07-pre-refactor/development.md#2026-11-19-k4-决策链接入审核发布门禁)。
+- `部分实现` 2026-11-20 API 池可配置可选 `FINAL_REVIEW_MODEL` 路由并预检端点/模型区分、授权类别和凭据；终审 CLI 会显式使用该路由，但同 route 的两次评估不构成语义独立证明。schema v1/v2 的读取和原有三角色行为保持兼容；详细契约及验证见[API 池终审角色](history/2026-12-07-pre-refactor/development.md#2026-11-20-api-池可选终审角色)和[AI 终审执行器](history/2026-12-07-pre-refactor/development.md#2026-11-20-k4-ai-终审执行器)。
+- `已验证` 2026-11-19 正式项目审计轨迹把 `proofreading`、逐次 `reflection` 与 `polishing` 拆开记录状态、模型和输入/输出摘要，便于定位失败及重试。它只细分已有调用，不是三个独立语义审核或“信、达、雅”通过结论；验证见[开发记录](history/2026-12-07-pre-refactor/development.md#2026-11-19-正式项目校对反思润色分项轨迹)。
 - `已验证` `book_bundles.py` 已按当前 catalog、checkpoint、source manifest 和双版本索引导出不可变 raw JSON、AI JSON、human Markdown 及最后写入的 bundle-set marker。AI bundle contract v2 绑定逐话 source version、AI 输入路径/哈希和章节分组；loader 重新核验三份 bundle 文件、当前 checkpoint、edition index 与逐话映射。试点 88 话 bundle-set 为 `projects/祝福のネトラレラ/SourceArchive/collections/1eeeb07b599ea6f676e1bd5ec7b9d03a1af9134f47d7ea1c0a08299403d5437d/bundle-set.4b051e6b8f0ece9dee951b1c00f0a64db4f31582746bd94f88b5d9b82ba36f38.json`；raw 和 human bundle 内容寻址复用，AI v2 与 marker 新建。可见公开目录完整性不超出 catalog 声明。
 - `部分实现` `scripts/auto_extract_knowledge.py --full-book` 现在要求当前 catalog、checkpoint、bundle-set、AI bundle 和人读版根，并在 Provider 授权预检后读取已验证 bundle；按 tokenizer/context 预算分批并综合。`--chapter-position N` 为一话生成隔离候选；已接入现有摘要审核回执及可选术语审核，翻译前预检全部待翻译非空章节的来源/整书 bundle 身份，逐章将批准的单话概要和术语加入上下文。缺失、损坏、过期或冲突会阻断。测试仅用合成输入，未对试点书调用 Provider 或批准真实知识；真实 tokenizer/context/template、综合和知识语义质量、完整目录映射、人物专门候选、审核者身份与多粒度冲突治理仍未验证或实现。
 - `部分实现` `scripts/run_kakuyomu_workflow.py` 在 AI 翻译计划就绪后要求当前快照绑定的 approved 全书概要，且摘要 provenance 必须与同次核验的 bundle-set 和 AI bundle 哈希一致；译文写入 `Workflow/Runs/<run_id>/Drafts/` 并生成逐话哈希清单。`TranslationPipeline` 的项目模式要求有效活动 run 和匹配 bundle，直接 `pipeline.py --project` 不能绕过。
 - `部分实现` 提供版本绑定的逐话人工 checklist、create-only 发布器、批量 run CLI 和有限候选修订链。决策链与最终候选绑定后，schema v2 checklist 还要求独立性声明、八项检查全部通过且无 issues；发布前重验 source edition、bundle 和候选哈希。reviewer/独立性字段未签名认证，判定没有语义阈值或自动 Provider 执行，生产质量政策和返工次数仍需决策。
 - `部分实现` 发布状态现会复核全部正式译文字节、批准审核快照和回执摘要；已发布成果被删除、改动或审核证据错配时不会继续确认整批 `published`。状态核验修复不替代 AI 终审、有限返工或人工升级规则。
-- `部分实现` K3 质量失败门禁已接入 `REQUIRE_REVIEWED_PUBLICATION` 正式项目路径：无效校对/反思/润色响应，以及未解决的严重校对意见会停止当前章节，并在输出/TM 提交前抛出明确异常；未完成 run 保留 `running` 状态，可由操作者以相同 run ID 和计划显式重试，已提交草稿保留，变更计划则拒绝复用。正式运行还会在 `Workflow/Runs/<run_id>/StageReports/` 保存不含正文/提示词的阶段轨迹，并保留重复尝试；其中 D1 只记录状态、请求数、SDK 时延、输入 token 计数及固定模型/策略身份，不保留候选分数/顺序或文本。报告只用于运行审计，不是独立“信、达、雅”审核、账单或质量证明。只有显式开启现有 `STRICT_REFLECTION_MODE` 时才执行当前两次反思重试。该限制不适用于显式 JSON/兼容路径；它也不构成自动重试、独立审核、语义评分或“信、达、雅”达标证明。当前契约与持久化测试见[开发记录](development.md#2026-11-26-gemini-decision-正式运行观测接入)。
-- `已验证` K1 输出入口契约：所有未审核 `TranslationPipeline` 构造必须声明 `compatibility_draft` 或隔离测试 `test_draft`；项目/Kakuyomu 正式 run 使用内部 `reviewed_run_draft` 并验证活动 run。显式 JSON 缺少 draft 标记或将 draft 与 reviewed publication 混用时拒绝；兼容 draft 可写任意输出目录但不能直接发布，已识别正式根仍会被拒绝。CLI、JSON 配置、直接 Python 构造和 Kakuyomu 配置恢复由定向测试覆盖；旧 JSON 迁移说明见[开发与验证](development.md#2026-11-18-兼容入口正式目录保护)。
+- `部分实现` K3 质量失败门禁已接入 `REQUIRE_REVIEWED_PUBLICATION` 正式项目路径：无效校对/反思/润色响应，以及未解决的严重校对意见会停止当前章节，并在输出/TM 提交前抛出明确异常；未完成 run 保留 `running` 状态，可由操作者以相同 run ID 和计划显式重试，已提交草稿保留，变更计划则拒绝复用。正式运行还会在 `Workflow/Runs/<run_id>/StageReports/` 保存不含正文/提示词的阶段轨迹，并保留重复尝试；其中 D1 只记录状态、请求数、SDK 时延、输入 token 计数及固定模型/策略身份，不保留候选分数/顺序或文本。报告只用于运行审计，不是独立“信、达、雅”审核、账单或质量证明。只有显式开启现有 `STRICT_REFLECTION_MODE` 时才执行当前两次反思重试。该限制不适用于显式 JSON/兼容路径；它也不构成自动重试、独立审核、语义评分或“信、达、雅”达标证明。当前契约与持久化测试见[开发记录](history/2026-12-07-pre-refactor/development.md#2026-11-26-gemini-decision-正式运行观测接入)。
+- `已验证` K1 输出入口契约：所有未审核 `TranslationPipeline` 构造必须声明 `compatibility_draft` 或隔离测试 `test_draft`；项目/Kakuyomu 正式 run 使用内部 `reviewed_run_draft` 并验证活动 run。显式 JSON 缺少 draft 标记或将 draft 与 reviewed publication 混用时拒绝；兼容 draft 可写任意输出目录但不能直接发布，已识别正式根仍会被拒绝。CLI、JSON 配置、直接 Python 构造和 Kakuyomu 配置恢复由定向测试覆盖；旧 JSON 迁移说明见[开发与验证](history/2026-12-07-pre-refactor/development.md#2026-11-18-兼容入口正式目录保护)。
 - `已验证` 合成 Kakuyomu mock E2E 已串起来源发现/归档、双版本、bundle 绑定概要门禁、run 草稿、人工清单回执及 create-only 发布；完整 runner 7 项通过。测试通过不证明真实模型质量或审核者身份。
-- `未验证` 本工作树没有本书真实 Provider 请求、reviewed 全书知识、译文草稿或 `熟肉` 成果。映射/lineage/profile 的 88 话结构审查已通过；语义保真和人读呈现的证据仍不足，下一步应先由 AI 做可证据化的内容与排版评估，只把无法确定或工具不能判定的部分升级用户，不要求用户重复审核结构项。完整命令/验证边界见[开发与验证](development.md#2026-11-21-k5-codex-ai-结构审阅与计划审批)。
+- `未验证` 本工作树没有本书真实 Provider 请求、reviewed 全书知识、译文草稿或 `熟肉` 成果。映射/lineage/profile 的 88 话结构审查已通过；语义保真和人读呈现的证据仍不足，下一步应先由 AI 做可证据化的内容与排版评估，只把无法确定或工具不能判定的部分升级用户，不要求用户重复审核结构项。完整命令/验证边界见[开发与验证](history/2026-12-07-pre-refactor/development.md#2026-11-21-k5-codex-ai-结构审阅与计划审批)。
 
 ## 目标与现状
 
@@ -54,7 +54,7 @@
 
 ## 当前输入输出与门禁
 
-下表描述项目模式及 Kakuyomu 编排路径；显式 JSON 兼容流程必须声明 draft 模式，但其阶段质量回退仍与正式项目路径不同。历史真实采集和合成验证的范围见[项目现状](project-status.md#2026-11-18-文档复核基线)，不构成本次重跑。
+下表描述项目模式及 Kakuyomu 编排路径；显式 JSON 兼容流程必须声明 draft 模式，但其阶段质量回退仍与正式项目路径不同。历史真实采集和合成验证的范围见[项目现状](history/2026-12-07-pre-refactor/project-status.md#2026-11-18-文档复核基线)，不构成本次重跑。
 
 | 环节 | 输入与处理 | 输出及衔接 | 状态与边界 |
 | --- | --- | --- | --- |
@@ -160,7 +160,7 @@ EPUB、Notion 和其他语言场景继续按原路线图推进。实施前需明
 | 阶段 | 目标、交付与当前状态 | 代码范围与依赖 | 验证与完成判定 | 回滚与风险控制 |
 | --- | --- | --- | --- | --- |
 | 0 来源基线 | `部分实现`。当前计划绑定的 88 话目录映射、来源 lineage 与 AI/人读双版本字节/profile 已由 AI 结构审阅并生成匹配回执；公开目录仍不等于作品全量。 | `source_ingestion.py`、`source_editions.py`、`source_manifest.py`；确定性结构审查可由系统自动完成，语义保真和人读呈现仍需有证据的质量检查。 | 当前结构审阅各 88 项通过、0 issue；后续用代表性内容与适当阅读器核验 Ruby/旁点、缩进、标点和语义保留。结构回执不能代替这些验收。 | 校验失败停止导出/翻译并保留 checkpoint 与旧版本；不删除或覆盖用户数据。公开目录范围之外仍未知。 |
-| 1 全书 bundle | `已验证`（本轮本地试点）。产出不可变 raw JSON、AI JSON v2、人读 Markdown 和最后写入的 bundle-set marker，并按当前来源与双版本索引复核逐话映射。 | `book_bundles.py`、`scripts/export_book_bundles.py`；依赖阶段 0 的 manifest、checkpoint、catalog 和两版索引。 | `tests.test_book_bundles`；对 88 话试点运行 exporter 与 `load_verified_ai_book_bundle`，确认 88 话、当前 ID/哈希和 `verified` 状态。文件及参数详见[开发与验证记录](development.md#2026-11-18-整书快照与审核发布门禁)。 | 内容寻址文件只新增；marker 最后写入。中断时保留旧 marker/文件，修复来源后幂等重跑；不手工清理孤立文件。 |
+| 1 全书 bundle | `已验证`（本轮本地试点）。产出不可变 raw JSON、AI JSON v2、人读 Markdown 和最后写入的 bundle-set marker，并按当前来源与双版本索引复核逐话映射。 | `book_bundles.py`、`scripts/export_book_bundles.py`；依赖阶段 0 的 manifest、checkpoint、catalog 和两版索引。 | `tests.test_book_bundles`；对 88 话试点运行 exporter 与 `load_verified_ai_book_bundle`，确认 88 话、当前 ID/哈希和 `verified` 状态。文件及参数详见[开发与验证记录](history/2026-12-07-pre-refactor/development.md#2026-11-18-整书快照与审核发布门禁)。 | 内容寻址文件只新增；marker 最后写入。中断时保留旧 marker/文件，修复来源后幂等重跑；不手工清理孤立文件。 |
 | 2 全书知识门禁 | `部分实现`。全书抽取读取已核验 AI bundle 并绑定 bundle provenance；2026-11-18 增加 token-budgeted 分层候选综合，限制候选引用并记录跨轮 lineage。没有对真实作品调用模型，也没有真实综合质量验收。 | `scripts/auto_extract_knowledge.py`、`knowledge_batching.py`、`story_summary_review.py`；依赖阶段 1、已授权 `source_text` 与 `book_knowledge`、匹配 tokenizer/context/message 预算及概要/术语审核。 | `tests.test_knowledge_extraction_unit`、`tests.test_story_summary_review`；synthetic tests 覆盖 bundle 正文输入、分层综合、调用预算、候选证据继承与审核 provenance 往返。真实阶段完成还需全部段落覆盖、获准样本评估及审核知识与 bundle 版本一致。 | Provider 预检或 bundle 校验失败时在读正文/调用模型前停止；候选草稿保留为草稿，不提升为已审核知识。来源变更后旧身份不能过门禁；预算不足、无效证据或综合无进展时不写草稿。 |
 | 3 版本绑定翻译草稿 | `部分实现`。Kakuyomu 编排器要求当前 bundle 绑定的已审核全书概要；翻译输出写入 run 专属 `Drafts/` 并记录哈希，项目模式 pipeline 校验活动 run 与 bundle。 | `scripts/run_kakuyomu_workflow.py`、`pipeline.py`；依赖阶段 2、有效计划回执和 Provider 授权。 | `tests.test_kakuyomu_workflow`、`tests.test_pipeline_contracts`；mock 验证来源/概要错配拒绝、草稿隔离和直接项目入口门禁。真实完成还需获准 Provider 的受控首话及人工质量检查。 | 来源、知识或 run 身份不匹配时 fail closed；保留 run 草稿/清单，不写正式译文，不通过放宽门禁恢复。 |
 | 4 逐话审核发布 | `部分实现`。提供八项人工检查、create-only 发布器、批量 run 入口和候选绑定决策链/人工仲裁。AI reviewer CLI 对同一候选做两次结构化评估；每次通过校验后原子保存内容受限的 sidecar，恢复时复用已完成评估并仅请求缺失评估。工作流 CLI 以独立返工路由只修订 finding 段落、版本化续审并在通过后调用现有发布器。同一话目工作由 run 内异步文件锁串行，旧决策格式保持读取兼容。默认 taxonomy、客观收益门与语义有效性尚未验收。 | `ai_translation_review.py`、`ai_translation_rework.py`、`ai_translation_workflow.py`、`scripts/review_translation_candidate.py`、`scripts/run_ai_translation_workflow.py`、`translation_review.py`、`translation_review_state.py`、仲裁/准备/发布 CLI；依赖阶段 3、操作者维护的策略、终审与返工两种授权路由。 | `tests.test_translation_review_state`、`tests.test_translation_review`、`tests.test_e2e`；覆盖旧审核路径、双评估 pass/fail/conflict、单次评估 sidecar 身份/篡改校验、第一份 sidecar 落盘后进程终止恢复、定向返工/严格段落边界、人工扩额后续接发布、同事件循环并发复用、跨进程互斥、进程退出后锁恢复、AI pass 后发布快照写失败重试、快照前/回执写入前/发布物齐备但 run 状态更新前三个经过认证的进程终止窗口、二次重开字节稳定、预算状态转移、策略摘要/归属/篡改拒绝、候选变更及排他发布。当前完整非 E2E 回归 788 项运行、783 项通过、5 项 Windows 能力跳过；mock E2E 7 项最近通过。真实细粒度质量标准/Provider 验收仍未完成。 | 失败/耗尽时不写入新正式译文；返工候选、草稿和审核/发布证据只追加并保留。输出冲突保留现场并失败关闭；续审使用新候选路径和新审核记录。 |
@@ -172,13 +172,13 @@ EPUB、Notion 和其他语言场景继续按原路线图推进。实施前需明
 
 ### 背景、范围与证据
 
-本节于 2026-11-18 对照分支 `codex/translation-workflow-audit-20261117` 的 `7ea8e10`、当前工作树及[项目现状](project-status.md#2026-11-18-文档复核基线)编写；状态为 `计划`，是上方 A–F 工作包的知识与翻译细化，不新增一套项目阶段。已实施的局部增量见上方进度和开发记录；本节仍定义尚未完成的完整目标，不代表这些任务已整体实现。
+本节于 2026-11-18 对照分支 `codex/translation-workflow-audit-20261117` 的 `7ea8e10`、当前工作树及[项目现状](history/2026-12-07-pre-refactor/project-status.md#2026-11-18-文档复核基线)编写；状态为 `计划`，是上方 A–F 工作包的知识与翻译细化，不新增一套项目阶段。已实施的局部增量见上方进度和开发记录；本节仍定义尚未完成的完整目标，不代表这些任务已整体实现。
 
 - `已确认` 用户要求翻译前建设并审核全书及单话知识；读取知识不需每次重新人工审核，新增、修改和更新须审核；翻译逐阶段达到“信、达、雅”，每阶段有针对性翻译与审核职责，终审通过才发布。人类观感排版也须验收。现有项目范围首先为日译中轻小说。
 - `部分实现` [抽取器](../scripts/auto_extract_knowledge.py) 的全书及单话预算模式从已核验 AI 合集取对应内容并核对章节映射；单话来源与合集版本关联，不等于两个文件分别独立完成语义审核。[流水线](../pipeline.py)项目模式要求当前全书概要、术语和单话概要满足其门禁；[概要审核](../story_summary_review.py)及[终审发布器](../translation_review.py)校验本地回执。合成测试和历史验收范围见[开发与验证](development.md)。
 - `部分实现` 初译、校对、润色已有代码及提示词；[流水线](../pipeline.py)现对正式项目路径的无效阶段响应、严重校对结果和润色失败失败关闭，但严格反思仍默认关闭，显式 JSON 兼容 draft 路径仍保留历史阶段回退行为。所有未审核 pipeline 输出须显式标记为 `compatibility_draft`；该模式不能写入项目默认 `熟肉/` 或 `workflow_paths.json` 声明的正式输出根，也不能进入正式发布。正式项目路径使用活动 run 的 `reviewed_run_draft` 并经过审核发布器。当前不保存分阶段审核报告，没有独立“信、达、雅”职责、语义阈值或终审返工版本链；模型返回 `none` 也不证明质量达标。本地审核回执身份/独立性未认证。显式兼容路径的阶段质量回退与正式项目不同，不能把结构化门禁当成语义达标。TM 可自动写入候选；正式项目拒绝 `ALLOW_UNREVIEWED_TM=true`，兼容调用仍可显式选择未审核检索。
 - `已验证` 本次只读环境检查：项目 `.venv` Python 为 3.14.7，`pip check` 报告无已安装依赖冲突；`requirements.txt` 列出 `aiohttp`、`google-genai`、`numpy`、`openai` 和 `tokenizers`，未锁版本；可找到 Pandoc。未从可见清单发现锁文件或容器部署清单。这些是本机观察，不证明干净安装、生产部署、远端端点或模型能力。
-- `已确认` [开发记录](development.md#2026-11-21-用户报告的原文抽样核实)转述用户对两版部分单话及合集的抽样未见明显问题；抽样清单、逐段语义及全量映射仍未验证。此前 88/88 及测试数量属于各自日期和输入的历史记录，不是本次新验收。
+- `已确认` [开发记录](history/2026-12-07-pre-refactor/development.md#2026-11-21-用户报告的原文抽样核实)转述用户对两版部分单话及合集的抽样未见明显问题；抽样清单、逐段语义及全量映射仍未验证。此前 88/88 及测试数量属于各自日期和输入的历史记录，不是本次新验收。
 - `未知` 当前真实 Provider、凭据、tokenizer 与服务端模板兼容性、预算、审核 AI 质量、正式运行部署、Notion 权限及阅读器设备；本次未读取私有配置或调用外部服务。用户已授权 JOJO/JYQF 各自职责所需的最小数据类别，具体运行配置和端点行为仍需核验；旧凭据按用户指示作为已轮换的规划假设，未独立核实服务商状态。
 
 ### 最终目标与可检验条件

@@ -153,6 +153,66 @@ class TestKnowledgeBatching(unittest.TestCase):
         self.assertEqual(len(batches), 3)
         self.assertTrue(all(batch["input_tokens"] <= 1500 for batch in batches))
 
+    def test_paragraph_batches_respect_an_explicit_item_limit(self):
+        paragraphs = [
+            SourceParagraph(
+                f"C0001P{index:05d}",
+                "chapter.md",
+                index,
+                "x",
+            )
+            for index in range(1, 6)
+        ]
+        batches = plan_paragraph_batches(
+            paragraphs,
+            tokenizer=CharacterTokenizer(),
+            system_text="system",
+            render_user_text=lambda rows: "|".join(
+                row.source_id for row in rows
+            ),
+            input_token_limit=1000,
+            message_overhead_tokens=10,
+            max_provider_calls=3,
+            max_paragraphs_per_batch=2,
+        )
+
+        self.assertEqual(
+            [len(batch["paragraphs"]) for batch in batches],
+            [2, 2, 1],
+        )
+        self.assertEqual(
+            [
+                paragraph.source_id
+                for batch in batches
+                for paragraph in batch["paragraphs"]
+            ],
+            [paragraph.source_id for paragraph in paragraphs],
+        )
+
+    def test_paragraph_batches_reject_invalid_item_limits(self):
+        paragraph = SourceParagraph(
+            "C0001P00001",
+            "chapter.md",
+            1,
+            "source",
+        )
+        for invalid_limit in (0, -1, True, 501):
+            with self.subTest(invalid_limit=invalid_limit):
+                with self.assertRaisesRegex(
+                    BatchBudgetError,
+                    "max_paragraphs_per_batch",
+                ):
+                    plan_paragraph_batches(
+                        [paragraph],
+                        tokenizer=CharacterTokenizer(),
+                        system_text="system",
+                        render_user_text=lambda rows: rows[0].source_id,
+                        input_token_limit=1000,
+                        message_overhead_tokens=10,
+                        max_provider_calls=1,
+                        max_paragraphs_per_batch=invalid_limit,
+                    )
+
     def test_batch_boundary_search_tokenizes_logarithmic_prefixes(self):
         paragraphs = [
             SourceParagraph(

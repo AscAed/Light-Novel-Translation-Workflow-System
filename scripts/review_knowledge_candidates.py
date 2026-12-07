@@ -30,6 +30,7 @@ from knowledge_batching import (  # noqa: E402
     validate_batch_budget,
 )
 from knowledge_cost_budget import estimate_knowledge_cost_budget  # noqa: E402
+from knowledge_evidence_scope import synthesis_evidence_contract_sha256  # noqa: E402
 from knowledge_extraction_execution import lock_knowledge_review  # noqa: E402
 from scripts.apply_knowledge_review import (  # noqa: E402
     _MAX_INPUT_BYTES,
@@ -342,7 +343,11 @@ def _load_current_review_inputs(
             )
 
     if glossary:
-        evidence_by_source = _validate_evidence(provenance, glossary)
+        evidence_by_source = _validate_evidence(
+            provenance,
+            glossary,
+            knowledge_root=knowledge_root,
+        )
         _verify_source_evidence(
             source_root,
             load_manifest(resolve_child_path(source_root, manifest_relative_path)),
@@ -509,6 +514,9 @@ def _run_identity(
         "candidate_glossary_sha256": hashlib.sha256(glossary_bytes).hexdigest(),
         "candidate_summary_sha256": hashlib.sha256(summary_bytes).hexdigest(),
         "candidate_provenance_sha256": hashlib.sha256(provenance_bytes).hexdigest(),
+        "synthesis_evidence_contract_sha256": plan.get(
+            "synthesis_evidence_contract_sha256"
+        ),
         "book_bundle": bundle_identity,
         "model_id": plan["model_id"],
         "provider_id": provider_id,
@@ -959,6 +967,9 @@ def _validate_existing_report(
                 "glossary_sha256": hashlib.sha256(glossary_bytes).hexdigest(),
                 "summary_sha256": hashlib.sha256(summary_bytes).hexdigest(),
                 "provenance_sha256": hashlib.sha256(provenance_bytes).hexdigest(),
+                "synthesis_evidence_contract_sha256": plan.get(
+                    "synthesis_evidence_contract_sha256"
+                ),
             }
         )
         or _canonical_json(existing.get("book_bundle"))
@@ -1336,6 +1347,9 @@ async def _execute_review_locked(
             "glossary_sha256": hashlib.sha256(glossary_bytes).hexdigest(),
             "summary_sha256": hashlib.sha256(summary_bytes).hexdigest(),
             "provenance_sha256": hashlib.sha256(provenance_bytes).hexdigest(),
+            "synthesis_evidence_contract_sha256": plan.get(
+                "synthesis_evidence_contract_sha256"
+            ),
         },
         "book_bundle": bundle_identity,
         "budget": _review_budget(plan),
@@ -1647,8 +1661,8 @@ def main(argv: list[str] | None = None) -> int:
 
         (
             bundle_identity,
-            _,
-            _,
+            glossary,
+            source_provenance,
             glossary_bytes,
             summary_bytes,
             provenance_bytes,
@@ -1695,6 +1709,14 @@ def main(argv: list[str] | None = None) -> int:
             message_overhead_tokens=args.message_overhead_tokens,
             max_provider_calls=args.max_provider_calls,
         )
+        synthesis_contract = source_provenance.get(
+            "synthesis_evidence_contract"
+        )
+        plan["synthesis_evidence_contract_sha256"] = (
+            synthesis_evidence_contract_sha256(synthesis_contract)
+            if synthesis_contract is not None
+            else None
+        )
         if plan["max_input_tokens_per_request"] != input_token_limit:
             raise ValueError("Knowledge review input budget changed during planning.")
         plan["provider_cost_estimate"] = provider_cost_estimate
@@ -1721,6 +1743,9 @@ def main(argv: list[str] | None = None) -> int:
                     else None
                 ),
                 "book_bundle": bundle_identity,
+                "synthesis_evidence_contract_sha256": plan[
+                    "synthesis_evidence_contract_sha256"
+                ],
                 "review_candidate_count": plan["review_candidate_count"],
                 "review_batch_count": plan["review_batch_count"],
                 "minimum_provider_calls": plan["minimum_provider_calls"],

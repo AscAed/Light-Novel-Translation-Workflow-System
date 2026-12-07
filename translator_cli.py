@@ -37,7 +37,10 @@ from knowledge_cost_budget import (
 )
 from knowledge_batching import validate_batch_budget
 from knowledge_extraction_execution import find_unresolved_synthesis_requests
-from translation_plan_approval import verify_approval_receipt
+from translation_plan_approval import (
+    verify_approval_receipt,
+    verify_plan_review_template,
+)
 from utils import open_regular_file, resolve_child_path, resolve_relative_path
 
 try:
@@ -134,6 +137,12 @@ COMMANDS = (
         "生成计划审核模板",
         "核验人读版映射并排他新建待审模板。",
         "translation-review-template",
+    ),
+    Command(
+        "translation-plan-content-review",
+        "审阅计划与来源内容",
+        "逐话核对三版内容并记录可续审决定；不创建审批回执。",
+        "translation-plan-content-review",
     ),
     Command(
         "translation-plan-approve",
@@ -1343,6 +1352,13 @@ def _run_translation_plan(
         )
         if created and project_context is not None:
             project_context["translation_plan"] = plan_output
+            for key in (
+                "translation_review",
+                "translation_review_template",
+                "translation_review_working",
+                "approval_receipt",
+            ):
+                project_context.pop(key, None)
             print("已将计划路径保存在当前会话上下文。", file=output)
         return
 
@@ -1417,8 +1433,187 @@ def _run_translation_review_template(
     )
     if created and project_context is not None:
         project_context["translation_review"] = review_output
+        project_context["translation_review_template"] = review_output
+        project_context.pop("translation_review_working", None)
+        project_context.pop("approval_receipt", None)
         project_context["human_index"] = human_index
         print("已将审核模板及人读版索引路径保存在当前会话上下文。", file=output)
+
+
+def _run_translation_plan_content_review(
+    process_runner: Callable[..., subprocess.CompletedProcess],
+    input_fn: Callable[[str], str],
+    output: TextIO,
+    project_context: dict[str, str] | None = None,
+) -> None:
+    try:
+        plan = _prompt_path(
+            input_fn,
+            "已保存的翻译计划 JSON 路径",
+            _project_default(project_context, "translation_plan"),
+        )
+        template_default = _project_default(
+            project_context,
+            "translation_review_template",
+            _project_default(project_context, "translation_review"),
+        )
+        template = _prompt_path(
+            input_fn,
+            "完整内容审核模板 JSON 路径",
+            template_default,
+        )
+        human_index = _prompt_path(
+            input_fn,
+            "当前人读版 SOURCE_MAP.json 路径",
+            _project_default(project_context, "human_index"),
+        )
+        working_default = _project_default(
+            project_context,
+            "translation_review_working",
+        )
+        if working_default is None and template:
+            template_candidate = Path(template)
+            if not template_candidate.is_absolute():
+                template_candidate = REPO_ROOT / template_candidate
+            working_default = str(
+                template_candidate.with_name(
+                    f"{template_candidate.stem}.content-review.json"
+                )
+            )
+        working_review = _prompt_path(
+            input_fn,
+            "可新建或续写的内容审核工作文件 JSON 路径",
+            working_default,
+        )
+    except KeyboardInterrupt:
+        print("已取消翻译计划内容审阅。", file=output)
+        return
+    if not all((plan, template, human_index, working_review)):
+        print("必填路径为空，已取消翻译计划内容审阅。", file=output)
+        return
+
+    candidate = Path(working_review)
+    if not candidate.is_absolute():
+        candidate = REPO_ROOT / candidate
+    try:
+        target = candidate.resolve(strict=False)
+        input_targets = []
+        for path_text in (plan, template, human_index):
+            source_path = Path(path_text)
+            if not source_path.is_absolute():
+                source_path = REPO_ROOT / source_path
+            input_targets.append(source_path.resolve(strict=False))
+    except (OSError, RuntimeError, ValueError):
+        print("无法安全解析审核工作文件路径，已取消。", file=output)
+        return
+    if any(
+        os.path.normcase(str(target)) == os.path.normcase(str(source_target))
+        for source_target in input_targets
+    ):
+        print("审核工作文件不得覆盖计划、模板或人读版索引。", file=output)
+        return
+    if _is_reparse_point(candidate):
+        print("审核工作文件不能是符号链接或目录联接。", file=output)
+        return
+    if target.exists() and not target.is_file():
+        print("审核工作文件目标不是普通文件，已取消。", file=output)
+        return
+
+    script = REPO_ROOT / "scripts" / "review_translation_plan_content.py"
+    if not script.is_file():
+        print("工具不存在：review_translation_plan_content.py", file=output)
+        return
+    arguments = [
+        "--plan",
+        plan,
+        "--template",
+        template,
+        "--human-index",
+        human_index,
+        "--working-review",
+        working_review,
+    ]
+    if target.exists():
+        write_description = "校验现有工作文件后续审并逐项保存新决定"
+    else:
+        write_description = "新建审阅工作文件并逐项保存决定"
+    print(
+        "将逐话读取并显示已校验的原始来源、AI 清洗版和人读版；"
+        f"{write_description}。每次变更决定后原子保存。"
+        "不读取 API 配置/凭据、不联网、不调用 Provider，也不创建审批回执。"
+        f"\n计划：{plan}\n审核模板：{template}"
+        f"\n人读版索引：{human_index}\n审核工作文件：{target}",
+        file=output,
+    )
+    try:
+        confirmation = input_fn(
+            "启动本地逐话内容审阅？输入 yes 确认 > "
+        ).strip().casefold()
+    except (EOFError, KeyboardInterrupt):
+        print("已取消翻译计划内容审阅；尚未启动子命令。", file=output)
+        return
+    if confirmation != "yes":
+        print("已取消翻译计划内容审阅；尚未启动子命令。", file=output)
+        return
+
+    if project_context is not None:
+        project_context.pop("approval_receipt", None)
+    try:
+        result = process_runner(
+            [sys.executable, str(script), *arguments],
+            cwd=str(REPO_ROOT),
+            check=False,
+            shell=False,
+            stdin=None,
+            stdout=None,
+            stderr=None,
+        )
+    except (
+        KeyboardInterrupt,
+        EOFError,
+        OSError,
+        ValueError,
+        subprocess.SubprocessError,
+    ):
+        print(
+            "内容审阅已中断；请先检查审核工作文件，再决定是否续审："
+            f"{target}",
+            file=output,
+        )
+        if (
+            project_context is not None
+            and target.is_file()
+            and not _is_reparse_point(target)
+        ):
+            project_context["translation_plan"] = plan
+            project_context["translation_review_template"] = template
+            project_context["translation_review_working"] = str(target)
+            project_context["translation_review"] = str(target)
+            project_context["human_index"] = human_index
+        return
+
+    if (
+        project_context is not None
+        and target.is_file()
+        and not _is_reparse_point(target)
+    ):
+        project_context["translation_plan"] = plan
+        project_context["translation_review_template"] = template
+        project_context["translation_review_working"] = str(target)
+        project_context["translation_review"] = str(target)
+        project_context["human_index"] = human_index
+        project_context.pop("approval_receipt", None)
+        print(
+            "已将内容审核工作文件路径保存在当前会话上下文；"
+            "审批步骤仍会重新校验完整决定。",
+            file=output,
+        )
+    if result.returncode:
+        print(
+            "翻译计划内容审阅未完成（"
+            f"退出码：{result.returncode}）；先检查工作文件再续审。",
+            file=output,
+        )
 
 
 def _run_translation_plan_approval(
@@ -2123,6 +2318,21 @@ def _run_translation_execution(
             "匹配当前计划的审批回执 JSON 路径",
             _project_default(project_context, "approval_receipt"),
         )
+        review_default = _project_default(
+            project_context,
+            "translation_review_working",
+            _project_default(project_context, "translation_review"),
+        )
+        review_path = _prompt_path(
+            input_fn,
+            "与审批回执绑定的当前完整内容审核 JSON 路径",
+            review_default,
+        )
+        human_index_path = _prompt_path(
+            input_fn,
+            "当前人读版 SOURCE_MAP.json 路径",
+            _project_default(project_context, "human_index"),
+        )
         manifest = _text_with_default(
             input_fn,
             "来源 manifest 相对路径",
@@ -2150,7 +2360,15 @@ def _run_translation_execution(
         return
 
     if not all(
-        (catalog, translation_root, ai_root, config_file, approval_receipt)
+        (
+            catalog,
+            translation_root,
+            ai_root,
+            config_file,
+            approval_receipt,
+            review_path,
+            human_index_path,
+        )
     ):
         print("必填项为空，已取消翻译执行。", file=output)
         return
@@ -2205,7 +2423,17 @@ def _run_translation_execution(
             or not isinstance(plan.get("episodes"), list)
         ):
             raise ValueError
-        approval = verify_approval_receipt(approval_receipt, plan)
+        _, current_review_sha256 = verify_plan_review_template(
+            review_path,
+            plan,
+            human_index_path,
+            require_complete=True,
+        )
+        approval = verify_approval_receipt(
+            approval_receipt,
+            plan,
+            current_review_sha256=current_review_sha256,
+        )
     except (OSError, UnicodeError, TypeError, json.JSONDecodeError, ValueError):
         print(
             f"来源计划或审批回执预检未通过（退出码：{plan_result.returncode}）；未启动 Provider 翻译。",
@@ -2261,6 +2489,10 @@ def _run_translation_execution(
         config_file,
         "--approval-receipt",
         approval_receipt,
+        "--review",
+        review_path,
+        "--human-index",
+        human_index_path,
     ]
     if checkpoint:
         arguments.extend(("--checkpoint", checkpoint))
@@ -7177,6 +7409,13 @@ def dispatch(
         )
     elif name == "translation-review-template":
         _run_translation_review_template(
+            process_runner,
+            input_fn,
+            output,
+            project_context,
+        )
+    elif name == "translation-plan-content-review":
+        _run_translation_plan_content_review(
             process_runner,
             input_fn,
             output,

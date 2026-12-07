@@ -10,6 +10,12 @@ from datetime import datetime, timedelta
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from book_bundles import load_verified_ai_book_bundle
+from knowledge_evidence_scope import (
+    synthesis_evidence_contract_sha256,
+    synthesis_evidence_contract_required,
+    validate_synthesis_evidence_contract,
+    verify_synthesis_recovery_receipt,
+)
 from scripts.validate_knowledge_provenance import audit_knowledge_provenance
 from source_manifest import (
     latest_raw_parent_for_normalized,
@@ -111,13 +117,33 @@ def _validate_glossary(glossary: dict) -> dict[str, str]:
     return glossary
 
 
-def _validate_evidence(provenance: dict, glossary: dict[str, str]) -> dict:
+def _validate_evidence(
+    provenance: dict,
+    glossary: dict[str, str],
+    *,
+    knowledge_root: str | None = None,
+) -> dict:
     if (
         isinstance(provenance.get("schema_version"), bool)
         or provenance.get("schema_version") != 1
         or provenance.get("artifact_status") != "complete"
     ):
         raise ValueError("Knowledge provenance is not a complete schema v1 artifact.")
+    if (
+        isinstance(provenance.get("token_budget"), dict)
+        or synthesis_evidence_contract_required(provenance)
+    ):
+        validate_synthesis_evidence_contract(provenance)
+        if (
+            isinstance(provenance.get("synthesis_evidence_contract"), dict)
+            and provenance["synthesis_evidence_contract"].get("status")
+            == "legacy_response_reviewed"
+        ):
+            if knowledge_root is None:
+                raise ValueError(
+                    "Legacy synthesis recovery receipt requires its candidate root."
+                )
+            verify_synthesis_recovery_receipt(knowledge_root, provenance)
 
     source_files = provenance.get("source_files")
     if (
@@ -410,6 +436,7 @@ def _validate_review_receipt(
     glossary: dict[str, str],
     glossary_digest: str,
     provenance_digest: str,
+    synthesis_contract_digest: str | None = None,
 ) -> tuple[dict, list[dict]]:
     expected_fields = {
         "schema_version",
@@ -419,14 +446,30 @@ def _validate_review_receipt(
         "reviewed_at_utc",
         "decisions",
     }
-    if set(receipt) != expected_fields or receipt.get("schema_version") != 1:
-        raise ValueError("Review receipt must match schema version 1.")
+    expected_version = 2 if synthesis_contract_digest is not None else 1
+    if expected_version == 2:
+        expected_fields.add("synthesis_evidence_contract_sha256")
     if (
-        isinstance(receipt.get("schema_version"), bool)
-        or receipt["candidate_glossary_sha256"] != glossary_digest
+        set(receipt) != expected_fields
+        or type(receipt.get("schema_version")) is not int
+        or receipt.get("schema_version") != expected_version
+    ):
+        raise ValueError(
+            f"Review receipt must match schema version {expected_version}."
+        )
+    if (
+        receipt["candidate_glossary_sha256"] != glossary_digest
         or receipt["candidate_provenance_sha256"] != provenance_digest
     ):
         raise ValueError("Review receipt does not match the current candidate files.")
+    if (
+        synthesis_contract_digest is not None
+        and receipt.get("synthesis_evidence_contract_sha256")
+        != synthesis_contract_digest
+    ):
+        raise ValueError(
+            "Review receipt does not match the synthesis evidence contract."
+        )
 
     reviewer = receipt.get("reviewer")
     if not isinstance(reviewer, dict) or set(reviewer) != {
@@ -481,9 +524,12 @@ def _validate_review_receipt(
         }
     if set(decisions_by_source) != set(glossary):
         raise ValueError("Review receipt does not cover every glossary candidate.")
-    return {"reviewer": reviewer_record, "reviewed_at_utc": reviewed_at}, [
-        decisions_by_source[source] for source in glossary
-    ]
+    review = {"reviewer": reviewer_record, "reviewed_at_utc": reviewed_at}
+    if synthesis_contract_digest is not None:
+        review["synthesis_evidence_contract_sha256"] = (
+            synthesis_contract_digest
+        )
+    return review, [decisions_by_source[source] for source in glossary]
 
 
 def _terms_sha256(terms: dict[str, str]) -> str:
@@ -508,10 +554,18 @@ def create_knowledge_review_template(
         knowledge_root, "KNOWLEDGE_PROVENANCE_draft.json"
     )
     glossary = _validate_glossary(glossary)
-    _validate_evidence(provenance, glossary)
+    _validate_evidence(
+        provenance, glossary, knowledge_root=knowledge_root
+    )
+    synthesis_contract = provenance.get("synthesis_evidence_contract")
+    synthesis_contract_digest = (
+        synthesis_evidence_contract_sha256(synthesis_contract)
+        if synthesis_contract is not None
+        else None
+    )
 
     template = {
-        "schema_version": 1,
+        "schema_version": 2 if synthesis_contract_digest is not None else 1,
         "candidate_glossary_sha256": hashlib.sha256(glossary_bytes).hexdigest(),
         "candidate_provenance_sha256": hashlib.sha256(provenance_bytes).hexdigest(),
         "reviewer": {
@@ -529,6 +583,10 @@ def create_knowledge_review_template(
             for source in glossary
         ],
     }
+    if synthesis_contract_digest is not None:
+        template["synthesis_evidence_contract_sha256"] = (
+            synthesis_contract_digest
+        )
     output_text = json.dumps(template, ensure_ascii=False, indent=2)
     write_new_child_text(knowledge_root, output_filename, output_text)
     output_path = resolve_child_path(knowledge_root, output_filename)
@@ -564,7 +622,15 @@ def apply_knowledge_review(
     )
     receipt_bytes, receipt = _read_json_child(knowledge_root, review_filename)
     glossary = _validate_glossary(glossary)
-    evidence_by_source = _validate_evidence(provenance, glossary)
+    evidence_by_source = _validate_evidence(
+        provenance, glossary, knowledge_root=knowledge_root
+    )
+    synthesis_contract = provenance.get("synthesis_evidence_contract")
+    synthesis_contract_digest = (
+        synthesis_evidence_contract_sha256(synthesis_contract)
+        if synthesis_contract is not None
+        else None
+    )
     has_source_input_root = isinstance(source_input_root, str) and bool(
         source_input_root
     )
@@ -586,6 +652,7 @@ def apply_knowledge_review(
         manifest_relative_path,
         source_input_root=source_input_root,
         source_input_map=source_input_map,
+        knowledge_root=knowledge_root,
     )
     if not findings or any(item["status"] != "verified" for item in findings):
         raise ValueError("Candidate source provenance is not fully verified.")
@@ -746,6 +813,7 @@ def apply_knowledge_review(
         glossary,
         glossary_digest,
         provenance_digest,
+        synthesis_contract_digest,
     )
     if any(
         decision["decision"] == "approved"
@@ -778,6 +846,15 @@ def apply_knowledge_review(
             "candidate_glossary_sha256": glossary_digest,
             "candidate_provenance_sha256": provenance_digest,
             "review_receipt_sha256": hashlib.sha256(receipt_bytes).hexdigest(),
+            **(
+                {
+                    "synthesis_evidence_contract_sha256": (
+                        synthesis_contract_digest
+                    )
+                }
+                if synthesis_contract_digest is not None
+                else {}
+            ),
             "terms_sha256": _terms_sha256(published_terms),
             "source_files": provenance["source_files"],
             "decisions": reviewed_decisions,

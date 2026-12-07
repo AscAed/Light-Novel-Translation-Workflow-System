@@ -128,7 +128,8 @@ def _create_synthetic_project(root: Path) -> dict[str, Path]:
         "ai_root": ai_root,
         "translation_root": translation_root,
         "plan": plans_root / "translation-plan.json",
-        "review": plans_root / "translation-review.json",
+        "review_template": plans_root / "translation-review-template.json",
+        "working_review": plans_root / "translation-review-content.json",
         "receipt": plans_root / "translation-approval.json",
     }
 
@@ -136,7 +137,8 @@ def _create_synthetic_project(root: Path) -> dict[str, Path]:
 def _run_cli(environment: dict[str, str], step: str) -> int:
     print(
         f"\nTTY step: {step}. Use the numbered menu, complete the local "
-        "form, and confirm only the displayed synthetic paths."
+        "form, confirm only the displayed synthetic paths, then choose "
+        "quit to return to the smoke harness."
     )
     return subprocess.run(
         [
@@ -149,30 +151,6 @@ def _run_cli(environment: dict[str, str], step: str) -> int:
         check=False,
         shell=False,
     ).returncode
-
-
-def _complete_synthetic_review(project: dict[str, Path]) -> tuple[dict, str]:
-    plan = load_translation_plan(project["plan"])
-    expected = create_plan_review_template(plan, project["human_index"])
-    review = json.loads(project["review"].read_text(encoding="utf-8"))
-    if review != expected:
-        raise ValueError("The created review template differs from its source.")
-    for episode in review["episodes"]:
-        episode["mapping_decision"] = "pass"
-        episode["ai_edition_decision"] = "pass"
-        episode["human_edition_decision"] = "pass"
-        episode["issues"] = []
-        episode["notes"] = "Synthetic fixture review only."
-    project["review"].write_text(
-        json.dumps(review, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    verified_review = verify_plan_review_template(
-        project["review"],
-        plan,
-        project["human_index"],
-    )
-    return verified_review
 
 
 def main() -> int:
@@ -197,9 +175,10 @@ def main() -> int:
         print(f"AI edition: {project['ai_root']}")
         print(f"Human index: {project['human_index']}")
         print(f"Plan output: {project['plan']}")
-        print(f"Review output: {project['review']}")
+        print(f"Review template: {project['review_template']}")
+        print(f"Review working file: {project['working_review']}")
         print(f"Receipt output: {project['receipt']}")
-        if _run_cli(child_environment, "save plan and create pending review"):
+        if _run_cli(child_environment, "save plan and create pending review template"):
             print("Unified CLI exited before the review template was created.")
             return 1
 
@@ -214,23 +193,59 @@ def main() -> int:
         ):
             print("The saved plan violates the synthetic local-only contract.")
             return 1
-        if not project["review"].is_file():
+        if not project["review_template"].is_file():
             print("The pending dual-edition review template was not created.")
             return 1
 
-        verified_review = _complete_synthetic_review(project)
+        expected_template = create_plan_review_template(
+            plan,
+            project["human_index"],
+        )
+        template_bytes = project["review_template"].read_bytes()
+        if (
+            json.loads(template_bytes.decode("utf-8")) != expected_template
+            or any(
+                episode["mapping_decision"] != "pending"
+                or episode["ai_edition_decision"] != "pending"
+                or episode["human_edition_decision"] != "pending"
+                for episode in expected_template["episodes"]
+            )
+        ):
+            print("The generated review template is not a pending template.")
+            return 1
+
+        print(
+            "\nInspect the synthetic episode in all three editions. In the "
+            "content-review child, enter p for each of its three decisions."
+        )
+        if _run_cli(child_environment, "review synthetic chapter content"):
+            print("Unified CLI exited before content review completed.")
+            return 1
+
+        if project["review_template"].read_bytes() != template_bytes:
+            print("The content reviewer modified its source template.")
+            return 1
+        verified_review = verify_plan_review_template(
+            project["working_review"],
+            plan,
+            project["human_index"],
+        )
         review_digest = verified_review[1]
         print(
-            "\nThe review template now contains synthetic pass decisions; "
-            "this fixture does not represent a human content review."
+            "\nThe unified CLI content reviewer completed all synthetic "
+            "decisions; this smoke does not represent book-content approval."
         )
         print(f"Plan SHA-256 to confirm in the approval child: {plan['plan_sha256']}")
         print(f"Review SHA-256 verified by harness: {review_digest}")
-        if _run_cli(child_environment, "approve the reviewed synthetic plan"):
+        if _run_cli(child_environment, "approve the content-reviewed synthetic plan"):
             print("Unified CLI exited before approval completed.")
             return 1
 
-        receipt = verify_approval_receipt(project["receipt"], plan)
+        receipt = verify_approval_receipt(
+            project["receipt"],
+            plan,
+            current_review_sha256=review_digest,
+        )
         if (
             receipt.get("schema_version") != 3
             or receipt.get("review_sha256") != review_digest
@@ -248,7 +263,8 @@ def main() -> int:
             return 1
         print(
             "PASS: Windows unified CLI TTY created a verified local plan, "
-            "a dual-edition review template, and a matching SHA-bound receipt."
+            "completed a resumable three-edition content review, and created "
+            "a matching SHA-bound receipt."
         )
     return 0
 

@@ -14,6 +14,15 @@ from pathlib import Path
 from unittest.mock import patch
 
 from embedding_provider import embedding_identity_for_vector
+from book_bundles import (
+    load_verified_ai_book_bundle,
+    source_input_map_from_verified_ai_book_bundle,
+)
+from knowledge_evidence_scope import (
+    synthesis_contract_record,
+    synthesis_evidence_contract_sha256,
+)
+from scripts.auto_extract_knowledge import _FULL_BOOK_SYNTHESIS_SYSTEM_PROMPT
 from scripts.ingest_local_sources import main as ingest_local_sources_main
 from scripts.run_kakuyomu_workflow import run_workflow
 from source_ingestion import collect_source, materialize_episode_markdown
@@ -481,6 +490,8 @@ class E2ETestSuite(unittest.TestCase):
                 translation_root=self.output_dir,
                 config_file=config_path,
                 approval_receipt=receipt_path,
+                review_path=review_path,
+                human_index_path=human_index_path,
                 checkpoint="source_checkpoint.discovered.json",
                 config_loader=load_test_config,
                 adapter_factory=lambda *_args: (
@@ -494,9 +505,28 @@ class E2ETestSuite(unittest.TestCase):
             )
             self.assertEqual(bundle_report["book_bundles"]["status"], "complete")
             planned_episodes = preview_report["plan"]["episodes"]
+            verified_book_bundle = load_verified_ai_book_bundle(
+                source_root=self.raw_dir,
+                catalog_relative_path=preview_report["discovered_catalog"],
+                checkpoint_relative_path="source_checkpoint.discovered.json",
+                bundle_set_relative_path=bundle_report["book_bundles"][
+                    "bundle_set_relative_path"
+                ],
+                human_root=os.path.join(self.test_dir, "human-edition"),
+                ai_root=os.path.join(self.test_dir, "RAWs_AI"),
+                manifest_relative_path="source_manifest.json",
+                edition_manifest_relative_path="source_editions_manifest.json",
+            )
+            verified_source_input_map = (
+                source_input_map_from_verified_ai_book_bundle(
+                    verified_book_bundle,
+                    planned_episodes,
+                )
+            )
             source_files = []
             source_texts = []
-            for episode in planned_episodes:
+            source_ids = []
+            for source_index, episode in enumerate(planned_episodes, start=1):
                 source_path = Path(
                     self.test_dir,
                     "RAWs_AI",
@@ -504,6 +534,20 @@ class E2ETestSuite(unittest.TestCase):
                 )
                 source_text = source_path.read_text(encoding="utf-8")
                 source_texts.append(source_text)
+                source_lineage = verified_source_input_map[
+                    episode["source_file"]
+                ]
+                paragraphs = [
+                    paragraph
+                    for paragraph in source_text.replace(
+                        "\r\n", "\n"
+                    ).replace("\r", "\n").split("\n\n")
+                    if paragraph.strip()
+                ]
+                source_ids.extend(
+                    f"C{source_index:04d}P{paragraph_index:05d}"
+                    for paragraph_index in range(1, len(paragraphs) + 1)
+                )
                 source_files.append(
                     {
                         "filename": episode["source_file"],
@@ -512,7 +556,21 @@ class E2ETestSuite(unittest.TestCase):
                         ).hexdigest(),
                         "source_version_id": episode["source_version_id"],
                         "source_input_file": episode["source_input_file"],
+                        "normalized_source_version_id": (
+                            source_lineage["normalized_source_version_id"]
+                        ),
+                        "raw_source_version_id": (
+                            source_lineage["raw_source_version_id"]
+                        ),
+                        "source_edition_sha256": (
+                            source_lineage["source_edition_sha256"]
+                        ),
+                        "raw_source_sha256": (
+                            source_lineage["raw_source_sha256"]
+                        ),
+                        "source_index": source_index,
                         "chapter_position": episode["position"],
+                        "included_paragraph_count": len(paragraphs),
                     }
                 )
             summary_chapters = [
@@ -554,6 +612,58 @@ class E2ETestSuite(unittest.TestCase):
                         "input_characters": input_characters,
                         "input_character_limit": max(1, input_characters),
                     },
+                    "token_budget": {
+                        "tokenizer_sha256": "a" * 64,
+                        "context_window_tokens": 4096,
+                        "max_output_tokens_per_request": 512,
+                        "safety_margin_tokens": 256,
+                        "message_overhead_tokens": 32,
+                        "max_input_tokens_per_request": 3328,
+                        "max_provider_calls": 10,
+                        "provider_call_count": 1,
+                        "total_estimated_input_tokens": 1,
+                        "extraction_provider_call_count": 1,
+                        "synthesis_provider_call_count": 0,
+                        "extraction_estimated_input_tokens": 1,
+                        "synthesis_estimated_input_tokens": 0,
+                        "synthesis_status": "not_required_single_batch",
+                        "provider_attempt_count": 1,
+                        "synthesis_rounds": [],
+                        "batches": [
+                            {
+                                "batch_id": "B0001",
+                                "source_ids": source_ids,
+                                "estimated_input_tokens": 1,
+                                "reported_prompt_tokens": None,
+                                "user_message_characters": 1,
+                                "user_message_sha256": "b" * 64,
+                                "response_sha256": "c" * 64,
+                            }
+                        ],
+                    },
+                    "batch_candidate_evidence": [
+                        {
+                            "candidate_id": "B0001-summary-0001",
+                            "evidence_ids": source_ids,
+                        }
+                    ],
+                    "synthesis_evidence_contract": synthesis_contract_record(
+                        status="not_required_single_batch",
+                        prompt_sha256=hashlib.sha256(
+                            _FULL_BOOK_SYNTHESIS_SYSTEM_PROMPT.encode("utf-8")
+                        ).hexdigest(),
+                        request_records=[],
+                        candidate_lineage=[
+                            {
+                                "candidate_id": "B0001-summary-0001",
+                                "input_candidate_ids": [],
+                                "source_candidate_ids": [
+                                    "B0001-summary-0001"
+                                ],
+                                "evidence_ids": source_ids,
+                            }
+                        ],
+                    ),
                 },
                 is_json=True,
             )
@@ -568,6 +678,17 @@ class E2ETestSuite(unittest.TestCase):
             )
             summary_review.update(
                 {
+                    "schema_version": 2,
+                    "synthesis_evidence_contract_sha256": (
+                        synthesis_evidence_contract_sha256(
+                            json.loads(
+                                Path(
+                                    self.knowledge_dir,
+                                    "KNOWLEDGE_PROVENANCE_draft.json",
+                                ).read_text(encoding="utf-8")
+                            )["synthesis_evidence_contract"]
+                        )
+                    ),
                     "reviewer": {
                         "provider_id": "synthetic-reviewer",
                         "model_id": "fixture-v1",
@@ -693,6 +814,12 @@ class E2ETestSuite(unittest.TestCase):
                 sort_keys=True,
                 separators=(",", ":"),
             ).encode("utf-8")
+            synthesis_contract = json.loads(
+                Path(
+                    self.knowledge_dir,
+                    "KNOWLEDGE_PROVENANCE_draft.json",
+                ).read_text(encoding="utf-8")
+            )["synthesis_evidence_contract"]
             reviewed_glossary = {
                 "_knowledge_review_schema": 1,
                 "artifact_status": "complete",
@@ -705,6 +832,11 @@ class E2ETestSuite(unittest.TestCase):
                     "candidate_provenance_sha256": hashlib.sha256(
                         source_files_bytes
                     ).hexdigest(),
+                    "synthesis_evidence_contract_sha256": (
+                        synthesis_evidence_contract_sha256(
+                            synthesis_contract
+                        )
+                    ),
                     "review_receipt_sha256": hashlib.sha256(
                         b"synthetic glossary review receipt"
                     ).hexdigest(),
@@ -764,6 +896,8 @@ class E2ETestSuite(unittest.TestCase):
                 translation_root=self.output_dir,
                 config_file=config_path,
                 approval_receipt=receipt_path,
+                review_path=review_path,
+                human_index_path=human_index_path,
                 checkpoint="source_checkpoint.discovered.json",
                 config_loader=load_test_config,
                 adapter_factory=lambda *_args: (

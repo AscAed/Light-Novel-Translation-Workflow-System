@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, patch
 from argparse import Namespace
 
 from pipeline import Config
+from knowledge_batching import synthesis_candidate_batch_limit
 from scripts import auto_extract_knowledge
 from source_ingestion import source_artifact_id
 
@@ -151,6 +152,28 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
                 ["C0001P00001-C0001P00101"],
                 paragraphs,
                 "summary evidence",
+            )
+
+    def test_evidence_id_lists_use_the_shared_item_limit(self):
+        paragraphs = {
+            f"C0001P{index:05d}": auto_extract_knowledge.SourceParagraph(
+                source_id=f"C0001P{index:05d}",
+                filename="chapter.md",
+                paragraph_index=index,
+                text=f"Synthetic paragraph {index}.",
+            )
+            for index in range(1, 102)
+        }
+        evidence_ids = list(paragraphs)
+
+        evidence = auto_extract_knowledge._validate_evidence_ids(
+            evidence_ids[:59], paragraphs, "summary evidence"
+        )
+        self.assertEqual(len(evidence), 59)
+        self.assertEqual(evidence[-1]["source_id"], "C0001P00059")
+        with self.assertRaisesRegex(ValueError, "invalid summary evidence"):
+            auto_extract_knowledge._validate_evidence_ids(
+                evidence_ids, paragraphs, "summary evidence"
             )
 
     def test_full_book_batch_records_unreferenced_glossary_as_excluded(self):
@@ -1888,6 +1911,19 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
                         for source_id in candidate["evidence_ids"]
                     )
                 )
+                summary_candidates = [
+                    candidate
+                    for candidate in candidates
+                    if candidate["kind"] == "claim"
+                    and candidate["category"] == "summary"
+                ]
+                summary_source_ids = list(
+                    dict.fromkeys(
+                        source_id
+                        for candidate in summary_candidates
+                        for source_id in candidate["evidence_ids"]
+                    )
+                )
                 glossary_candidate = next(
                     (
                         candidate
@@ -1903,6 +1939,9 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
                                 "src": glossary_candidate["src"],
                                 "dst": glossary_candidate["dst"],
                                 "info": glossary_candidate["info"],
+                                "candidate_ids": [
+                                    glossary_candidate["candidate_id"]
+                                ],
                                 "evidence_ids": glossary_candidate[
                                     "evidence_ids"
                                 ],
@@ -1914,7 +1953,11 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
                     "summary_claims": [
                         {
                             "text": "Synthetic cross-batch summary.",
-                            "evidence_ids": source_ids,
+                            "candidate_ids": [
+                                candidate["candidate_id"]
+                                for candidate in summary_candidates
+                            ],
+                            "evidence_ids": summary_source_ids,
                         }
                     ],
                     "worldbuilding_claims": [],
@@ -1959,8 +2002,8 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
         client.chat.completions.create.side_effect = response_for_batch
         token_budget = {
             **self.full_book_budget,
-            "context_window_tokens": 1700,
-            "max_output_tokens": 200,
+            "context_window_tokens": 4096,
+            "max_output_tokens": 2048,
             "safety_margin_tokens": 100,
             "message_overhead_tokens": 100,
             "max_provider_calls": 8,
@@ -2001,12 +2044,43 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
             len(batches),
         )
         self.assertEqual(
-            provenance["token_budget"]["synthesis_provider_call_count"], 3
+            provenance["token_budget"]["synthesis_provider_call_count"],
+            sum(
+                round_record["provider_call_count"]
+                for round_record in provenance["token_budget"][
+                    "synthesis_rounds"
+                ]
+            ),
         )
         self.assertEqual(
             provenance["token_budget"]["synthesis_status"], "completed"
         )
-        self.assertEqual(len(provenance["token_budget"]["synthesis_rounds"]), 2)
+        self.assertGreaterEqual(
+            len(provenance["token_budget"]["synthesis_rounds"]), 1
+        )
+        synthesis_contract = provenance["synthesis_evidence_contract"]
+        self.assertEqual(synthesis_contract["contract_version"], 2)
+        self.assertEqual(synthesis_contract["status"], "provider_v2")
+        self.assertEqual(
+            len(synthesis_contract["requests"]),
+            provenance["token_budget"]["synthesis_provider_call_count"],
+        )
+        self.assertTrue(
+            all(
+                row["prompt_version"] == "candidate-lineage-v2"
+                and len(row["request_sha256"]) == 64
+                and len(row["response_sha256"]) == 64
+                for row in synthesis_contract["requests"]
+            )
+        )
+        self.assertTrue(
+            all(
+                row["input_candidate_ids"]
+                and row["source_candidate_ids"]
+                and row["evidence_ids"]
+                for row in synthesis_contract["candidate_lineage"]
+            )
+        )
         self.assertTrue(
             all(
                 row["estimated_input_tokens"]
@@ -2025,7 +2099,15 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
         )
         self.assertEqual(
             [item["claim_id"] for item in provenance["claim_evidence"]],
-            ["R002B0001-summary-0001"],
+            [
+                next(
+                    candidate_id
+                    for candidate_id in provenance["token_budget"][
+                        "synthesis_rounds"
+                    ][-1]["batches"][0]["output_candidate_ids"]
+                    if "-summary-" in candidate_id
+                )
+            ],
         )
         self.assertEqual(
             [item["claim_id"] for item in provenance["batch_claim_evidence"]],
@@ -2078,6 +2160,14 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
                     "summary_claims": [
                         {
                             "text": "Synthetic retried synthesis.",
+                            "candidate_ids": [
+                                candidate["candidate_id"]
+                                for candidate in candidates
+                                if candidate["kind"] == "claim"
+                                and candidate["category"] == "summary"
+                                and set(candidate["evidence_ids"])
+                                .intersection(source_ids)
+                            ],
                             "evidence_ids": source_ids,
                         }
                     ],
@@ -2115,8 +2205,8 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
         client.chat.completions.create.side_effect = response_for_request
         token_budget = {
             **self.full_book_budget,
-            "context_window_tokens": 1700,
-            "max_output_tokens": 200,
+            "context_window_tokens": 4096,
+            "max_output_tokens": 2048,
             "safety_margin_tokens": 100,
             "message_overhead_tokens": 100,
             "max_provider_calls": 8,
@@ -2166,17 +2256,35 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
         self.assertTrue(parent_intent.is_file())
         self.assertTrue(parent_failure.is_file())
         self.assertTrue(retry_intent.is_file())
+        parent_intent_record = json.loads(
+            parent_intent.read_text(encoding="utf-8")
+        )
+        retry_intent_record = json.loads(
+            retry_intent.read_text(encoding="utf-8")
+        )
         self.assertEqual(
-            json.loads(retry_intent.read_text(encoding="utf-8"))[
-                "supersedes_request_id"
-            ],
+            retry_intent_record["supersedes_request_id"],
             "synthesis-R001B0001",
         )
         self.assertEqual(
-            json.loads(retry_intent.read_text(encoding="utf-8"))[
-                "request_timeout_seconds"
-            ],
+            retry_intent_record["request_timeout_seconds"],
             600.0,
+        )
+        self.assertEqual(
+            parent_intent_record["synthesis_batch_policy_version"],
+            "candidate-cap-v1",
+        )
+        self.assertEqual(
+            parent_intent_record["synthesis_max_candidates_per_batch"],
+            4,
+        )
+        self.assertEqual(
+            retry_intent_record["synthesis_max_candidates_per_batch"],
+            2,
+        )
+        self.assertNotEqual(
+            parent_intent_record["request_sha256"],
+            retry_intent_record["request_sha256"],
         )
         synthesis_calls = [
             call.kwargs
@@ -2228,6 +2336,14 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
                     "summary_claims": [
                         {
                             "text": "Synthetic invalid synthesis.",
+                            "candidate_ids": [
+                                candidate["candidate_id"]
+                                for candidate in json.loads(
+                                    prompt.split("[批次候选 JSON]\n", 1)[1]
+                                )
+                                if candidate["kind"] == "claim"
+                                and candidate["category"] == "summary"
+                            ],
                             "evidence_ids": ["C9999P99999"],
                         }
                     ],
@@ -2284,7 +2400,7 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
                         human_root=str(self.root / "human"),
                         **{
                             **self.full_book_budget,
-                            "context_window_tokens": 1700,
+                            "context_window_tokens": 2000,
                             "max_output_tokens": 200,
                             "safety_margin_tokens": 100,
                             "message_overhead_tokens": 100,
@@ -2729,6 +2845,22 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
                 recover_missing_unique_glossary_candidate=True,
             )
 
+    def test_synthesis_candidate_limit_scales_with_output_budget_and_retry(self):
+        limit = synthesis_candidate_batch_limit
+
+        self.assertEqual(limit(8192), 16)
+        self.assertEqual(limit(8192, retry_unknown_synthesis=True), 8)
+        self.assertEqual(limit(2048), 4)
+        self.assertEqual(limit(1024), 2)
+        self.assertEqual(limit(256), 1)
+        self.assertEqual(
+            limit(256, retry_unknown_synthesis=True),
+            1,
+        )
+        self.assertEqual(limit(131072), 32)
+        with self.assertRaisesRegex(ValueError, "output batch limits"):
+            limit(True)
+
     def test_full_book_synthesis_uses_bounded_hierarchical_rounds(self):
         paragraphs = [
             auto_extract_knowledge.SourceParagraph(
@@ -2737,7 +2869,7 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
                 paragraph_index=index,
                 text=f"Synthetic source paragraph {index}.",
             )
-            for index in range(1, 5)
+            for index in range(1, 41)
         ]
         candidates = [
             {
@@ -2771,6 +2903,14 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
                 "summary_claims": [
                     {
                         "text": f"Synthetic synthesized result {call_count}.",
+                        "candidate_ids": [
+                            candidate["candidate_id"]
+                            for candidate in input_candidates
+                            if candidate["kind"] == "claim"
+                            and candidate["category"] == "summary"
+                            and set(candidate["evidence_ids"])
+                            .intersection(evidence_ids)
+                        ],
                         "evidence_ids": evidence_ids,
                     }
                 ],
@@ -2796,9 +2936,9 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
                 candidates,
                 paragraphs,
                 tokenizer=CharacterTokenizer(),
-                input_token_limit=2000,
+                input_token_limit=20000,
                 message_overhead_tokens=50,
-                max_output_tokens=200,
+                max_output_tokens=8192,
                 max_provider_calls=10,
                 provider_calls_used=4,
             )
@@ -2811,6 +2951,18 @@ class TestKnowledgeExtractionUnit(unittest.TestCase):
             sum(round_record["provider_call_count"] for round_record in rounds),
         )
         self.assertGreaterEqual(call_count, 3)
+        self.assertEqual(
+            [len(batch["input_candidate_ids"]) for batch in rounds[0]["batches"]],
+            [16, 16, 8],
+        )
+        self.assertTrue(
+            all(
+                batch["synthesis_batch_policy_version"] == "candidate-cap-v1"
+                and batch["synthesis_max_candidates_per_batch"] == 16
+                for round_record in rounds
+                for batch in round_record["batches"]
+            )
+        )
         self.assertEqual(len(final_candidates), 1)
         self.assertEqual(
             set(final_candidates[0]["evidence_ids"]),

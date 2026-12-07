@@ -20,6 +20,11 @@ from source_manifest import (
 )
 from source_editions import DEFAULT_EDITION_MANIFEST
 from utils import open_regular_file, resolve_relative_path
+from knowledge_evidence_scope import (
+    synthesis_evidence_contract_required,
+    validate_synthesis_evidence_contract,
+    verify_synthesis_recovery_receipt,
+)
 
 
 _SHA256_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
@@ -80,6 +85,11 @@ def _validate_provenance(provenance: dict) -> list[dict]:
         raise ValueError(
             "Knowledge provenance must be a complete schema_version 1 artifact."
         )
+    if (
+        isinstance(provenance.get("token_budget"), dict)
+        or synthesis_evidence_contract_required(provenance)
+    ):
+        validate_synthesis_evidence_contract(provenance)
 
     source_files = provenance.get("source_files")
     if not isinstance(source_files, list) or not source_files:
@@ -133,9 +143,17 @@ def audit_knowledge_provenance(
     *,
     source_input_root: str | None = None,
     source_input_map: dict[str, dict] | None = None,
+    knowledge_root: str | None = None,
 ) -> list[dict[str, str]]:
     """Check each knowledge source against its recorded and latest versions."""
     source_files = _validate_provenance(provenance)
+    contract = provenance.get("synthesis_evidence_contract")
+    if isinstance(contract, dict) and contract.get("status") == "legacy_response_reviewed":
+        if knowledge_root is None:
+            raise ValueError(
+                "Legacy synthesis provenance requires its recovery receipt directory."
+            )
+        verify_synthesis_recovery_receipt(knowledge_root, provenance)
     manifest_path = resolve_relative_path(raw_dir, source_manifest_path)
     manifest = load_manifest(manifest_path)
     latest_normalized = latest_artifacts_by_kind(manifest, "normalized_source")
@@ -565,6 +583,9 @@ def main(argv: list[str] | None = None) -> int:
                 args.manifest,
                 source_input_root=args.ai_root,
                 source_input_map=source_input_map,
+                knowledge_root=str(
+                    Path(args.provenance).resolve(strict=True).parent
+                ),
             )
         elif requires_bundle:
             raise ValueError(
@@ -575,6 +596,9 @@ def main(argv: list[str] | None = None) -> int:
                 provenance,
                 args.root,
                 args.manifest,
+                knowledge_root=str(
+                    Path(args.provenance).resolve(strict=True).parent
+                ),
             )
     except (OSError, UnicodeError, ValueError, json.JSONDecodeError) as exc:
         print(

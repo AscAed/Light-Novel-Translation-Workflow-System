@@ -1217,3 +1217,80 @@ def load_verified_ai_book_bundle(
         "episodes_by_source_input_file": bundled_by_input,
         "bundle": ai_bundle,
     }
+
+
+def source_input_map_from_verified_ai_book_bundle(
+    verified_bundle: dict,
+    expected_sources: list[dict],
+) -> dict[str, dict]:
+    """Bind the verified bundle lineage to the current AI chapter map."""
+    if not isinstance(verified_bundle, dict):
+        raise ValueError("AI book bundle has no complete verified source map.")
+    episodes = verified_bundle.get("episodes_by_source_input_file")
+    episode_count = verified_bundle.get("episode_count")
+    if (
+        verified_bundle.get("status") != "verified"
+        or not isinstance(episodes, dict)
+        or not isinstance(expected_sources, list)
+        or isinstance(episode_count, bool)
+        or not isinstance(episode_count, int)
+        or episode_count < 1
+        or len(episodes) != episode_count
+        or len(expected_sources) != episode_count
+    ):
+        raise ValueError("AI book bundle has no complete verified source map.")
+
+    source_input_map = {}
+    seen_input_files = set()
+    for expected in expected_sources:
+        if not isinstance(expected, dict):
+            raise ValueError("AI chapter map contains an invalid source entry.")
+        source_file = expected.get("source_file", expected.get("filename"))
+        source_input_file = expected.get("source_input_file")
+        episode = episodes.get(source_input_file)
+        if (
+            not isinstance(source_file, str)
+            or not source_file
+            or source_file in source_input_map
+            or not isinstance(source_input_file, str)
+            or not source_input_file
+            or source_input_file in seen_input_files
+            or not isinstance(episode, dict)
+            or episode.get("source_input_file") != source_input_file
+            or expected.get("source_version_id")
+            != episode.get("source_edition_version_id")
+            or expected.get("source_sha256")
+            != episode.get(
+                "source_edition_sha256",
+                episode.get("source_sha256"),
+            )
+            or any(
+                not isinstance(episode.get(field), str) or not episode[field]
+                for field in (
+                    "source_file",
+                    "source_edition_version_id",
+                    "source_version_id",
+                    "raw_source_version_id",
+                    "source_sha256",
+                    "raw_source_sha256",
+                )
+            )
+        ):
+            raise ValueError("AI book bundle contains an invalid source map entry.")
+        source_input_map[source_file] = {
+            "source_file": episode["source_file"],
+            "source_version_id": episode["source_edition_version_id"],
+            "normalized_source_version_id": episode["source_version_id"],
+            "raw_source_version_id": episode["raw_source_version_id"],
+            "source_input_file": source_input_file,
+            "source_sha256": episode["source_sha256"],
+            "source_edition_sha256": episode.get(
+                "source_edition_sha256",
+                episode["source_sha256"],
+            ),
+            "raw_source_sha256": episode["raw_source_sha256"],
+        }
+        seen_input_files.add(source_input_file)
+    if seen_input_files != set(episodes):
+        raise ValueError("AI chapter map does not cover the verified book bundle.")
+    return source_input_map

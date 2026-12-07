@@ -11,6 +11,10 @@ from utils import open_regular_file
 _MAX_TOKENIZER_BYTES = 64 * 1024 * 1024
 _MAX_PARAGRAPHS_PER_BATCH = 500
 _MAX_PROVIDER_CALLS = 100
+SYNTHESIS_BATCH_POLICY_VERSION = "candidate-cap-v1"
+_SYNTHESIS_CANDIDATE_TOKENS_PER_OUTPUT_RESERVE = 512
+_MIN_SYNTHESIS_CANDIDATES_PER_BATCH = 1
+_MAX_SYNTHESIS_CANDIDATES_PER_BATCH = 32
 
 
 class TokenizerArtifactError(ValueError):
@@ -23,6 +27,30 @@ class BatchBudgetError(ValueError):
 
 class BatchCountError(ValueError):
     pass
+
+
+def synthesis_candidate_batch_limit(
+    max_output_tokens: int,
+    *,
+    retry_unknown_synthesis: bool = False,
+) -> int:
+    if (
+        isinstance(max_output_tokens, bool)
+        or not isinstance(max_output_tokens, int)
+        or max_output_tokens < 1
+        or not isinstance(retry_unknown_synthesis, bool)
+    ):
+        raise BatchBudgetError("Synthesis output batch limits are invalid.")
+    base_limit = max(
+        _MIN_SYNTHESIS_CANDIDATES_PER_BATCH,
+        min(
+            _MAX_SYNTHESIS_CANDIDATES_PER_BATCH,
+            max_output_tokens // _SYNTHESIS_CANDIDATE_TOKENS_PER_OUTPUT_RESERVE,
+        ),
+    )
+    if retry_unknown_synthesis:
+        return max(1, base_limit // 2)
+    return base_limit
 
 
 @dataclass(frozen=True)
@@ -102,9 +130,22 @@ def plan_paragraph_batches(
     input_token_limit: int,
     message_overhead_tokens: int,
     max_provider_calls: int,
+    max_paragraphs_per_batch: int | None = None,
 ) -> list[dict]:
     if not paragraphs:
         raise BatchBudgetError("Full-book extraction has no non-empty paragraphs.")
+    if max_paragraphs_per_batch is None:
+        max_paragraphs_per_batch = _MAX_PARAGRAPHS_PER_BATCH
+    elif (
+        isinstance(max_paragraphs_per_batch, bool)
+        or not isinstance(max_paragraphs_per_batch, int)
+        or max_paragraphs_per_batch < 1
+        or max_paragraphs_per_batch > _MAX_PARAGRAPHS_PER_BATCH
+    ):
+        raise BatchBudgetError(
+            "max_paragraphs_per_batch must be between 1 and "
+            f"{_MAX_PARAGRAPHS_PER_BATCH}."
+        )
     for name, value in (
         ("input_token_limit", input_token_limit),
         ("message_overhead_tokens", message_overhead_tokens),
@@ -130,7 +171,7 @@ def plan_paragraph_batches(
     offset = 0
     while offset < len(paragraphs):
         max_batch_size = min(
-            _MAX_PARAGRAPHS_PER_BATCH,
+            max_paragraphs_per_batch,
             len(paragraphs) - offset,
         )
         best_size = 1

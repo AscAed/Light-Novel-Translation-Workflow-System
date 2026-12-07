@@ -98,6 +98,8 @@ class TestKnowledgeExtractionPlan(unittest.TestCase):
         self.assertEqual(report["model_id_source"], "caller_declared_not_verified")
         self.assertEqual(report["provider_calls_made"], 0)
         self.assertEqual(report["files_written"], 0)
+        self.assertIsNone(report["synthesis_batch_policy_version"])
+        self.assertIsNone(report["synthesis_max_candidates_per_request"])
         self.assertFalse(report["source_text_included"])
         self.assertEqual(
             report["provider_cost_estimate"]["estimated_cost_at_request_limits"],
@@ -188,10 +190,18 @@ class TestKnowledgeExtractionPlan(unittest.TestCase):
                 {"user_text": "batch two", "input_tokens": 30},
             ],
         ):
-            report = self._plan(max_provider_calls=5)
+            report = self._plan(max_provider_calls=5, max_output_tokens=8192)
 
         self.assertEqual(report["extraction_batch_count"], 2)
         self.assertEqual(report["minimum_provider_calls"], 3)
+        self.assertEqual(
+            report["synthesis_batch_policy_version"],
+            "candidate-cap-v1",
+        )
+        self.assertEqual(
+            report["synthesis_max_candidates_per_request"],
+            16,
+        )
         self.assertEqual(
             report["remaining_provider_call_budget_for_synthesis"], 3
         )

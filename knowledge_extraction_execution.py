@@ -20,8 +20,102 @@ _PROVIDER_RESPONSE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,255}\Z")
 _SYNTHESIS_REQUEST_ID = re.compile(
     r"(synthesis-R[0-9]{3}B[0-9]{4})(?:-retry-([0-9]{4}))?\Z"
 )
+_SYNTHESIS_VERSION_FIELDS = (
+    "synthesis_evidence_contract_version",
+    "synthesis_prompt_version",
+)
+_SYNTHESIS_BATCH_POLICY_FIELDS = (
+    "synthesis_batch_policy_version",
+    "synthesis_max_candidates_per_batch",
+)
 _MAX_STATE_BYTES = 4 * 1024 * 1024
 _MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+
+
+def _synthesis_request_metadata(phase: str, request_payload: dict) -> dict:
+    allowed_fields = (
+        *_SYNTHESIS_VERSION_FIELDS,
+        *_SYNTHESIS_BATCH_POLICY_FIELDS,
+    )
+    metadata = {
+        field: request_payload[field]
+        for field in allowed_fields
+        if field in request_payload
+    }
+    if not metadata:
+        return {}
+    version_fields_present = set(_SYNTHESIS_VERSION_FIELDS).issubset(metadata)
+    batch_policy_fields_present = set(_SYNTHESIS_BATCH_POLICY_FIELDS).issubset(
+        metadata
+    )
+    if (
+        phase != "synthesis"
+        or not version_fields_present
+        or (
+            bool(set(_SYNTHESIS_BATCH_POLICY_FIELDS) & set(metadata))
+            != batch_policy_fields_present
+        )
+        or isinstance(
+            metadata["synthesis_evidence_contract_version"],
+            bool,
+        )
+        or not isinstance(
+            metadata["synthesis_evidence_contract_version"],
+            (int, str),
+        )
+        or (
+            isinstance(
+                metadata["synthesis_evidence_contract_version"],
+                int,
+            )
+            and metadata["synthesis_evidence_contract_version"] < 1
+        )
+        or (
+            isinstance(
+                metadata["synthesis_evidence_contract_version"],
+                str,
+            )
+            and not re.fullmatch(
+                r"[A-Za-z0-9_.-]{1,64}",
+                metadata["synthesis_evidence_contract_version"],
+            )
+        )
+        or not isinstance(metadata["synthesis_prompt_version"], str)
+        or not re.fullmatch(
+            r"[A-Za-z0-9_.-]{1,64}",
+            metadata["synthesis_prompt_version"],
+        )
+    ):
+        raise ValueError("Synthesis request version metadata is invalid.")
+    if batch_policy_fields_present and (
+        not isinstance(metadata["synthesis_batch_policy_version"], str)
+        or not re.fullmatch(
+            r"[A-Za-z0-9_.-]{1,64}",
+            metadata["synthesis_batch_policy_version"],
+        )
+        or isinstance(
+            metadata["synthesis_max_candidates_per_batch"],
+            bool,
+        )
+        or not isinstance(
+            metadata["synthesis_max_candidates_per_batch"],
+            int,
+        )
+        or not (
+            1
+            <= metadata["synthesis_max_candidates_per_batch"]
+            <= 500
+        )
+    ):
+        raise ValueError("Synthesis batch policy metadata is invalid.")
+    return metadata
+
+
+def _metadata_matches_state(state: dict, metadata: dict) -> bool:
+    return all(
+        state.get(field) in (None, value)
+        for field, value in metadata.items()
+    )
 
 
 def _canonical_json(value: dict) -> bytes:
@@ -265,6 +359,37 @@ class KnowledgeExtractionLedger:
         }
         self.run_id = hashlib.sha256(_canonical_json(self.identity)).hexdigest()
         self.created_at_utc = None
+
+    def adopt_legacy_system_prompt_identity_for_new_retry(
+        self,
+        expected_legacy_prompt_sha256: str,
+    ) -> bool:
+        if not isinstance(expected_legacy_prompt_sha256, str) or not re.fullmatch(
+            r"[0-9a-f]{64}", expected_legacy_prompt_sha256
+        ):
+            raise ValueError("Legacy synthesis prompt identity is invalid.")
+        existing = self._load_json("run.json")
+        if existing is None:
+            return False
+        legacy_identity = {
+            **self.identity,
+            "system_prompt_sha256": expected_legacy_prompt_sha256,
+        }
+        if existing.get("identity") != legacy_identity:
+            return False
+        legacy_run_id = hashlib.sha256(
+            _canonical_json(legacy_identity)
+        ).hexdigest()
+        if (
+            existing.get("schema_version") != 1
+            or existing.get("run_id") != legacy_run_id
+            or not isinstance(existing.get("created_at_utc"), str)
+        ):
+            raise ValueError("Legacy synthesis run identity is invalid.")
+        self.identity = legacy_identity
+        self.run_id = legacy_run_id
+        self.created_at_utc = existing["created_at_utc"]
+        return True
 
     @property
     def run_record(self) -> dict:
@@ -900,6 +1025,10 @@ class KnowledgeExtractionLedger:
             supersedes_request_id=supersedes_request_id,
             allow_checkpointed_parent=allow_checkpointed_parent,
         )
+        synthesis_metadata = _synthesis_request_metadata(
+            phase,
+            request_payload,
+        )
         digest_payload = {
             "run_id": self.run_id,
             "request_id": request_id,
@@ -940,6 +1069,10 @@ class KnowledgeExtractionLedger:
                     or existing_intent.get("request_sha256") != request_digest
                     or existing_intent.get("supersedes_request_id")
                     != supersedes_request_id
+                    or not _metadata_matches_state(
+                        existing_intent,
+                        synthesis_metadata,
+                    )
                     or checkpoint.get("schema_version") != 1
                     or checkpoint.get("run_id") != self.run_id
                     or checkpoint.get("request_id") != request_id
@@ -949,6 +1082,10 @@ class KnowledgeExtractionLedger:
                     != supersedes_request_id
                     or checkpoint.get("request_timeout_seconds")
                     != request_timeout_seconds
+                    or not _metadata_matches_state(
+                        checkpoint,
+                        synthesis_metadata,
+                    )
                 ):
                     raise ValueError(
                         "Knowledge extraction checkpoint does not match this request."
@@ -1000,6 +1137,10 @@ class KnowledgeExtractionLedger:
                     or intent.get("request_sha256") != request_digest
                     or intent.get("supersedes_request_id")
                     != supersedes_request_id
+                    or not _metadata_matches_state(
+                        intent,
+                        synthesis_metadata,
+                    )
                 ):
                     raise ValueError(
                         "Knowledge extraction intent does not match this request."
@@ -1026,6 +1167,7 @@ class KnowledgeExtractionLedger:
                 intent["supersedes_request_id"] = supersedes_request_id
             if request_timeout_seconds is not None:
                 intent["request_timeout_seconds"] = request_timeout_seconds
+            intent.update(synthesis_metadata)
             self._create_or_match(intent_name, intent)
             response_received = False
             checkpoint_saved = False
@@ -1072,6 +1214,7 @@ class KnowledgeExtractionLedger:
                     checkpoint["request_timeout_seconds"] = (
                         request_timeout_seconds
                     )
+                checkpoint.update(synthesis_metadata)
                 provider_response_id = _safe_provider_response_id(response)
                 if provider_response_id is not None:
                     checkpoint["provider_response_id"] = provider_response_id
@@ -1105,6 +1248,7 @@ class KnowledgeExtractionLedger:
                     failure["request_timeout_seconds"] = (
                         request_timeout_seconds
                     )
+                failure.update(synthesis_metadata)
                 http_status = _safe_http_status(exc)
                 if checkpoint_saved:
                     failure["status"] = "response_checkpointed"

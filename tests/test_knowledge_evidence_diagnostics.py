@@ -2,7 +2,11 @@ import copy
 import unittest
 
 from knowledge_evidence_diagnostics import (
-    apply_evidence_review, diagnose_synthesis_evidence, prepare_evidence_review,
+    apply_evidence_review,
+    apply_legacy_synthesis_review,
+    create_legacy_synthesis_review_template,
+    diagnose_synthesis_evidence,
+    prepare_evidence_review,
 )
 from scripts.auto_extract_knowledge import (
     SourceParagraph,
@@ -106,6 +110,167 @@ class KnowledgeEvidenceDiagnosticsTests(unittest.TestCase):
         decisions["items"][0]["decision"] = "escalated"
         with self.assertRaisesRegex(ValueError, "escalated"):
             apply_evidence_review(self.result, self.candidates, self.paragraphs, decisions, "R001B0001")
+
+    def test_legacy_review_receipt_restores_omission_and_excludes_extra_item(self):
+        result = {
+            "glossary": [
+                {
+                    "src": "Alpha",
+                    "dst": "A",
+                    "info": "",
+                    "evidence_ids": ["C0001P00001"],
+                },
+                {
+                    "src": "Unmapped",
+                    "dst": "X",
+                    "info": "",
+                    "evidence_ids": ["C0001P00003"],
+                },
+            ],
+            "summary_claims": [],
+            "worldbuilding_claims": [],
+            "narrative_voice_claims": [],
+        }
+        template = create_legacy_synthesis_review_template(
+            result,
+            self.candidates,
+            self.paragraphs,
+            run_id="legacy-run",
+            request_id="synthesis-R001B0001-retry-0006",
+            request_sha256="1" * 64,
+            response_sha256="2" * 64,
+            legacy_run_prompt_sha256="4" * 64,
+            legacy_prompt_sha256="3" * 64,
+        )
+        receipt = copy.deepcopy(template)
+        receipt["status"] = "approved"
+        receipt["reviewer"] = {
+            "reviewer_id": "local-reviewer",
+            "review_id": "recovery-001",
+        }
+        receipt["reviewed_at_utc"] = "2026-12-01T09:00:00Z"
+        receipt["item_decisions"][0].update(
+            {
+                "decision": "map",
+                "candidate_ids": ["B0001-glossary-0001"],
+                "evidence_ids": ["C0001P00001"],
+                "rationale_code": "candidate_mapping_confirmed",
+                "rationale": "The output matches the candidate and cited source.",
+            }
+        )
+        receipt["item_decisions"][1].update(
+            {
+                "decision": "exclude",
+                "rationale_code": "not_supported_by_candidate",
+                "rationale": "No eligible candidate supports this output.",
+            }
+        )
+        receipt["missing_glossary_decisions"][0].update(
+            {
+                "decision": "restore_candidate",
+                "candidate_id": "B0001-glossary-0002",
+                "evidence_ids": ["C0001P00002"],
+                "rationale_code": "evidence_scope_confirmed",
+                "rationale": "The selected source belongs to this candidate.",
+            }
+        )
+
+        recovered = apply_legacy_synthesis_review(
+            result,
+            self.candidates,
+            self.paragraphs,
+            receipt,
+            run_id="legacy-run",
+            request_id="synthesis-R001B0001-retry-0006",
+            request_sha256="1" * 64,
+            response_sha256="2" * 64,
+            legacy_run_prompt_sha256="4" * 64,
+            legacy_prompt_sha256="3" * 64,
+            synthesis_batch_id="R001B0001",
+        )
+
+        self.assertEqual(recovered["status"], "reviewed")
+        self.assertEqual(
+            [item["src"] for item in recovered["result"]["glossary"]],
+            ["Alpha", "Beta"],
+        )
+        self.assertEqual(
+            recovered["units"][1]["input_candidate_ids"],
+            ["B0001-glossary-0002"],
+        )
+        self.assertEqual(len(recovered["excluded_items"]), 1)
+
+    def test_legacy_review_receipt_rejects_stale_or_unmapped_evidence(self):
+        template = create_legacy_synthesis_review_template(
+            self.result,
+            self.candidates,
+            self.paragraphs,
+            run_id="legacy-run",
+            request_id="synthesis-R001B0001-retry-0006",
+            request_sha256="1" * 64,
+            response_sha256="2" * 64,
+            legacy_run_prompt_sha256="4" * 64,
+            legacy_prompt_sha256="3" * 64,
+        )
+        receipt = copy.deepcopy(template)
+        receipt["status"] = "approved"
+        receipt["reviewer"] = {
+            "reviewer_id": "local-reviewer",
+            "review_id": "recovery-001",
+        }
+        receipt["reviewed_at_utc"] = "2026-12-01T09:00:00Z"
+        for index, candidate_id in enumerate(
+            ("B0001-glossary-0001", "B0001-glossary-0002")
+        ):
+            receipt["item_decisions"][index].update(
+                {
+                    "decision": "map",
+                    "candidate_ids": [candidate_id],
+                    "evidence_ids": [self.candidates[index]["evidence_ids"][0]],
+                    "rationale_code": "candidate_mapping_confirmed",
+                    "rationale": "The output matches the selected candidate.",
+                }
+            )
+        review_binding = {
+            "run_id": "legacy-run",
+            "request_id": "synthesis-R001B0001-retry-0006",
+            "request_sha256": "1" * 64,
+            "response_sha256": "2" * 64,
+            "legacy_run_prompt_sha256": "4" * 64,
+            "legacy_prompt_sha256": "3" * 64,
+            "synthesis_batch_id": "R001B0001",
+        }
+        malformed_receipts = []
+        bad_reason = copy.deepcopy(receipt)
+        bad_reason["item_decisions"][0]["rationale_code"] = []
+        malformed_receipts.append(bad_reason)
+        missing_rationale = copy.deepcopy(receipt)
+        missing_rationale["item_decisions"][0]["rationale"] = ""
+        malformed_receipts.append(missing_rationale)
+        oversized_rationale = copy.deepcopy(receipt)
+        oversized_rationale["item_decisions"][0]["rationale"] = "x" * 2001
+        malformed_receipts.append(oversized_rationale)
+        bad_candidate = copy.deepcopy(receipt)
+        bad_candidate["item_decisions"][0]["candidate_ids"] = [[]]
+        malformed_receipts.append(bad_candidate)
+        for malformed in malformed_receipts:
+            with self.subTest(receipt=malformed), self.assertRaises(ValueError):
+                apply_legacy_synthesis_review(
+                    self.result,
+                    self.candidates,
+                    self.paragraphs,
+                    malformed,
+                    **review_binding,
+                )
+        receipt["binding"]["response_sha256"] = "f" * 64
+        with self.assertRaisesRegex(ValueError, "stale"):
+            apply_legacy_synthesis_review(
+                self.result,
+                self.candidates,
+                self.paragraphs,
+                receipt,
+                **review_binding,
+            )
 
 
 if __name__ == "__main__":

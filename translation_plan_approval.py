@@ -348,17 +348,20 @@ def _verify_human_edition_lineage(
     plan: dict,
     human_index: dict,
     episodes: list[dict],
+    *,
+    ai_result: dict | None = None,
 ) -> None:
     source_edition = plan.get("source_edition")
     if not isinstance(source_edition, dict):
         raise ValueError("A dual-edition review requires an AI source edition.")
-    ai_result = verify_ai_edition_index(
-        source_root=plan["source_root"],
-        ai_root=source_edition["index_root"],
-        source_manifest_relative_path=plan["manifest"],
-        edition_manifest_relative_path=source_edition["manifest"],
-        index_relative_path=source_edition["index_relative_path"],
-    )
+    if ai_result is None:
+        ai_result = verify_ai_edition_index(
+            source_root=plan["source_root"],
+            ai_root=source_edition["index_root"],
+            source_manifest_relative_path=plan["manifest"],
+            edition_manifest_relative_path=source_edition["manifest"],
+            index_relative_path=source_edition["index_relative_path"],
+        )
     if ai_result["index_sha256"] != source_edition["index_sha256"]:
         raise ValueError("AI edition index changed after translation planning.")
     ai_index = ai_result["index"]
@@ -447,12 +450,12 @@ def _verify_human_edition_lineage(
             )
 
 
-def create_plan_review_template(
+def load_plan_review_context(
     plan: dict,
     human_index_path: str | Path,
 ) -> dict:
-    """Create a pending, content-free mapping and edition review template."""
-    digest = _require_approvable_plan(plan)
+    """Load verified AI and human edition index rows for local review."""
+    _require_approvable_plan(plan)
     source_edition = plan.get("source_edition")
     if not isinstance(source_edition, dict):
         raise ValueError("A dual-edition review requires an AI source edition.")
@@ -462,7 +465,38 @@ def create_plan_review_template(
         work_id=plan["work_id"],
         episodes=episodes,
     )
-    _verify_human_edition_lineage(plan, human_index, episodes)
+    ai_result = verify_ai_edition_index(
+        source_root=plan["source_root"],
+        ai_root=source_edition["index_root"],
+        source_manifest_relative_path=plan["manifest"],
+        edition_manifest_relative_path=source_edition["manifest"],
+        index_relative_path=source_edition["index_relative_path"],
+    )
+    _verify_human_edition_lineage(
+        plan,
+        human_index,
+        episodes,
+        ai_result=ai_result,
+    )
+    return {
+        "episodes": episodes,
+        "ai_edition": ai_result,
+        "human_index": human_index,
+        "human_index_sha256": human_digest,
+    }
+
+
+def create_plan_review_template(
+    plan: dict,
+    human_index_path: str | Path,
+) -> dict:
+    """Create a pending, content-free mapping and edition review template."""
+    digest = _require_approvable_plan(plan)
+    context = load_plan_review_context(plan, human_index_path)
+    source_edition = plan["source_edition"]
+    episodes = context["episodes"]
+    human_digest = context["human_index_sha256"]
+    human_index = context["human_index"]
     human_by_id = {
         item["episode_id"]: item for item in human_index["episodes"]
     }
@@ -506,9 +540,14 @@ def verify_plan_review_template(
     human_index_path: str | Path,
     *,
     required_scope: str = "full_content_review",
+    require_complete: bool = True,
 ) -> tuple[dict, str]:
     """Verify a scoped plan review and return its bytes digest."""
-    if required_scope not in _REVIEW_SCOPES:
+    if (
+        required_scope not in _REVIEW_SCOPES
+        or not isinstance(require_complete, bool)
+        or (required_scope != "full_content_review" and not require_complete)
+    ):
         raise ValueError("Translation plan review scope is unsupported.")
     review, review_bytes = _read_json_file_with_bytes(
         path,
@@ -585,25 +624,32 @@ def verify_plan_review_template(
         ):
             if item.get(field) not in _REVIEW_DECISIONS:
                 raise ValueError("Translation plan review decision is invalid.")
-        expected_decisions = (
-            {
-                "mapping_decision": "pass",
-                "ai_edition_decision": "pass",
-                "human_edition_decision": "pass",
-            }
-            if required_scope == "full_content_review"
-            else {
-                "mapping_decision": "pass",
-                "ai_edition_decision": "pending",
-                "human_edition_decision": "pending",
-            }
-        )
-        if any(
-            item[field] != decision
-            for field, decision in expected_decisions.items()
-        ):
-            if required_scope == "full_content_review":
+        if required_scope == "full_content_review":
+            if require_complete and any(
+                item[field] != "pass"
+                for field in (
+                    "mapping_decision",
+                    "ai_edition_decision",
+                    "human_edition_decision",
+                )
+            ):
                 raise ValueError("Translation plan review is not fully approved.")
+            if any(
+                item[field] == "fail"
+                for field in (
+                    "mapping_decision",
+                    "ai_edition_decision",
+                    "human_edition_decision",
+                )
+            ) and not item.get("notes"):
+                raise ValueError(
+                    "Failed translation plan review decisions require notes."
+                )
+        elif (
+            item["mapping_decision"] != "pass"
+            or item["ai_edition_decision"] != "pending"
+            or item["human_edition_decision"] != "pending"
+        ):
             raise ValueError(
                 "Machine structural review cannot decide edition semantics."
             )
@@ -717,7 +763,12 @@ def create_approval_receipt(
     return receipt
 
 
-def verify_approval_receipt(path: str | Path, plan: dict) -> dict:
+def verify_approval_receipt(
+    path: str | Path,
+    plan: dict,
+    *,
+    current_review_sha256: str | None = None,
+) -> dict:
     """Verify a local receipt against a current plan, allowing safe resume state."""
     digest = translation_plan_sha256(plan)
     recorded = _require_sha256(plan.get("plan_sha256"), "plan_sha256")
@@ -797,6 +848,22 @@ def verify_approval_receipt(path: str | Path, plan: dict) -> dict:
         or receipt.get("episode_count") != plan["episode_count"]
     ):
         raise ValueError("Approval receipt scope does not match the current plan.")
+    if schema_version == 3:
+        if current_review_sha256 is None:
+            raise ValueError(
+                "Current full content review is required to verify approval."
+            )
+        current_review_digest = _require_sha256(
+            current_review_sha256,
+            "current_review_sha256",
+        )
+        if not hmac.compare_digest(
+            receipt["review_sha256"],
+            current_review_digest,
+        ):
+            raise ValueError(
+                "Approval receipt does not match the current content review."
+            )
     _require_text(receipt.get("approved_by"), "approved_by", maximum=200)
     approved_at = _require_text(
         receipt.get("approved_at_utc"),

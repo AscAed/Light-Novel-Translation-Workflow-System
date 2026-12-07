@@ -255,6 +255,7 @@ def build_downstream_freshness_snapshot(
     manifest_relative_path: str,
     tm_label: str | None,
     knowledge_provenance: dict | None = None,
+    knowledge_root: str | None = None,
     knowledge_label: str | None = None,
     story_summary_path: str | None = None,
     expected_sources: list[dict] | None = None,
@@ -303,6 +304,7 @@ def build_downstream_freshness_snapshot(
             manifest_relative_path,
             source_input_root=source_input_root,
             source_input_map=source_input_map,
+            knowledge_root=knowledge_root,
         )
         consumers["knowledge_provenance"] = {
             "input": knowledge_label,
@@ -618,6 +620,11 @@ def main(argv: list[str] | None = None) -> int:
             manifest_relative_path=args.manifest,
             tm_label=Path(args.tm).name,
             knowledge_provenance=knowledge_provenance,
+            knowledge_root=(
+                str(Path(args.knowledge_provenance).resolve(strict=True).parent)
+                if args.knowledge_provenance
+                else None
+            ),
             knowledge_label=(
                 Path(args.knowledge_provenance).name
                 if args.knowledge_provenance

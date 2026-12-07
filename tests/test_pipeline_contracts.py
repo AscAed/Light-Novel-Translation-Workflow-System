@@ -56,9 +56,11 @@ from utils import (
 
 def make_api_status_error(status_code):
     response = SimpleNamespace(
-        request=object(),
+        request=SimpleNamespace(headers={}),
         status_code=status_code,
         headers={},
+        history=[],
+        next_request=None,
     )
     return APIStatusError(
         f"simulated HTTP {status_code}",
@@ -1026,6 +1028,19 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
                 "ai_bundle_sha256": "d" * 64,
                 "episode_count": 1,
             }
+            source_input_map = {
+                "editions/ai/episode-1.md": {
+                    "source_file": "editions/ai/episode-1.md",
+                    "source_version_id": "ai-version-1",
+                    "normalized_source_version_id": "normalized-version-1",
+                    "raw_source_version_id": "raw-version-1",
+                    "source_input_file": "episodes/episode-1.md",
+                    "source_sha256": source_sha256,
+                    "source_edition_sha256": source_sha256,
+                    "raw_source_sha256": "e" * 64,
+                }
+            }
+            rag_engine = Mock(return_value=Mock())
             with (
                 patch.object(Config, "WORKSPACE_DIR", "configured"),
                 patch.object(Config, "TRANSLATION_OUTPUT_MODE", "compatibility_draft"),
@@ -1041,6 +1056,11 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
                     "source_editions_manifest.json",
                 ),
                 patch.object(Config, "AI_EDITION_ROOT", "RAWs_AI"),
+                patch.object(
+                    Config,
+                    "SOURCE_INPUT_MAP",
+                    source_input_map,
+                ),
                 patch.object(
                     Config,
                     "CHAPTER_MAP",
@@ -1061,7 +1081,7 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
                     return_value="Approved synthetic summary.",
                 ) as load_summary,
                 patch("pipeline.load_json", return_value={}),
-                patch("pipeline.RAGEngine", return_value=Mock()),
+                patch("pipeline.RAGEngine", rag_engine),
             ):
                 translation_pipeline = TranslationPipeline()
 
@@ -1085,13 +1105,11 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
                 }
             ],
             source_input_root="RAWs_AI",
-            source_input_map={
-                "editions/ai/episode-1.md": {
-                    "source_version_id": "ai-version-1",
-                    "source_input_file": "episodes/episode-1.md",
-                    "source_sha256": source_sha256,
-                }
-            },
+            source_input_map=source_input_map,
+        )
+        self.assertEqual(
+            rag_engine.call_args.kwargs["source_input_map"],
+            source_input_map,
         )
 
     async def test_remote_http_provider_url_is_rejected_before_client_creation(self):
@@ -1460,7 +1478,7 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
     async def test_explicit_fallback_setting_allows_gemini_retry(self):
         agent = UnifiedAgent("deepseek-test", "instruction")
         agent._call_primary = AsyncMock(
-            side_effect=APIConnectionError(request=object())
+            side_effect=APIConnectionError(request=SimpleNamespace(headers={}))
         )
         agent._call_gemini = AsyncMock(return_value="fallback")
 
@@ -1476,7 +1494,7 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
             data_categories=["source_text"],
         )
         agent._call_primary = AsyncMock(
-            side_effect=APIConnectionError(request=object())
+            side_effect=APIConnectionError(request=SimpleNamespace(headers={}))
         )
 
         with (
@@ -1502,7 +1520,7 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
             data_categories=["source_text"],
         )
         agent._call_primary = AsyncMock(
-            side_effect=APIConnectionError(request=object())
+            side_effect=APIConnectionError(request=SimpleNamespace(headers={}))
         )
 
         with (
@@ -1522,7 +1540,7 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
     @patch.dict(os.environ, {"JYQF_API_KEY": "test-key"}, clear=True)
     async def test_jojo_primary_uses_jyqf_for_retryable_provider_errors(self):
         errors = [
-            APIConnectionError(request=object()),
+            APIConnectionError(request=SimpleNamespace(headers={})),
             *(make_api_status_error(code) for code in (408, 429, 500, 599)),
         ]
         categories = frozenset({"source_text", "book_knowledge"})
@@ -1651,7 +1669,7 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
             data_categories=categories,
         )
         agent._call_primary = AsyncMock(
-            side_effect=APIConnectionError(request=object())
+            side_effect=APIConnectionError(request=SimpleNamespace(headers={}))
         )
 
         with (
@@ -1702,7 +1720,7 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
         )
         agent._call_primary = AsyncMock(
             side_effect=[
-                APIConnectionError(request=object()),
+                APIConnectionError(request=SimpleNamespace(headers={})),
                 fallback_error,
             ]
         )
@@ -4919,6 +4937,20 @@ class TestParagraphContracts(unittest.IsolatedAsyncioTestCase):
                     "chapter_position": 2,
                 }
             ]
+            source_input_map = {
+                "editions/ai/episode-2.md": {
+                    "source_file": "editions/ai/episode-2.md",
+                    "source_version_id": source_version_id,
+                    "normalized_source_version_id": "normalized-source-version",
+                    "raw_source_version_id": "raw-source-version",
+                    "source_input_file": "episodes/episode-2.md",
+                    "source_sha256": source_hash,
+                    "source_edition_sha256": source_hash,
+                    "raw_source_sha256": hashlib.sha256(
+                        b"raw source"
+                    ).hexdigest(),
+                }
+            }
             pipeline = TranslationPipeline.__new__(TranslationPipeline)
             pipeline.rag = SimpleNamespace(
                 _parse_reviewed_glossary_bundle=Mock(
@@ -4936,6 +4968,7 @@ class TestParagraphContracts(unittest.IsolatedAsyncioTestCase):
                     "source_editions_manifest.json",
                 ),
                 patch.object(Config, "CHAPTER_MAP", chapter_map),
+                patch.object(Config, "SOURCE_INPUT_MAP", source_input_map),
                 patch.object(Config, "EXPECTED_BOOK_BUNDLE", expected_bundle),
                 patch(
                     "pipeline.load_reviewed_story_summary",
@@ -4979,6 +5012,14 @@ class TestParagraphContracts(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             load_summary.call_args.kwargs["expected_book_bundle"],
             expected_bundle,
+        )
+        self.assertEqual(
+            load_summary.call_args.kwargs["source_input_map"],
+            {
+                "editions/ai/episode-2.md": source_input_map[
+                    "editions/ai/episode-2.md"
+                ]
+            },
         )
 
     async def test_mapped_chapter_writes_nested_output_and_uses_tm_key(self):

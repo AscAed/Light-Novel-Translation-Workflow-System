@@ -15,9 +15,16 @@ from source_manifest import (
 )
 from source_editions import read_verified_ai_edition_bytes
 from knowledge_cost_budget import estimate_knowledge_cost_budget
+from knowledge_batching import SYNTHESIS_BATCH_POLICY_VERSION
 from knowledge_contracts import (
     GLOSSARY_EVIDENCE_REJECTION_CODE,
     MAX_KNOWLEDGE_EVIDENCE_PER_ITEM,
+)
+from knowledge_evidence_scope import (
+    synthesis_evidence_contract_sha256,
+    synthesis_evidence_contract_required,
+    validate_synthesis_evidence_contract,
+    verify_synthesis_recovery_receipt,
 )
 from utils import (
     open_regular_file,
@@ -35,6 +42,23 @@ _MAX_SOURCE_COUNT = 1000
 _MAX_TOTAL_SOURCE_BYTES = 128 * 1024 * 1024
 _SHA256_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
 _DECISIONS = frozenset({"approved", "rejected", "escalated"})
+
+
+def _validate_synthesis_batch_policy(token_budget: dict) -> bool:
+    version = token_budget.get("synthesis_batch_policy_version")
+    max_candidates = token_budget.get("synthesis_max_candidates_per_request")
+    if version is None and max_candidates is None:
+        return False
+    if (
+        version != SYNTHESIS_BATCH_POLICY_VERSION
+        or isinstance(max_candidates, bool)
+        or not isinstance(max_candidates, int)
+        or not 1 <= max_candidates <= 32
+    ):
+        raise ValueError(
+            "Summary provenance has invalid synthesis batch policy data."
+        )
+    return True
 
 
 def _reject_duplicate_keys(pairs):
@@ -617,17 +641,29 @@ def _validate_summary_provenance(provenance: dict) -> dict:
             "synthesis_rounds",
             "provider_attempt_count",
         }
+        synthesis_batch_policy_fields = {
+            "synthesis_batch_policy_version",
+            "synthesis_max_candidates_per_request",
+        }
+        synthesis_policy_token_fields = (
+            synthesis_token_fields | synthesis_batch_policy_fields
+        )
         input_limit_token_fields = legacy_token_fields | {
             "model_max_input_tokens",
         }
         input_limit_synthesis_token_fields = synthesis_token_fields | {
             "model_max_input_tokens",
         }
+        input_limit_synthesis_policy_token_fields = (
+            synthesis_policy_token_fields | {"model_max_input_tokens"}
+        )
         base_token_field_sets = {
             frozenset(legacy_token_fields),
             frozenset(synthesis_token_fields),
+            frozenset(synthesis_policy_token_fields),
             frozenset(input_limit_token_fields),
             frozenset(input_limit_synthesis_token_fields),
+            frozenset(input_limit_synthesis_policy_token_fields),
         }
         tokenizer_relation_fields = {
             "tokenizer_compatibility",
@@ -648,6 +684,7 @@ def _validate_summary_provenance(provenance: dict) -> dict:
         }
         if not isinstance(token_budget, dict):
             raise ValueError("Summary provenance has malformed token budget data.")
+        _validate_synthesis_batch_policy(token_budget)
         token_budget_fields = frozenset(token_budget)
         if token_budget_fields not in (
             recognized_token_field_sets | cost_token_field_sets
@@ -662,10 +699,19 @@ def _validate_summary_provenance(provenance: dict) -> dict:
         has_synthesis_provenance = (
             token_budget_schema_fields in {
                 frozenset(synthesis_token_fields),
+                frozenset(synthesis_policy_token_fields),
                 frozenset(input_limit_synthesis_token_fields),
+                frozenset(input_limit_synthesis_policy_token_fields),
                 frozenset(synthesis_token_fields | tokenizer_relation_fields),
                 frozenset(
+                    synthesis_policy_token_fields | tokenizer_relation_fields
+                ),
+                frozenset(
                     input_limit_synthesis_token_fields
+                    | tokenizer_relation_fields
+                ),
+                frozenset(
+                    input_limit_synthesis_policy_token_fields
                     | tokenizer_relation_fields
                 ),
             }
@@ -675,9 +721,14 @@ def _validate_summary_provenance(provenance: dict) -> dict:
             in {
                 frozenset(input_limit_token_fields),
                 frozenset(input_limit_synthesis_token_fields),
+                frozenset(input_limit_synthesis_policy_token_fields),
                 frozenset(input_limit_token_fields | tokenizer_relation_fields),
                 frozenset(
                     input_limit_synthesis_token_fields
+                    | tokenizer_relation_fields
+                ),
+                frozenset(
+                    input_limit_synthesis_policy_token_fields
                     | tokenizer_relation_fields
                 ),
             }
@@ -1087,6 +1138,10 @@ def _validate_summary_provenance(provenance: dict) -> dict:
                         "user_message_sha256",
                         "response_sha256",
                     }
+                    synthesis_batch_policy_fields = {
+                        "synthesis_batch_policy_version",
+                        "synthesis_max_candidates_per_batch",
+                    }
                     synthesis_batch_field_sets = {
                         frozenset(legacy_synthesis_fields),
                         frozenset(legacy_synthesis_fields | {"request_id"}),
@@ -1110,7 +1165,32 @@ def _validate_summary_provenance(provenance: dict) -> dict:
                                 "restored_glossary_candidate_ids",
                             }
                         ),
+                        frozenset(
+                            legacy_synthesis_fields
+                            | {
+                                "request_id",
+                                "request_sha256",
+                                "synthesis_evidence_contract_version",
+                                "synthesis_prompt_version",
+                                "output_candidate_lineage",
+                            }
+                        ),
+                        frozenset(
+                            legacy_synthesis_fields
+                            | {
+                                "request_id",
+                                "supersedes_request_id",
+                                "request_sha256",
+                                "synthesis_evidence_contract_version",
+                                "synthesis_prompt_version",
+                                "output_candidate_lineage",
+                            }
+                        ),
                     }
+                    synthesis_batch_field_sets.update(
+                        frozenset(field_set | synthesis_batch_policy_fields)
+                        for field_set in tuple(synthesis_batch_field_sets)
+                    )
                     if (
                         not isinstance(synthesis_batch, dict)
                         or frozenset(synthesis_batch)
@@ -1118,6 +1198,38 @@ def _validate_summary_provenance(provenance: dict) -> dict:
                     ):
                         raise ValueError(
                             "Summary provenance has a malformed synthesis batch."
+                        )
+                    present_policy_fields = (
+                        synthesis_batch_policy_fields
+                        & set(synthesis_batch)
+                    )
+                    if present_policy_fields and (
+                        present_policy_fields
+                        != synthesis_batch_policy_fields
+                        or synthesis_batch.get(
+                            "synthesis_batch_policy_version"
+                        )
+                        != SYNTHESIS_BATCH_POLICY_VERSION
+                        or isinstance(
+                            synthesis_batch.get(
+                                "synthesis_max_candidates_per_batch"
+                            ),
+                            bool,
+                        )
+                        or not isinstance(
+                            synthesis_batch.get(
+                                "synthesis_max_candidates_per_batch"
+                            ),
+                            int,
+                        )
+                        or not 1
+                        <= synthesis_batch[
+                            "synthesis_max_candidates_per_batch"
+                        ]
+                        <= 32
+                    ):
+                        raise ValueError(
+                            "Summary provenance has invalid synthesis batch policy data."
                         )
                     if "request_id" in synthesis_batch:
                         request_id = synthesis_batch.get("request_id")
@@ -1384,6 +1496,13 @@ def _validate_summary_provenance(provenance: dict) -> dict:
             "ai_bundle_sha256": book_bundle["ai_bundle_sha256"],
             "episode_count": episode_count,
         }
+    if (
+        isinstance(provenance.get("token_budget"), dict)
+        or synthesis_evidence_contract_required(provenance)
+    ):
+        contract = validate_synthesis_evidence_contract(provenance)
+        if contract is not None:
+            normalized["synthesis_evidence_contract"] = contract
     return normalized
 
 
@@ -1644,6 +1763,7 @@ def _candidate_inputs(knowledge_root: str) -> tuple[bytes, str, bytes, dict, dic
     )
     provenance = _read_json(provenance_bytes)
     source_provenance = _validate_summary_provenance(provenance)
+    verify_synthesis_recovery_receipt(knowledge_root, provenance)
     _validate_claim_evidence_text(source_provenance, summary)
     return summary_bytes, summary, provenance_bytes, provenance, source_provenance
 
@@ -1656,8 +1776,11 @@ def create_summary_review_template(
     summary_bytes, _, provenance_bytes, _, source_provenance = _candidate_inputs(
         knowledge_root
     )
+    synthesis_contract = source_provenance.get(
+        "synthesis_evidence_contract"
+    )
     template = {
-        "schema_version": 1,
+        "schema_version": 2 if synthesis_contract is not None else 1,
         "candidate_summary_sha256": hashlib.sha256(summary_bytes).hexdigest(),
         "candidate_provenance_sha256": hashlib.sha256(provenance_bytes).hexdigest(),
         "reviewer": {"provider_id": "", "model_id": "", "review_id": ""},
@@ -1666,6 +1789,10 @@ def create_summary_review_template(
         "rationale": "",
         "summary_source_chapters": source_provenance["summary_source_chapters"],
     }
+    if synthesis_contract is not None:
+        template["synthesis_evidence_contract_sha256"] = (
+            synthesis_evidence_contract_sha256(synthesis_contract)
+        )
     output_text = json.dumps(template, ensure_ascii=False, indent=2)
     write_new_child_text(knowledge_root, output_filename, output_text)
     output_path = resolve_child_path(knowledge_root, output_filename)
@@ -1683,6 +1810,7 @@ def _validate_review_receipt(
     summary_digest: str,
     provenance_digest: str,
     summary_chapters: list[str],
+    synthesis_contract_digest: str | None = None,
 ) -> dict:
     expected_fields = {
         "schema_version",
@@ -1694,21 +1822,35 @@ def _validate_review_receipt(
         "rationale",
         "summary_source_chapters",
     }
-    if set(receipt) != expected_fields:
+    expected_version = 2 if synthesis_contract_digest is not None else 1
+    if expected_version == 2:
+        expected_fields.add("synthesis_evidence_contract_sha256")
+    if (
+        set(receipt) != expected_fields
+        or type(receipt.get("schema_version")) is not int
+        or receipt.get("schema_version") != expected_version
+    ):
         raise ValueError("Summary review receipt has an invalid field set.")
     if (
-        isinstance(receipt.get("schema_version"), bool)
-        or receipt.get("schema_version") != 1
+        receipt.get("schema_version") != expected_version
         or receipt.get("candidate_summary_sha256") != summary_digest
         or receipt.get("candidate_provenance_sha256") != provenance_digest
         or receipt.get("summary_source_chapters") != summary_chapters
     ):
         raise ValueError("Summary review receipt does not match current candidates.")
+    if (
+        synthesis_contract_digest is not None
+        and receipt.get("synthesis_evidence_contract_sha256")
+        != synthesis_contract_digest
+    ):
+        raise ValueError(
+            "Summary review receipt does not match the synthesis evidence contract."
+        )
 
     decision = receipt.get("decision")
     if not isinstance(decision, str) or decision not in _DECISIONS:
         raise ValueError("Summary review receipt has an invalid decision.")
-    return {
+    result = {
         "reviewer": _validate_reviewer(receipt.get("reviewer")),
         "reviewed_at_utc": _validate_timestamp(receipt.get("reviewed_at_utc")),
         "decision": decision,
@@ -1716,6 +1858,11 @@ def _validate_review_receipt(
             receipt.get("rationale"), "decision rationale", maximum=4096
         ),
     }
+    if synthesis_contract_digest is not None:
+        result["synthesis_evidence_contract_sha256"] = (
+            synthesis_contract_digest
+        )
+    return result
 
 
 def publish_reviewed_summary(
@@ -1745,6 +1892,14 @@ def publish_reviewed_summary(
         hashlib.sha256(summary_bytes).hexdigest(),
         hashlib.sha256(provenance_bytes).hexdigest(),
         source_provenance["summary_source_chapters"],
+        (
+            synthesis_evidence_contract_sha256(
+                source_provenance["synthesis_evidence_contract"]
+            )
+            if source_provenance.get("synthesis_evidence_contract")
+            is not None
+            else None
+        ),
     )
     if review["decision"] != "approved":
         raise ValueError("Only an explicitly approved summary can be published.")
@@ -1926,7 +2081,7 @@ def load_reviewed_story_summary(
     if bundle.get("source_provenance_sha256") != expected_source_provenance_digest:
         raise ValueError("Reviewed summary source provenance hash does not match.")
     review = bundle.get("review")
-    if not isinstance(review, dict) or set(review) != {
+    expected_review_fields = {
         "reviewer",
         "reviewed_at_utc",
         "decision",
@@ -1934,7 +2089,13 @@ def load_reviewed_story_summary(
         "candidate_summary_sha256",
         "candidate_provenance_sha256",
         "review_receipt_sha256",
-    }:
+    }
+    synthesis_contract = source_provenance.get(
+        "synthesis_evidence_contract"
+    )
+    if synthesis_contract is not None:
+        expected_review_fields.add("synthesis_evidence_contract_sha256")
+    if not isinstance(review, dict) or set(review) != expected_review_fields:
         raise ValueError("Reviewed summary bundle has an invalid review record.")
     _validate_reviewer(review.get("reviewer"))
     _validate_timestamp(review.get("reviewed_at_utc"))
@@ -1951,6 +2112,17 @@ def load_reviewed_story_summary(
         review.get("review_receipt_sha256"),
         "review_receipt_sha256",
     )
+    if synthesis_contract is not None:
+        expected_contract_digest = synthesis_evidence_contract_sha256(
+            synthesis_contract
+        )
+        if (
+            review.get("synthesis_evidence_contract_sha256")
+            != expected_contract_digest
+        ):
+            raise ValueError(
+                "Reviewed summary synthesis contract hash does not match."
+            )
     if not manifest_relative_path:
         raise ValueError("Reviewed summary requires a source manifest.")
     verify_summary_sources(

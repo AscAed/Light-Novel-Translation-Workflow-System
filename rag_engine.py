@@ -511,12 +511,25 @@ class RAGEngine:
         ):
             raise ValueError("Reviewed glossary bundle has invalid terms or review.")
 
+        input_coverage = review.get("input_coverage")
+        if (
+            isinstance(review.get("book_bundle"), dict)
+            and isinstance(input_coverage, dict)
+            and input_coverage.get("scope") == "all_configured_chapters"
+            and "synthesis_evidence_contract_sha256" not in review
+        ):
+            raise ValueError(
+                "Full-book reviewed glossary has no synthesis contract binding."
+            )
+
         hash_fields = (
             "candidate_glossary_sha256",
             "candidate_provenance_sha256",
             "review_receipt_sha256",
             "terms_sha256",
         )
+        if "synthesis_evidence_contract_sha256" in review:
+            hash_fields += ("synthesis_evidence_contract_sha256",)
         if any(
             not isinstance(review.get(field), str)
             or not _KNOWLEDGE_REVIEW_SHA256.fullmatch(review[field])

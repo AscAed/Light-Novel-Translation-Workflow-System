@@ -159,6 +159,10 @@ class KakuyomuWorkflowTests(unittest.TestCase):
                     "config.json",
                     "--approval-receipt",
                     "approval.json",
+                    "--review",
+                    "review.json",
+                    "--human-index",
+                    "human/SOURCE_MAP.json",
                 ]
             )
 
@@ -191,6 +195,10 @@ class KakuyomuWorkflowTests(unittest.TestCase):
                     "config.json",
                     "--approval-receipt",
                     "approval.json",
+                    "--review",
+                    "review.json",
+                    "--human-index",
+                    "human/SOURCE_MAP.json",
                 ]
             )
 
@@ -902,6 +910,22 @@ class KakuyomuWorkflowTests(unittest.TestCase):
                 "ai_bundle_relative_path": "collections/ai/book-ai.json",
                 "ai_bundle_sha256": "d" * 64,
                 "episode_count": 2,
+                "episodes_by_source_input_file": {
+                    item["source_input_file"]: {
+                        **item,
+                        "source_edition_version_id": item["source_version_id"],
+                        "raw_source_version_id": (
+                            f"raw-version-{item['episode_id']}"
+                        ),
+                        "raw_source_sha256": (
+                            "e" * 64
+                            if item["episode_id"] == "123456789"
+                            else "f" * 64
+                        ),
+                        "source_edition_sha256": item["source_sha256"],
+                    }
+                    for item in plan_episodes
+                },
             }
             bundle_report = {
                 "status": "complete",
@@ -927,10 +951,12 @@ class KakuyomuWorkflowTests(unittest.TestCase):
             captured_run_ids = []
             captured_output_modes = []
             captured_reviewed_glossary_requirements = []
+            captured_source_input_maps = []
             run_manifest_builder = None
 
             def make_pipeline(*, reviewed_tm_translation_root=None):
                 captured_chapter_maps.append(Config.CHAPTER_MAP)
+                captured_source_input_maps.append(Config.SOURCE_INPUT_MAP)
                 captured_manifest_paths.append(Config.SOURCE_MANIFEST_PATH)
                 captured_output_dirs.append(Config.OUTPUT_DIR)
                 captured_expected_bundles.append(Config.EXPECTED_BOOK_BUNDLE)
@@ -987,6 +1013,7 @@ class KakuyomuWorkflowTests(unittest.TestCase):
                     REQUIRE_REVIEWED_GLOSSARY=False,
                     TRANSLATION_RUN_ID=None,
                     EXPECTED_BOOK_BUNDLE=None,
+                    SOURCE_INPUT_MAP=None,
                 ),
                 patch(
                     "scripts.run_kakuyomu_workflow.validate_provider_configuration"
@@ -1068,6 +1095,10 @@ class KakuyomuWorkflowTests(unittest.TestCase):
                     },
                 ) as approval_verifier,
                 patch(
+                    "scripts.run_kakuyomu_workflow.verify_plan_review_template",
+                    return_value=({}, "a" * 64),
+                ) as review_verifier,
+                patch(
                     "scripts.run_kakuyomu_workflow.load_reviewed_story_summary",
                     return_value="Synthetic approved whole-book context.",
                 ) as load_summary,
@@ -1084,6 +1115,7 @@ class KakuyomuWorkflowTests(unittest.TestCase):
                         "REQUIRE_REVIEWED_PUBLICATION",
                         "TRANSLATION_RUN_ID",
                         "EXPECTED_BOOK_BUNDLE",
+                        "SOURCE_INPUT_MAP",
                         "REQUIRE_REVIEWED_CHAPTER_KNOWLEDGE",
                         "REQUIRE_REVIEWED_GLOSSARY",
                     )
@@ -1097,6 +1129,8 @@ class KakuyomuWorkflowTests(unittest.TestCase):
                     translation_root=str(translation_root),
                     config_file=str(config_path),
                     approval_receipt=str(root / "approval.json"),
+                    review_path=str(root / "review.json"),
+                    human_index_path=str(root / "human" / "SOURCE_MAP.json"),
                     config_loader=lambda **_: None,
                     adapter_factory=lambda *_args: object(),
                 )
@@ -1127,6 +1161,8 @@ class KakuyomuWorkflowTests(unittest.TestCase):
                         translation_root=str(translation_root),
                         config_file=str(config_path),
                         approval_receipt=str(root / "approval.json"),
+                        review_path=str(root / "review.json"),
+                        human_index_path=str(root / "human" / "SOURCE_MAP.json"),
                         config_loader=lambda **_: None,
                         adapter_factory=lambda *_args: object(),
                     )
@@ -1157,6 +1193,8 @@ class KakuyomuWorkflowTests(unittest.TestCase):
                     translation_root=str(translation_root),
                     config_file=str(config_path),
                     approval_receipt=str(root / "approval.json"),
+                    review_path=str(root / "review.json"),
+                    human_index_path=str(root / "human" / "SOURCE_MAP.json"),
                     run_id=failed_run_id,
                     config_loader=lambda **_: None,
                     adapter_factory=lambda *_args: object(),
@@ -1183,6 +1221,8 @@ class KakuyomuWorkflowTests(unittest.TestCase):
                     translation_root=str(translation_root),
                     config_file=str(config_path),
                     approval_receipt=str(root / "approval.json"),
+                    review_path=str(root / "review.json"),
+                    human_index_path=str(root / "human" / "SOURCE_MAP.json"),
                     config_loader=lambda **_: None,
                     adapter_factory=lambda *_args: object(),
                 )
@@ -1196,6 +1236,8 @@ class KakuyomuWorkflowTests(unittest.TestCase):
                     translation_root=str(translation_root),
                     config_file=str(config_path),
                     approval_receipt=str(root / "approval.json"),
+                    review_path=str(root / "review.json"),
+                    human_index_path=str(root / "human" / "SOURCE_MAP.json"),
                     config_loader=lambda **_: None,
                     adapter_factory=lambda *_args: object(),
                 )
@@ -1223,6 +1265,8 @@ class KakuyomuWorkflowTests(unittest.TestCase):
                         translation_root=str(translation_root),
                         config_file=str(config_path),
                         approval_receipt=str(root / "approval.json"),
+                        review_path=str(root / "review.json"),
+                        human_index_path=str(root / "human" / "SOURCE_MAP.json"),
                         run_id="e" * 32,
                         config_loader=lambda **_: None,
                         adapter_factory=lambda *_args: object(),
@@ -1351,6 +1395,34 @@ class KakuyomuWorkflowTests(unittest.TestCase):
         self.assertEqual(
             load_summary.call_args.kwargs["expected_book_bundle"],
             expected_bundle,
+        )
+        expected_source_input_map = {
+            item["source_file"]: {
+                "source_file": item["source_file"],
+                "source_version_id": item["source_edition_version_id"],
+                "normalized_source_version_id": item["source_version_id"],
+                "raw_source_version_id": item["raw_source_version_id"],
+                "source_input_file": item["source_input_file"],
+                "source_sha256": item["source_sha256"],
+                "source_edition_sha256": item["source_edition_sha256"],
+                "raw_source_sha256": item["raw_source_sha256"],
+            }
+            for item in verified_bundle["episodes_by_source_input_file"].values()
+        }
+        self.assertEqual(
+            load_summary.call_args.kwargs["source_input_map"],
+            expected_source_input_map,
+        )
+        self.assertEqual(
+            captured_source_input_maps[0],
+            expected_source_input_map,
+        )
+        self.assertTrue(
+            all(
+                snapshot_call.kwargs["source_input_map"]
+                == expected_source_input_map
+                for snapshot_call in freshness_snapshot.call_args_list
+            )
         )
         self.assertEqual(captured_expected_bundles[0], expected_bundle)
         self.assertIn(

@@ -112,7 +112,11 @@ def _prepare_approved_plan(project: dict[str, Path]) -> dict:
             verified_review=verified_review,
         ),
     )
-    verify_approval_receipt(project["receipt"], plan)
+    verify_approval_receipt(
+        project["receipt"],
+        plan,
+        current_review_sha256=verified_review[1],
+    )
     return plan
 
 

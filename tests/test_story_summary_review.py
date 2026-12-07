@@ -6,6 +6,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from scripts.auto_extract_knowledge import _FULL_BOOK_SYNTHESIS_SYSTEM_PROMPT
+from knowledge_evidence_scope import synthesis_evidence_contract_sha256
 from scripts.apply_story_summary_review import main
 from source_ingestion import (
     EpisodeMetadata,
@@ -18,6 +20,7 @@ from knowledge_cost_budget import estimate_knowledge_cost_budget
 from story_summary_review import (
     _validate_claim_evidence_records,
     _validate_claim_evidence_text,
+    _validate_synthesis_batch_policy,
     _validate_summary_provenance,
     create_summary_review_template,
     load_reviewed_story_summary,
@@ -28,6 +31,38 @@ from utils import read_relative_text
 
 
 class StorySummaryReviewTests(unittest.TestCase):
+    def test_synthesis_batch_policy_requires_known_version_and_bounded_limit(self):
+        self.assertFalse(_validate_synthesis_batch_policy({}))
+        self.assertTrue(
+            _validate_synthesis_batch_policy(
+                {
+                    "synthesis_batch_policy_version": "candidate-cap-v1",
+                    "synthesis_max_candidates_per_request": 1,
+                }
+            )
+        )
+        for policy in (
+            {
+                "synthesis_batch_policy_version": "candidate-cap-v1",
+            },
+            {
+                "synthesis_batch_policy_version": "unknown",
+                "synthesis_max_candidates_per_request": 4,
+            },
+            {
+                "synthesis_batch_policy_version": "candidate-cap-v1",
+                "synthesis_max_candidates_per_request": True,
+            },
+            {
+                "synthesis_batch_policy_version": "candidate-cap-v1",
+                "synthesis_max_candidates_per_request": 33,
+            },
+        ):
+            with self.subTest(policy=policy), self.assertRaisesRegex(
+                ValueError, "batch policy"
+            ):
+                _validate_synthesis_batch_policy(policy)
+
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.root = Path(self.temp_dir.name)
@@ -499,6 +534,15 @@ class StorySummaryReviewTests(unittest.TestCase):
             "input_characters": 100,
             "input_character_limit": 500,
         }
+        provenance["book_bundle"] = {
+            "source_snapshot_id": "source-v1-" + "a" * 64,
+            "ai_bundle_id": "ai-v1-" + "b" * 64,
+            "bundle_set_relative_path": "collections/snapshot/bundle-set.json",
+            "bundle_set_sha256": "c" * 64,
+            "ai_bundle_relative_path": "collections/snapshot/ai/book.json",
+            "ai_bundle_sha256": "d" * 64,
+            "episode_count": 1,
+        }
         provenance["token_budget"] = {
             "tokenizer_sha256": "a" * 64,
             "context_window_tokens": 4096,
@@ -544,9 +588,16 @@ class StorySummaryReviewTests(unittest.TestCase):
                     "batches": [
                         {
                             "batch_id": "R001B0001",
+                            "synthesis_batch_policy_version": (
+                                "candidate-cap-v1"
+                            ),
+                            "synthesis_max_candidates_per_batch": 16,
                             "request_id": (
                                 "synthesis-R001B0001-retry-0001"
                             ),
+                            "request_sha256": "1" * 64,
+                            "synthesis_evidence_contract_version": 2,
+                            "synthesis_prompt_version": "candidate-lineage-v2",
                             "supersedes_request_id": (
                                 "synthesis-R001B0001"
                             ),
@@ -556,6 +607,23 @@ class StorySummaryReviewTests(unittest.TestCase):
                             ],
                             "output_candidate_ids": [
                                 "R001B0001-summary-0001"
+                            ],
+                            "output_candidate_lineage": [
+                                {
+                                    "candidate_id": "R001B0001-summary-0001",
+                                    "input_candidate_ids": [
+                                        "B0001-summary-0001",
+                                        "B0002-summary-0001",
+                                    ],
+                                    "source_candidate_ids": [
+                                        "B0001-summary-0001",
+                                        "B0002-summary-0001",
+                                    ],
+                                    "evidence_ids": [
+                                        first_source_id,
+                                        second_source_id,
+                                    ],
+                                }
                             ],
                             "estimated_input_tokens": 50,
                             "reported_prompt_tokens": None,
@@ -577,6 +645,37 @@ class StorySummaryReviewTests(unittest.TestCase):
                 "evidence_ids": [second_source_id],
             },
         ]
+        provenance["synthesis_evidence_contract"] = {
+            "contract_version": 2,
+            "prompt_version": "candidate-lineage-v2",
+            "status": "provider_v2",
+            "prompt_sha256": hashlib.sha256(
+                _FULL_BOOK_SYNTHESIS_SYSTEM_PROMPT.encode("utf-8")
+            ).hexdigest(),
+            "requests": [
+                {
+                    "request_id": "synthesis-R001B0001-retry-0001",
+                    "request_sha256": "1" * 64,
+                    "response_sha256": "0" * 64,
+                    "contract_version": 2,
+                    "prompt_version": "candidate-lineage-v2",
+                }
+            ],
+            "candidate_lineage": [
+                {
+                    "candidate_id": "R001B0001-summary-0001",
+                    "input_candidate_ids": [
+                        "B0001-summary-0001",
+                        "B0002-summary-0001",
+                    ],
+                    "source_candidate_ids": [
+                        "B0001-summary-0001",
+                        "B0002-summary-0001",
+                    ],
+                    "evidence_ids": [first_source_id, second_source_id],
+                }
+            ],
+        }
         provenance["batch_claim_evidence"] = [
             {
                 "claim_id": f"{batch_id}-summary-0001",
@@ -630,6 +729,26 @@ class StorySummaryReviewTests(unittest.TestCase):
             encoding="utf-8",
         )
 
+        for invalid_policy in (
+            {
+                "synthesis_batch_policy_version": "unknown",
+                "synthesis_max_candidates_per_batch": 16,
+            },
+            {
+                "synthesis_batch_policy_version": "candidate-cap-v1",
+                "synthesis_max_candidates_per_batch": True,
+            },
+        ):
+            invalid_provenance = copy.deepcopy(provenance)
+            invalid_batch = invalid_provenance["token_budget"][
+                "synthesis_rounds"
+            ][0]["batches"][0]
+            invalid_batch.update(invalid_policy)
+            with self.subTest(policy=invalid_policy), self.assertRaisesRegex(
+                ValueError, "synthesis batch policy"
+            ):
+                _validate_summary_provenance(invalid_provenance)
+
         self._create_template()
         self._complete_receipt()
         self._publish()
@@ -654,6 +773,53 @@ class StorySummaryReviewTests(unittest.TestCase):
             {first_source_id, second_source_id},
         )
         self.assertEqual(len(source_provenance["batch_claim_evidence"]), 2)
+        contract_digest = synthesis_evidence_contract_sha256(
+            source_provenance["synthesis_evidence_contract"]
+        )
+        self.assertEqual(
+            bundle["review"]["synthesis_evidence_contract_sha256"],
+            contract_digest,
+        )
+        expected_bundle = source_provenance["book_bundle"]
+        self.assertEqual(
+            load_reviewed_story_summary(
+                str(self.output_path),
+                str(self.archive_root),
+                "source_manifest.json",
+                require_full_book_coverage=True,
+                require_book_bundle=True,
+                expected_book_bundle=expected_bundle,
+            ),
+            self.summary_bytes.decode("utf-8"),
+        )
+
+        with self.assertRaisesRegex(ValueError, "different AI book bundle"):
+            load_reviewed_story_summary(
+                str(self.output_path),
+                str(self.archive_root),
+                "source_manifest.json",
+                require_full_book_coverage=True,
+                require_book_bundle=True,
+                expected_book_bundle={
+                    **expected_bundle,
+                    "ai_bundle_sha256": "e" * 64,
+                },
+            )
+
+        bundle["review"]["synthesis_evidence_contract_sha256"] = "e" * 64
+        self.output_path.write_text(
+            json.dumps(bundle, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, "contract hash does not match"):
+            load_reviewed_story_summary(
+                str(self.output_path),
+                str(self.archive_root),
+                "source_manifest.json",
+                require_full_book_coverage=True,
+                require_book_bundle=True,
+                expected_book_bundle=expected_bundle,
+            )
 
     def test_token_batch_claim_cannot_cite_a_paragraph_outside_its_location(self):
         provenance = json.loads(
@@ -781,7 +947,7 @@ class StorySummaryReviewTests(unittest.TestCase):
                 ],
             )
 
-    def test_reviewed_summary_must_match_verified_bundle_identity(self):
+    def test_full_book_summary_with_bundle_requires_synthesis_contract(self):
         provenance = json.loads(
             (self.knowledge_root / "KNOWLEDGE_PROVENANCE_draft.json").read_text(
                 encoding="utf-8"
@@ -808,32 +974,11 @@ class StorySummaryReviewTests(unittest.TestCase):
             json.dumps(provenance, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
-        self._create_template()
-        self._complete_receipt()
-        self._publish()
 
-        expected = provenance["book_bundle"]
-        loaded = load_reviewed_story_summary(
-            str(self.output_path),
-            str(self.archive_root),
-            "source_manifest.json",
-            require_full_book_coverage=True,
-            require_book_bundle=True,
-            expected_book_bundle=expected,
-        )
-        self.assertIn("Synthetic plot summary.", loaded)
-
-        stale = dict(expected)
-        stale["ai_bundle_sha256"] = "e" * 64
-        with self.assertRaisesRegex(ValueError, "different AI book bundle"):
-            load_reviewed_story_summary(
-                str(self.output_path),
-                str(self.archive_root),
-                "source_manifest.json",
-                require_full_book_coverage=True,
-                require_book_bundle=True,
-                expected_book_bundle=stale,
-            )
+        with self.assertRaisesRegex(
+            ValueError, "requires synthesis evidence provenance"
+        ):
+            self._create_template()
 
     def test_publishes_approved_bundle_and_runtime_rechecks_sources(self):
         self._create_template()

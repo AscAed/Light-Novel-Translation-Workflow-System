@@ -10,7 +10,11 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import book_bundles
-from book_bundles import export_book_bundles, load_verified_ai_book_bundle
+from book_bundles import (
+    export_book_bundles,
+    load_verified_ai_book_bundle,
+    source_input_map_from_verified_ai_book_bundle,
+)
 from scripts.apply_knowledge_review import (
     create_knowledge_review_template,
     main as apply_knowledge_review_main,
@@ -700,6 +704,59 @@ class BookBundleTests(unittest.TestCase):
         )
         for episode in verified["episodes_by_source_input_file"].values():
             self.assertTrue(episode["source_file"])
+
+    def test_source_input_map_preserves_verified_bundle_lineage(self):
+        report = self._export()
+        verified = load_verified_ai_book_bundle(
+            source_root=str(self.source_root),
+            catalog_relative_path="catalog.json",
+            checkpoint_relative_path="source_checkpoint.json",
+            bundle_set_relative_path=report["bundle_set_relative_path"],
+            human_root=str(self.human_root),
+            ai_root=str(self.ai_root),
+        )
+
+        expected_sources = [
+            {
+                "source_file": f"editions/ai/{episode['episode_id']}.md",
+                "source_version_id": episode["source_edition_version_id"],
+                "source_input_file": source_input_file,
+                "source_sha256": episode["source_edition_sha256"],
+            }
+            for source_input_file, episode in verified[
+                "episodes_by_source_input_file"
+            ].items()
+        ]
+        source_input_map = source_input_map_from_verified_ai_book_bundle(
+            verified,
+            expected_sources,
+        )
+        self.assertEqual(
+            set(source_input_map),
+            {item["source_file"] for item in expected_sources},
+        )
+        for expected in expected_sources:
+            episode = verified["episodes_by_source_input_file"][
+                expected["source_input_file"]
+            ]
+            self.assertEqual(
+                source_input_map[expected["source_file"]],
+                {
+                    "source_file": episode["source_file"],
+                    "source_version_id": episode["source_edition_version_id"],
+                    "normalized_source_version_id": episode["source_version_id"],
+                    "raw_source_version_id": episode["raw_source_version_id"],
+                    "source_input_file": expected["source_input_file"],
+                    "source_sha256": episode["source_sha256"],
+                    "source_edition_sha256": episode[
+                        "source_edition_sha256"
+                    ],
+                    "raw_source_sha256": episode["raw_source_sha256"],
+                },
+            )
+
+        with self.assertRaisesRegex(ValueError, "complete verified source map"):
+            source_input_map_from_verified_ai_book_bundle(None, [])
 
     def test_ai_bundle_loader_rejects_changed_bundle_content(self):
         report = self._export()

@@ -35,6 +35,7 @@ from pipeline import (  # noqa: E402
 from book_bundles import (  # noqa: E402
     export_book_bundles,
     load_verified_ai_book_bundle,
+    source_input_map_from_verified_ai_book_bundle,
 )
 from scripts.ingest_kakuyomu_pages import (  # noqa: E402
     _load_catalog,
@@ -73,6 +74,7 @@ from story_summary_review import load_reviewed_story_summary  # noqa: E402
 from translation_plan_approval import (  # noqa: E402
     translation_plan_sha256,
     verify_approval_receipt,
+    verify_plan_review_template,
     write_new_json,
 )
 from translation_review import (  # noqa: E402
@@ -728,6 +730,7 @@ def _refresh_downstream_freshness_snapshot(
     manifest_relative_path: str,
     workspace_dir: str,
     plan: dict,
+    source_input_map: dict[str, dict] | None = None,
 ) -> dict:
     tm_path = Path(Config.TM_PATH)
     knowledge_path = (
@@ -794,7 +797,7 @@ def _refresh_downstream_freshness_snapshot(
             }
             for episode in plan.get("episodes", [])
         ]
-        source_input_map = {
+        verified_source_input_map = source_input_map or {
             item["filename"]: {
                 "source_version_id": item["source_version_id"],
                 "source_input_file": item["source_input_file"],
@@ -806,7 +809,8 @@ def _refresh_downstream_freshness_snapshot(
         }
         source_input_root = (
             plan.get("source_edition", {}).get("index_root")
-            if source_input_map and isinstance(plan.get("source_edition"), dict)
+            if verified_source_input_map
+            and isinstance(plan.get("source_edition"), dict)
             else None
         )
         snapshot = build_downstream_freshness_snapshot(
@@ -822,7 +826,7 @@ def _refresh_downstream_freshness_snapshot(
             translation_runs_root=str(runs_root),
             expected_translations=expected_translations,
             source_input_root=source_input_root,
-            source_input_map=source_input_map,
+            source_input_map=verified_source_input_map,
         )
         persisted = persist_downstream_freshness_snapshot(
             snapshot,
@@ -854,6 +858,8 @@ def run_workflow(
     translation_root: str,
     config_file: str,
     approval_receipt: str | None = None,
+    review_path: str | None = None,
+    human_index_path: str | None = None,
     discovered_catalog: str = "source_catalog.discovered.json",
     manifest: str = "source_manifest.json",
     source_edition: str = "ai",
@@ -878,6 +884,16 @@ def run_workflow(
         source_edition,
         ai_edition_root,
     )
+    if bool(review_path) != bool(human_index_path):
+        raise ValueError("Review and human index must be supplied together.")
+    if (
+        approval_receipt is not None
+        and selected_ai_edition_root is not None
+        and (review_path is None or human_index_path is None)
+    ):
+        raise ValueError(
+            "AI edition execution requires the current full content review."
+        )
     discovered_catalog_path = resolve_relative_path(
         str(source_path),
         discovered_catalog,
@@ -1061,6 +1077,14 @@ def run_workflow(
         ai_edition_root=selected_ai_edition_root,
         edition_manifest=edition_manifest,
     )
+    verified_source_input_map = (
+        source_input_map_from_verified_ai_book_bundle(
+            verified_book_bundle,
+            plan.get("episodes", []),
+        )
+        if verified_book_bundle is not None
+        else None
+    )
     active_manifest = (
         edition_manifest if selected_ai_edition_root is not None else manifest
     )
@@ -1070,6 +1094,7 @@ def run_workflow(
         manifest_relative_path=active_manifest,
         workspace_dir=workspace_dir,
         plan=plan,
+        source_input_map=verified_source_input_map,
     )
     if approval_receipt is None:
         status = (
@@ -1126,7 +1151,19 @@ def run_workflow(
             "pre_translation_freshness": pre_translation_freshness,
             "plan": plan,
         }
-    approval = verify_approval_receipt(approval_receipt, plan)
+    current_review_sha256 = None
+    if review_path is not None and human_index_path is not None:
+        _, current_review_sha256 = verify_plan_review_template(
+            review_path,
+            plan,
+            human_index_path,
+            require_complete=True,
+        )
+    approval = verify_approval_receipt(
+        approval_receipt,
+        plan,
+        current_review_sha256=current_review_sha256,
+    )
     if selected_ai_edition_root is None:
         return {
             "status": "reviewed_publication_requires_ai_edition",
@@ -1183,15 +1220,7 @@ def run_workflow(
                 for chapter in chapter_map
             ],
             source_input_root=selected_ai_edition_root,
-            source_input_map={
-                chapter["raw_file"]: {
-                    "source_version_id": chapter["source_version_id"],
-                    "source_input_file": chapter["source_input_file"],
-                    "source_sha256": chapter["source_sha256"],
-                }
-                for chapter in chapter_map
-                if isinstance(chapter.get("source_input_file"), str)
-            },
+            source_input_map=verified_source_input_map,
             require_book_bundle=True,
             expected_book_bundle=expected_book_bundle,
         )
@@ -1243,6 +1272,7 @@ def run_workflow(
     Config.REQUIRE_REVIEWED_PUBLICATION = True
     Config.TRANSLATION_RUN_ID = resolved_run_id
     Config.EXPECTED_BOOK_BUNDLE = expected_book_bundle
+    Config.SOURCE_INPUT_MAP = verified_source_input_map
     previous_chapter_knowledge_requirement = (
         Config.REQUIRE_REVIEWED_CHAPTER_KNOWLEDGE
     )
@@ -1373,6 +1403,7 @@ def run_workflow(
         manifest_relative_path=active_manifest,
         workspace_dir=workspace_dir,
         plan=plan,
+        source_input_map=verified_source_input_map,
     )
     return {
         "status": "review_pending",
@@ -1479,6 +1510,14 @@ def main(argv: list[str] | None = None) -> int:
         help="Required local human-approval receipt for translation execution.",
     )
     parser.add_argument(
+        "--review",
+        help="Current full content review bound to the approval receipt.",
+    )
+    parser.add_argument(
+        "--human-index",
+        help="Current human-edition SOURCE_MAP.json used to verify --review.",
+    )
+    parser.add_argument(
         "--run-id",
         help=(
             "Resume an interrupted translation run using its 32-character "
@@ -1511,6 +1550,8 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--config is not used with --plan-only.")
         if args.approval_receipt:
             parser.error("--approval-receipt is only used for translation.")
+        if args.review or args.human_index:
+            parser.error("--review and --human-index are only used for translation.")
         if args.run_id:
             parser.error("--run-id is only used for translation execution.")
         if args.work_url:
@@ -1531,6 +1572,12 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--config is required unless --plan-only is set.")
     elif not args.approval_receipt:
         parser.error("--approval-receipt is required for translation execution.")
+    elif bool(args.review) != bool(args.human_index):
+        parser.error("--review and --human-index must be supplied together.")
+    elif args.source_edition == "ai" and not args.review:
+        parser.error(
+            "AI edition translation requires --review and --human-index."
+        )
     elif args.plan_output:
         parser.error("--plan-output can only be used with --plan-only.")
     if (args.catalog is None) == (args.work_url is None):
@@ -1559,6 +1606,8 @@ def main(argv: list[str] | None = None) -> int:
                 translation_root=args.translation_root,
                 config_file=args.config,
                 approval_receipt=args.approval_receipt,
+                review_path=args.review,
+                human_index_path=args.human_index,
                 run_id=args.run_id,
                 discovered_catalog=args.discovered_catalog,
                 manifest=args.manifest,

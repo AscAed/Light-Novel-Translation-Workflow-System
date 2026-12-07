@@ -466,9 +466,22 @@ class TranslationPlanApprovalTests(unittest.TestCase):
         )
         self.assertEqual(receipt["schema_version"], 3)
         write_new_json(self.receipt_path, receipt)
-        verified = verify_approval_receipt(self.receipt_path, plan)
+        with self.assertRaisesRegex(ValueError, "Current full content review"):
+            verify_approval_receipt(self.receipt_path, plan)
+        verified = verify_approval_receipt(
+            self.receipt_path,
+            plan,
+            current_review_sha256=verified_review[1],
+        )
         self.assertEqual(verified["review_sha256"], verified_review[1])
         self.assertEqual(verified["review_scope"], "full_content_review")
+
+        with self.assertRaisesRegex(ValueError, "current content review"):
+            verify_approval_receipt(
+                self.receipt_path,
+                plan,
+                current_review_sha256="f" * 64,
+            )
 
     def test_verified_review_requires_full_current_edition_validation(self):
         plan, human_index_path = self._ai_plan_with_human_index()
@@ -697,7 +710,16 @@ class TranslationPlanApprovalTests(unittest.TestCase):
                 )
 
         self.assertEqual(result, 0)
-        receipt = verify_approval_receipt(receipt_path, plan)
+        current_review = verify_plan_review_template(
+            review_path,
+            plan,
+            human_index_path,
+        )
+        receipt = verify_approval_receipt(
+            receipt_path,
+            plan,
+            current_review_sha256=current_review[1],
+        )
         self.assertEqual(receipt["schema_version"], 3)
         self.assertRegex(receipt["review_sha256"], r"^[0-9a-f]{64}$")
         self.assertEqual(receipt["review_scope"], "full_content_review")

@@ -64,7 +64,7 @@
 
 - 新增 `scripts/validate_source_editions.py` 只读验证入口：从当前 catalog 与 manifest 绑定的 raw bytes 重算 AI/人读 profile，核对完整 episode/章节路径、两份索引、不可变 edition artifact 和两个输出镜像。
 - 对 `source_catalog.append-2026-11-17.json` 的 88 话实书结果为 `verified`：source 793,183 bytes、AI 774,253 bytes、人读 799,293 bytes。运行只读，不访问网络、不输出正文、不写项目或书籍数据。
-- 可复现命令见[开发与验证](../development.md#2026-11-17-ai-与人读版清洗产物可重复验证)；`.venv\Scripts\python.exe -m unittest tests.test_source_editions -q` 为 19 项通过，`py_compile`、CLI `--help` 通过。
+- 可复现命令见[开发与验证](../history/2026-12-07-pre-refactor/development.md#2026-11-17-ai-与人读版清洗产物可重复验证)；`.venv\Scripts\python.exe -m unittest tests.test_source_editions -q` 为 19 项通过，`py_compile`、CLI `--help` 通过。
 - 该结果证明输出与当前清洗 profile 逐字节一致，不代表语义完整性或阅读器视觉验收。仍需人工确认章节映射、AI 输入是否适合翻译、人读 Ruby/旁点/缩进显示；真实 Provider 翻译与译文尚未发生。此记录形成时的代码直接读取 AI 归档文件；该运行时路径随后按用户更正拆分，当前由 `RAWs_AI` 提供正文，归档仅承担版本/来源核验，见下方“默认 AI 翻译输入复核续接”。
 
 ## 历史计划
@@ -74,7 +74,7 @@
 ## 2026-11-17 后续验证交接
 
 - 用户再次明确 AI 清洗版就是翻译系统默认的干净原文输入。当前 Kakuyomu CLI 默认 `source-edition=ai`，通用项目模式也只从经核验的 `RAWs_AI/` 建立版本映射；试点本地只读计划复核为 `ai-efficient-v1`、88/88 来源有效、0 问题。计划 stdout 不含原文，网络请求、Provider 调用和文件写入均为 0。
-- 复核历史 PR #58 两个问题已由当前工作区实现覆盖：截断 HTTP 响应可暂停并从 checkpoint 续跑；相对 Pandoc executable 在切换工作目录前转为绝对路径。聚焦回归 43 项通过，命令及细节见[开发与验证](../development.md#2026-11-17-历史代码审阅项复核)。
+- 复核历史 PR #58 两个问题已由当前工作区实现覆盖：截断 HTTP 响应可暂停并从 checkpoint 续跑；相对 Pandoc executable 在切换工作目录前转为绝对路径。聚焦回归 43 项通过，命令及细节见[开发与验证](../history/2026-12-07-pre-refactor/development.md#2026-11-17-历史代码审阅项复核)。
 - 当前 checkout 的 `git status` 含此前已有的未提交改动；本轮只追加文档验证记录，未暂存、提交或改写书籍数据。额度信息不可见，未推断额度阈值。
 - 可直接续接的工作：先完成人工核对当前摘要对应的 88 话 AI 映射、AI/人读清洗保真和目标阅读器显示；再从当前完整 AI 映射生成并审核全书概要、执行本地 Provider 配置预检，最后安排受控首话翻译。开始翻译前须确认计划摘要仍匹配当前 catalog/index；没有已审核概要、匹配审批回执或有效本地 Provider 配置时，入口应继续失败关闭。
 - 尚无真实 Provider 翻译或 Notion 操作；作品授权与用户明确无需官方澄清均已确认，不列为阻塞项。
@@ -83,16 +83,16 @@
 
 - 已实现：Kakuyomu adapter 将实际解析的原始 HTTP response body bytes 传入 `FetchedEpisode.page_html`；采集器把它作为独立 `raw_page_html` artifact 追加，父节点绑定 episode metadata 和对应 `raw_source` 版本。解析后的可见 UTF-8 文本仍是唯一的 AI/人读清洗输入；AI profile `ai-efficient-v1` 是默认翻译输入，人读 profile 用于阅读体验。原文未变化而 HTML 变化时可单独追加 HTML 版本；HTML 字节参与归档上限预检。
 - 已完成真实全量刷新：通过受配置代理访问主页目录和 88 个普通 episode URL，`status=complete`、88/88，正文 hash 全部不变、待处理 0；新增 88 个 HTML artifact。source manifest 356/356、edition manifest 532/532 验证通过，全部 88 个 HTML artifact 均连接 episode metadata 和对应 raw source。两版清洗输出重算校验 `verified`，88 话，AI 774,253 bytes、人读 799,293 bytes。
-- 后续只读 parser v4 回放审计对最新 88 个 HTML artifact 均重抽得到与当前 `raw_source` 一致的正文哈希；正文内结构计数与人工验收限制见[开发与验证](../development.md#2026-11-17-原始-html-归档与默认-ai-计划复核)。
+- 后续只读 parser v4 回放审计对最新 88 个 HTML artifact 均重抽得到与当前 `raw_source` 一致的正文哈希；正文内结构计数与人工验收限制见[开发与验证](../history/2026-12-07-pre-refactor/development.md#2026-11-17-原始-html-归档与默认-ai-计划复核)。
 - 当时的计划：`projects\祝福のネトラレラ\Workflow\Plans\translation_plan_review_ai_raw_html_2026-11-17.json`，摘要 `22db616990740a39427146717945deb62ea3841a508af2ac7a2b701630293299`。它是 schema v1，后来被本交接顶部的 schema v2 计划取代；现行校验器拒绝旧 schema。
-- 验证：七个来源/清洗/下游模块回归 150 项通过；manifest 与 editions validator 分别为 356/356、532/532；source-edition validator 为 88/88 `verified`；默认 AI `--plan-only` stdout 模式 0 网络、0 Provider、0 写入。完整命令和结果见[开发与验证](../development.md#2026-11-17-原始-html-归档与默认-ai-计划复核)。
+- 验证：七个来源/清洗/下游模块回归 150 项通过；manifest 与 editions validator 分别为 356/356、532/532；source-edition validator 为 88/88 `verified`；默认 AI `--plan-only` stdout 模式 0 网络、0 Provider、0 写入。完整命令和结果见[开发与验证](../history/2026-12-07-pre-refactor/development.md#2026-11-17-原始-html-归档与默认-ai-计划复核)。
 - 未完成：人工审阅 88 话 AI 映射/标题/TM key 和 AI 清洗适用性；在人读阅读器验收 Ruby、旁点、缩进、段落及章节显示；生成并审核绑定 AI 版本的全书概要；创建与当前摘要匹配的计划审批回执并检查本地 Provider 凭据/端点，之后才可执行真实翻译。无真实 Provider、Notion 或 EPUB 阅读器验证。此前采集时未保存的 HTML 无法恢复。
 - 保留范围：本轮代码与文档改动及被 `.gitignore` 忽略的试点 SourceArchive/RAWs_AI/外部生肉与熟肉目录均保留；未暂存或提交。当前 worktree 还有此前既存未提交改动；任务额度不可见，未声称额度阈值。
 
 ## 2026-11-17 默认 AI 翻译输入复核续接
 
 - 用户再次明确 AI 清洗版必须是翻译系统默认的干净原文输入；人读版只服务人类阅读。当前 Kakuyomu 入口默认选择 `ai`，通用项目模式从 AI profile 建立映射；AI 来源无效时失败关闭，不退回人读版。
-- 先前交接的运行时路径描述已按用户更正更新：`SourceArchive` 只负责保存来源/派生版本归档及清单；实际 AI 翻译正文从 `RAWs_AI` 读取。映射的 `raw_file`/`source_version_id` 保留归档 provenance，`source_input_file`/`source_sha256` 定位并核验 AI 镜像。直接读取实现和当前验证见[开发与验证](../development.md#2026-11-17-raws-ai-作为默认翻译输入)。
+- 先前交接的运行时路径描述已按用户更正更新：`SourceArchive` 只负责保存来源/派生版本归档及清单；实际 AI 翻译正文从 `RAWs_AI` 读取。映射的 `raw_file`/`source_version_id` 保留归档 provenance，`source_input_file`/`source_sha256` 定位并核验 AI 镜像。直接读取实现和当前验证见[开发与验证](../history/2026-12-07-pre-refactor/development.md#2026-11-17-raws-ai-作为默认翻译输入)。
 - 当时的只读 `--plan-only` 摘要为 `22db616990740a39427146717945deb62ea3841a508af2ac7a2b701630293299`；该 schema v1 计划现已被 schema v2 计划取代，不能用于当前审批。
 - 本轮验证：`.venv\Scripts\python.exe -m unittest tests.test_kakuyomu_translation_plan tests.test_pipeline_contracts -q` 为 121 项通过；仓库 runner 的 `test_kakuyomu_catalog_runs_archive_to_versioned_mock_translation` 为 1 项通过。E2E 断言计划的 profile 是 `ai-efficient-v1`，且 TM 原文等于计划选中的 AI 来源。`git diff --check` 通过。
 - 本轮未调用真实 Provider、未创建译文或审批回执。当前计划人工映射审阅和匹配 AI 版本的已审核全书概要仍是正式翻译门禁；作品授权已确认，不列为待确认事项。
@@ -102,7 +102,7 @@
 
 - 当前完整非 E2E 回归动态发现 26 个测试模块并排除 `test_e2e.py`，运行 498 项，0 失败、4 跳过；3 个符号链接用例因 Windows `WinError 1314`、1 个 FIFO 用例因 Windows 不支持 `os.mkfifo` 跳过。
 - 按仓库要求通过 `.venv\Scripts\python.exe tests\run_tests.py` 执行完整 mock E2E，7 项通过，202.879 秒，退出码 0。请求仅发往 runner 启动的 loopback mock server；负向 fixture 的内容拦截、段落错配和故障日志是预期覆盖。
-- 结果只验证本地合成/模拟流程；真实 Provider/Notion、人工验收及 EPUB 阅读器仍未验证。记录命令与范围见[开发与验证](../development.md#2026-11-17-当前工作集完整本地回归)。
+- 结果只验证本地合成/模拟流程；真实 Provider/Notion、人工验收及 EPUB 阅读器仍未验证。记录命令与范围见[开发与验证](../history/2026-12-07-pre-refactor/development.md#2026-11-17-当前工作集完整本地回归)。
 
 ## 2026-11-17 项目模式 reviewed glossary 门禁续接
 
@@ -116,7 +116,7 @@
 
 - 当前 checkout 的 source manifest 为 356/356，edition manifest 为 532/532；双版本 validator 重新计算 88 话并返回 `verified`。外部人读目录参数在 PowerShell 中需加引号以保护括号路径，实际目录与 `workflow_paths.json` 一致。
 - 当时的 schema v1 计划摘要为 `22db616990740a39427146717945deb62ea3841a508af2ac7a2b701630293299`；它已由本交接顶部的 schema v2 当前计划取代。
-- `scripts/validate_kakuyomu_html_archive.py` 已加入当前验证入口；当时真实试点返回 88/88 HTML replay 一致、356 个 manifest 文件有效。历史记录中的 UTF-8 解码假设已由[2026-11-19 字符集续验](../development.md#2026-11-19-当前工作树回归与来源边界修复)更新；历史版本仍只做哈希检查。
+- `scripts/validate_kakuyomu_html_archive.py` 已加入当前验证入口；当时真实试点返回 88/88 HTML replay 一致、356 个 manifest 文件有效。历史记录中的 UTF-8 解码假设已由[2026-11-19 字符集续验](../history/2026-12-07-pre-refactor/development.md#2026-11-19-当前工作树回归与来源边界修复)更新；历史版本仍只做哈希检查。
 - 离线 EPUB candidate builder 的当前合成回归为 23 项通过，语法检查及 CLI `--help` 通过；没有使用试点译文，EPUBCheck 与阅读器验收仍未做，I5 保持`部分实现`。
 - 下一步仍需人类验收 88 话映射和两版清洗效果、发布匹配 AI 版本的已审核概要/术语表、创建匹配当前计划摘要的审批回执，并在本地配置可用 Provider 凭据后才能做受控单话翻译。未代替用户做内容批准；作品授权与无需官方澄清维持已确认状态。
 
@@ -139,7 +139,7 @@
 
 ## 2026-11-17 当前工作树全量回归续接
 
-- 当前工作树完整非 E2E 回归运行 505 项，0 失败、4 跳过；仓库 mock E2E runner 运行 7 项，全部通过（317.260 秒）。4 项跳过为当前 Windows 环境限制，细节与完整命令见[开发与验证](../development.md#2026-11-17-当前工作树全量回归与试点门槛)。
+- 当前工作树完整非 E2E 回归运行 505 项，0 失败、4 跳过；仓库 mock E2E runner 运行 7 项，全部通过（317.260 秒）。4 项跳过为当前 Windows 环境限制，细节与完整命令见[开发与验证](../history/2026-12-07-pre-refactor/development.md#2026-11-17-当前工作树全量回归与试点门槛)。
 - 重新解析项目本地配置时，三阶段模型为 `gpt-6-Luna`，JOJO/JYQF 职责 allowlist 已加载，但两家当前 key 均未配置；本地无已审核全书概要/术语表，仓库内也没有全书抽取所需的 tokenizer 文件。本轮没有生成知识候选或调用 Provider。
 - 下一步仍是人工验收当前 88 话 AI/人读清洗与计划映射；完成后发布与 AI 来源版本匹配的 reviewed 概要/术语表及计划审批回执。提供有效 Provider 凭据并确定模型匹配的 tokenizer/context/message 预算后，才可执行受控单话翻译。作品授权已确认，不是待办。
 - 当前代码、文档与测试改动均保留；未暂存、提交或回滚。真实 Provider、Notion、EPUB 阅读器及人工语义/视觉验收仍未完成。
@@ -159,7 +159,7 @@
 ## 2026-11-17 RAWs_AI 输入边界最终续接
 
 - 决策已在实现和文档中统一：翻译系统默认只从项目 `RAWs_AI/` 读取 AI 清洗正文。章节映射的 `source_input_file`/`source_sha256` 是实际正文输入路径和原始字节哈希；`raw_file`/`source_version_id` 只标记 `SourceArchive/` 归档版本，用于 provenance、lineage 和登记摘要核对。项目运行时读取归档 manifest/catalog 元数据，但不打开归档章节正文；显式归档验证器可读取归档文件核对物理字节。人读版不进入默认翻译输入链路，AI 镜像失效时失败关闭。
-- 最新完整非 E2E 回归为 511 项运行、0 失败、4 项因 Windows 符号链接/FIFO 能力跳过。命令见[开发与验证](../development.md#2026-11-17-本轮收尾raws_ai-正文与归档职责)。目标本地 mock E2E 1 项通过；受影响 Python 文件 `py_compile`、`git diff --check` 及 README/8 份相关文档 169 个本地 Markdown 链接目标检查均通过。
+- 最新完整非 E2E 回归为 511 项运行、0 失败、4 项因 Windows 符号链接/FIFO 能力跳过。命令见[开发与验证](../history/2026-12-07-pre-refactor/development.md#2026-11-17-本轮收尾raws_ai-正文与归档职责)。目标本地 mock E2E 1 项通过；受影响 Python 文件 `py_compile`、`git diff --check` 及 README/8 份相关文档 169 个本地 Markdown 链接目标检查均通过。
 - 下一步：人工审阅当前 88 话 AI/人读清洗结果和 schema v2 映射计划；按当前 AI 来源版本生成并审核全书概要/术语表；明确批准当前计划摘要后创建审批回执；待所需本地 Provider 条件可用后再执行受控翻译。当前没有真实译文，也没有调用真实 Provider。
 - 工作区有大量既存未提交代码、测试、配置和文档改动，并有未跟踪的项目数据/实现文件；全部保留，未暂存、提交、回滚或清理。额度状态不可见，未声称达到额度阈值。
 
@@ -167,7 +167,7 @@
 
 - 在 `e2fe611258532c9f0bab3672eda52cf928102b1a` 基线上审阅现有翻译、来源归档、知识审核、下游 freshness、Provider 配置和 EPUB candidate 改动；工作区原有变更均保留。
 - 修复双版本导出输出根的符号链接检查顺序，并增加不依赖管理员权限的回归；删除 source-editions 测试中的重复方法/导入。另修正 freshness CLI 测试辅助函数的全局配置隔离，避免测试顺序改变结果。
-- 验证：`tests.test_source_editions` 23 项、`tests.test_downstream_freshness_snapshot` 9 项通过；完整非 E2E 回归 514 项运行、0 失败、4 项 Windows 能力跳过；仓库 mock E2E 7 项通过，224.381 秒。命令和范围见[开发与验证](../development.md#2026-11-17-当前工作树审查与完整回归)。
+- 验证：`tests.test_source_editions` 23 项、`tests.test_downstream_freshness_snapshot` 9 项通过；完整非 E2E 回归 514 项运行、0 失败、4 项 Windows 能力跳过；仓库 mock E2E 7 项通过，224.381 秒。命令和范围见[开发与验证](../history/2026-12-07-pre-refactor/development.md#2026-11-17-当前工作树审查与完整回归)。
 - 本轮管理员 PowerShell 启动被自动执行策略拦截，没有当前工作树下的提升权限测试结果。3 项符号链接用例仍需在管理员 PowerShell 复跑；1 项 FIFO 跳过是 Windows 平台能力限制。旧提交上的管理员结果不替代本轮验证。
 - 实现、测试和文档已提交为 `a8d056d355c4c03c643192296a859893c92539d9`，分支 `codex/translation-workflow-audit-20261117` 已推送。PR #71 已创建，GitHub 当前报告 `OPEN`、`MERGEABLE`、`CLEAN`，无 hosted checks、无评审结果；未自动合并。PR #56 已于 2026-11-14 合并，无需再次操作。
 - 试点映射、AI/人读清洗语义、reviewed 概要/术语表、当前审批回执、真实 Provider 翻译及 EPUB 阅读器仍待对应人工或外部验收。

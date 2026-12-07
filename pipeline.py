@@ -427,6 +427,7 @@ class Config:
     ALLOW_UNREVIEWED_TM = False
     REQUIRE_REVIEWED_PUBLICATION = False
     TRANSLATION_RUN_ID = None
+    SOURCE_INPUT_MAP = None
     GLOSSARY_PATH = ""
     REQUIRE_REVIEWED_GLOSSARY = False
     GUIDELINES_PATH = ""
@@ -524,6 +525,7 @@ class Config:
         cls.AI_EDITION_ROOT = None
         cls.REQUIRE_REVIEWED_PUBLICATION = False
         cls.TRANSLATION_RUN_ID = None
+        cls.SOURCE_INPUT_MAP = None
         cls.REQUIRE_REVIEWED_STORY_SUMMARY = False
         cls.EXPECTED_BOOK_BUNDLE = None
         cls.REQUIRE_REVIEWED_CHAPTER_KNOWLEDGE = False
@@ -2194,7 +2196,7 @@ class TranslationPipeline:
         )
         self.story_summary = ""
         self._stage_trace = {}
-        source_input_map = {
+        source_input_map = Config.SOURCE_INPUT_MAP or {
             item["raw_file"]: {
                 "source_version_id": item.get("source_version_id"),
                 "source_input_file": item.get("source_input_file"),
@@ -3175,13 +3177,47 @@ class TranslationPipeline:
         if draft_root.is_symlink() or not draft_root.is_dir():
             raise ValueError("Chapter-local knowledge path is not a regular directory.")
 
-        source_map = {
-            chapter_filename: {
-                "source_version_id": source_version_id,
-                "source_input_file": source_input_file,
-                "source_sha256": source_sha256,
-            }
+        verified_source_map = Config.SOURCE_INPUT_MAP
+        if not isinstance(verified_source_map, dict):
+            raise ValueError(
+                "Chapter-local knowledge requires the current verified AI source map."
+            )
+        source_input = verified_source_map.get(chapter_filename)
+        if not isinstance(source_input, dict):
+            raise ValueError(
+                "Chapter-local knowledge source map does not contain the current chapter."
+            )
+        expected_source_fields = {
+            "source_version_id": source_version_id,
+            "source_input_file": source_input_file,
+            "source_sha256": source_sha256,
+            "source_edition_sha256": source_sha256,
         }
+        mismatched_source_fields = [
+            field
+            for field, expected in expected_source_fields.items()
+            if source_input.get(field) != expected
+        ]
+        for field in ("normalized_source_version_id", "raw_source_version_id"):
+            value = source_input.get(field)
+            if not isinstance(value, str) or not value:
+                mismatched_source_fields.append(field)
+        if (
+            not isinstance(source_input.get("source_file"), str)
+            or not source_input["source_file"]
+        ):
+            mismatched_source_fields.append("source_file")
+        raw_source_sha256 = source_input.get("raw_source_sha256")
+        if not isinstance(raw_source_sha256, str) or not re.fullmatch(
+            r"[0-9a-f]{64}", raw_source_sha256
+        ):
+            mismatched_source_fields.append("raw_source_sha256")
+        if mismatched_source_fields:
+            raise ValueError(
+                "Chapter-local knowledge source map does not match the current "
+                "AI edition: " + ", ".join(mismatched_source_fields) + "."
+            )
+        source_map = {chapter_filename: source_input}
         summary = load_reviewed_story_summary(
             str(draft_root / "STORY_SUMMARY_reviewed.json"),
             Config.RAW_DIR,

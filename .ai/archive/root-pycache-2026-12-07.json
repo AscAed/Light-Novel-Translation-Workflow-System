@@ -1,0 +1,107 @@
+[
+  {
+    "path": "__pycache__/api_pool_diagnostics.cpython-314.pyc",
+    "length": 33778,
+    "sha256": "AF51AB9F983E964F5D4AAED0DBE292B609E21AE301CC7B2F066424C3646A27F3"
+  },
+  {
+    "path": "__pycache__/api_pool_runtime.cpython-314.pyc",
+    "length": 22582,
+    "sha256": "7A131A35B899A2ECF9D95EB3EA9BFD70EC84CA2FFC113DF5D172341D47377F03"
+  },
+  {
+    "path": "__pycache__/api_pool_store.cpython-314.pyc",
+    "length": 89297,
+    "sha256": "9CAD73432C5C496ACFB83059816483CC853BA89AC2944FAAEAA2DCFE3829A535"
+  },
+  {
+    "path": "__pycache__/api_pool.cpython-314.pyc",
+    "length": 13367,
+    "sha256": "920FB1E06BBDC30B68FEEB7341576F8ECA335D5A6FB8354CAE8950159B0D5787"
+  },
+  {
+    "path": "__pycache__/api_protocols.cpython-314.pyc",
+    "length": 20817,
+    "sha256": "29FA28B0A8BB807F2244AEF8431523B192D99DD4A955768BB5E3BF0C57F08109"
+  },
+  {
+    "path": "__pycache__/credential_store.cpython-314.pyc",
+    "length": 4315,
+    "sha256": "892B19A32268CB22A418286492947F6EF20CDA787D0FE985DDF28381065D64D2"
+  },
+  {
+    "path": "__pycache__/embedding_provider.cpython-314.pyc",
+    "length": 31563,
+    "sha256": "F6DF7D9AC35D8F218042B4CF0D9811ED3110608CB655195884B69A032D7ADB7F"
+  },
+  {
+    "path": "__pycache__/interactive_selector.cpython-314.pyc",
+    "length": 15345,
+    "sha256": "DB819C0D8E777C8AEE041E8EC03B66C268365EF880D5743A7901D27E3D154CFA"
+  },
+  {
+    "path": "__pycache__/kakuyomu_catalog_diff.cpython-314.pyc",
+    "length": 17347,
+    "sha256": "067C5619B0DFC7A8F1890EF384F7C7CBC2D623A91CEC929409A1146319D573B1"
+  },
+  {
+    "path": "__pycache__/kakuyomu_page_source.cpython-314.pyc",
+    "length": 58755,
+    "sha256": "54D637B2F5A95282BB2BA8026864326EDF4140FEF435C710B646EB5AE91DA4AD"
+  },
+  {
+    "path": "__pycache__/knowledge_batching.cpython-314.pyc",
+    "length": 12280,
+    "sha256": "83DF9E1166437FEFC0790F061390AFA4A886CA2F26D1771B0247416BD3726588"
+  },
+  {
+    "path": "__pycache__/knowledge_cost_budget.cpython-314.pyc",
+    "length": 5409,
+    "sha256": "95DB1AA1B93D5E95EBA261B763E2FA183536A37A0290CD64CC89BE022CBF569D"
+  },
+  {
+    "path": "__pycache__/knowledge_extraction_execution.cpython-314.pyc",
+    "length": 61202,
+    "sha256": "D57C0D6D954534B490C6D725F0C92BB1A3210BA7DC69F571C2C60527D276F788"
+  },
+  {
+    "path": "__pycache__/model_capability_store.cpython-314.pyc",
+    "length": 31435,
+    "sha256": "371200918E8EF54B57792E9B70E08FF9A7ECAFCB5DA30BC5A0BF51750D2788AD"
+  },
+  {
+    "path": "__pycache__/source_editions.cpython-314.pyc",
+    "length": 71875,
+    "sha256": "630EC54E0980540E6F0AAE4D6301CDCF92415AAADB0734EC1F747C3A84784E98"
+  },
+  {
+    "path": "__pycache__/source_ingestion.cpython-314.pyc",
+    "length": 111761,
+    "sha256": "BFB336B17D8F9494FA10F9A13EB11B8627AFE5E316F841521B33FC4E5DEE6F2A"
+  },
+  {
+    "path": "__pycache__/source_manifest.cpython-314.pyc",
+    "length": 20385,
+    "sha256": "E9D477F6BC3F9F5DA39628A4CD22C0F9539D9B151DAAB8253EFF9B30812C6A0B"
+  },
+  {
+    "path": "__pycache__/translation_plan_approval.cpython-314.pyc",
+    "length": 42533,
+    "sha256": "F5E2CF91CB565C736CF21D3A07621D8B95324ABB69022E80F31FB938D0100F55"
+  },
+  {
+    "path": "__pycache__/translator_cli.cpython-314.pyc",
+    "length": 278780,
+    "sha256": "1F438A524DD7410D14F1D0BF76B2D8240EA5111D382106E02493342D1A36A09F"
+  },
+  {
+    "path": "__pycache__/utils.cpython-314.pyc",
+    "length": 37730,
+    "sha256": "56E2F90283B6AB133A1DC760EBBFB38384173389F755032BFDBA3A25EC89750A"
+  },
+  {
+    "path": "__pycache__/windows_credentials.cpython-314.pyc",
+    "length": 5396,
+    "sha256": "1F7B9F7FCFE3B5A5958DA1E51B9F00E5874ED2F17905CDFBA8311C6DA167E33D"
+  }
+]

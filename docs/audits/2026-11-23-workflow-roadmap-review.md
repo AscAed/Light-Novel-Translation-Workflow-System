@@ -28,7 +28,7 @@
 | --- | --- | --- |
 | 统一入口 | `部分实现`：根入口 `run_translator.py` 和 `translator_cli.py` 提供常驻菜单、slash 命令、API 配置、来源/知识/TM 检查、K5 候选生成/审核执行和单话人工审核发布等动作。 | CLI 注册表、固定 argv 和 `shell=False` 可在 [translator_cli.py](../../translator_cli.py) 与 [run_translator.py](../../run_translator.py) 核查；当前接入边界见[统一 CLI 计划](../unified-interactive-cli-plan.md)。入口没有覆盖完整 Provider 翻译、译文 AI reviewer/rework、全量批处理和 EPUB 交付。 |
 | API 与数据授权 | `部分实现`：API 池 profile v5 可表达六项生成职责、可选终审及 embedding；对高暴露数据执行模型来源资格与 provider 类别授权门禁。 | 实际模型/生产方绑定见 [api_pool_store.py](../../api_pool_store.py)、[api_pool.py](../../api_pool.py)；请求类别授权见 [utils.py](../../utils.py)。用户报告已配置 API 池，但本轮未读取 profile/Credential Manager，也未核实端点、模型兼容性、类别 allowlist 或连接状态。 |
-| K5 知识执行 | `部分实现`：统一 CLI 已接入只读预算预检后的候选生成与逐证据审核执行；执行使用 create-only intent/checkpoint、跨进程锁，禁用 SDK 自动重试，未知结果不自动重发。 | [knowledge_extraction_execution.py](../../knowledge_extraction_execution.py)、[knowledge_ai_review.py](../../knowledge_ai_review.py)、[docs/project-status.md](../project-status.md#2026-11-23-k5-可恢复候选执行接入)。执行入口和相关单测以合成响应验证；没有真实 Provider 知识审核或正式 reviewed bundle。未知 intent 仍需要先从服务商侧核对状态再决定处置。 |
+| K5 知识执行 | `部分实现`：统一 CLI 已接入只读预算预检后的候选生成与逐证据审核执行；执行使用 create-only intent/checkpoint、跨进程锁，禁用 SDK 自动重试，未知结果不自动重发。 | [knowledge_extraction_execution.py](../../knowledge_extraction_execution.py)、[knowledge_ai_review.py](../../knowledge_ai_review.py)、[docs/project-status.md](../history/2026-12-07-pre-refactor/project-status.md#2026-11-23-k5-可恢复候选执行接入)。执行入口和相关单测以合成响应验证；没有真实 Provider 知识审核或正式 reviewed bundle。未知 intent 仍需要先从服务商侧核对状态再决定处置。 |
 | 知识检索与发布 | `部分实现`：来源、bundle、审核状态和 TM 检索门禁有多处检查；默认项目翻译依赖当前来源绑定的 approved 全书概要/术语等知识。 | 详见[知识库治理](../knowledge-governance.md)。结构/哈希/来源一致性不是语义正确性、知识完整性或审核者身份的证明。 |
 | 翻译/审核/交付 | `部分实现`：有标注、初译、校对、润色及候选/审核/受控发布代码路径；逐话人工审核记录和发布门禁存在。 | [翻译流程](../translation-workflow.md)和[端到端目标](../end-to-end-workflow-target.md)记录了契约。当前没有经验证的真实 Provider 试译或可证明的语义质量闭环；阶段审核和自动返工效果仍待获准样本评估。 |
 | 环境与部署 | 仓库交付形态为本地 Python CLI。CI 配置 Windows/Ubuntu Python 3.14，依赖清单含 `prompt_toolkit`；未找到 Python 打包配置、Docker/Compose 或云部署清单。 | 证据见 [requirements.txt](../../requirements.txt)、[tests.yml](../../.github/workflows/tests.yml) 与[统一 CLI 计划](../unified-interactive-cli-plan.md)。本轮未运行 CI/本地测试或部署，也未确认用户机器运行时、其他终端和产品安装流程。 |
@@ -110,8 +110,8 @@
 
 以下是从代码和已有验证记录归纳的工程约束，不声称发生过具体生产故障：
 
-- **结构证据不等于语义验收**：哈希、schema、来源 lineage、章节 coverage 和审核回执能证明数据及流程关系，不能证明翻译忠实、知识完整或审核者独立。详见[知识库治理的证据边界](../knowledge-governance.md)和[开发验证记录](../development.md#2026-11-23-k5-逐证据审核执行接入)。
-- **未知 Provider 结果不可猜测**：请求 intent 已建立但没有有效 response checkpoint 时不自动重发；先核对服务商侧请求状态，保留 run 证据，防止重复费用或结果分叉。现有实现没有自动裁决入口，见[候选生成记录](../development.md#2026-11-23-k5-候选生成与请求恢复)。
+- **结构证据不等于语义验收**：哈希、schema、来源 lineage、章节 coverage 和审核回执能证明数据及流程关系，不能证明翻译忠实、知识完整或审核者独立。详见[知识库治理的证据边界](../knowledge-governance.md)和[开发验证记录](../history/2026-12-07-pre-refactor/development.md#2026-11-23-k5-逐证据审核执行接入)。
+- **未知 Provider 结果不可猜测**：请求 intent 已建立但没有有效 response checkpoint 时不自动重发；先核对服务商侧请求状态，保留 run 证据，防止重复费用或结果分叉。现有实现没有自动裁决入口，见[候选生成记录](../history/2026-12-07-pre-refactor/development.md#2026-11-23-k5-候选生成与请求恢复)。
 - **局部实现不关闭整阶段**：统一入口接通一个后端脚本、通过 mock 集成、或生成候选，都不等于全链路完成。阶段应按真实依赖、产物状态、验收范围和 checkout 证据单独关闭。
 - **测试证据绑定版本与环境**：任何数量和 CI 结论都须写明提交、日期、平台、测试类型和跳过项；当前 HEAD 未测不能用之前提交的全绿结果替代。`pip check` 是依赖一致性检查，不是漏洞扫描或外部服务探测。
 - **数据授权与模型来源为两道门禁**：类别 allowlist 不替代模型生产方资格，模型来源声明也不替代具体类别授权。来源未知的高暴露请求保持 fail closed；不以 endpoint 名称推断模型生产方。

@@ -6,7 +6,12 @@ from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
 
+from knowledge_evidence_scope import (
+    synthesis_contract_record,
+    synthesis_evidence_contract_sha256,
+)
 from rag_engine import RAGEngine
+from scripts.auto_extract_knowledge import _FULL_BOOK_SYNTHESIS_SYSTEM_PROMPT
 from scripts.apply_knowledge_review import (
     _validate_evidence,
     apply_knowledge_review,
@@ -145,6 +150,13 @@ class KnowledgeReviewTests(unittest.TestCase):
             "reviewed_at_utc": "2026-11-15T00:00:00Z",
             "decisions": decisions,
         }
+        provenance = json.loads(self.provenance_bytes)
+        synthesis_contract = provenance.get("synthesis_evidence_contract")
+        if isinstance(synthesis_contract, dict):
+            receipt["schema_version"] = 2
+            receipt["synthesis_evidence_contract_sha256"] = (
+                synthesis_evidence_contract_sha256(synthesis_contract)
+            )
         (self.knowledge_root / "review.json").write_text(
             json.dumps(receipt, ensure_ascii=False, indent=2),
             encoding="utf-8",
@@ -490,6 +502,33 @@ class KnowledgeReviewTests(unittest.TestCase):
             "episode_count": 1,
         }
         provenance["book_bundle"] = bundle_identity
+        candidate_id = "C0001P00001-glossary-0001"
+        candidate_evidence = ["C0001P00001"]
+        provenance["batch_candidate_evidence"] = [
+            {
+                "candidate_id": candidate_id,
+                "evidence_ids": candidate_evidence,
+            }
+        ]
+        provenance["token_budget"] = {
+            "synthesis_status": "not_required_single_batch",
+            "synthesis_rounds": [],
+        }
+        provenance["synthesis_evidence_contract"] = synthesis_contract_record(
+            status="not_required_single_batch",
+            prompt_sha256=hashlib.sha256(
+                _FULL_BOOK_SYNTHESIS_SYSTEM_PROMPT.encode("utf-8")
+            ).hexdigest(),
+            request_records=[],
+            candidate_lineage=[
+                {
+                    "candidate_id": candidate_id,
+                    "input_candidate_ids": [],
+                    "source_candidate_ids": [candidate_id],
+                    "evidence_ids": candidate_evidence,
+                }
+            ],
+        )
         provenance_path.write_text(
             json.dumps(provenance, ensure_ascii=False, indent=2),
             encoding="utf-8",
@@ -537,6 +576,12 @@ class KnowledgeReviewTests(unittest.TestCase):
             reviewed["review"]["source_files"][0]["source_edition_sha256"],
             ai_bytes_digest,
         )
+        self.assertEqual(
+            reviewed["review"]["synthesis_evidence_contract_sha256"],
+            synthesis_evidence_contract_sha256(
+                provenance["synthesis_evidence_contract"]
+            ),
+        )
 
         with self.assertRaisesRegex(
             ValueError, "AI edition knowledge sources require"
@@ -562,6 +607,12 @@ class KnowledgeReviewTests(unittest.TestCase):
             engine.get_cleaned_glossary("alpha"),
             [{"src": "alpha", "dst": "阿尔法", "info": "阿尔法"}],
         )
+        missing_contract_binding = deepcopy(reviewed)
+        missing_contract_binding["review"].pop(
+            "synthesis_evidence_contract_sha256"
+        )
+        with self.assertRaisesRegex(ValueError, "no synthesis contract binding"):
+            engine._parse_reviewed_glossary_bundle(missing_contract_binding)
 
         chapter_bundle = deepcopy(reviewed)
         chapter_bundle["review"]["input_coverage"] = {
@@ -702,6 +753,24 @@ class KnowledgeReviewTests(unittest.TestCase):
                 expected_book_bundle=bundle_identity,
                 require_full_book_coverage=True,
             ).get_cleaned_glossary("alpha")
+
+    def test_bundle_bound_full_book_requires_synthesis_contract(self):
+        provenance_path = self.knowledge_root / "KNOWLEDGE_PROVENANCE_draft.json"
+        provenance = json.loads(provenance_path.read_text(encoding="utf-8"))
+        provenance["input_coverage"] = {
+            "scope": "all_configured_chapters",
+            "complete_for_configured_chapters": True,
+            "configured_chapter_count": 1,
+            "included_chapter_count": 1,
+            "input_characters": 20,
+            "input_character_limit": 100,
+        }
+        provenance["book_bundle"] = {"ai_bundle_sha256": "a" * 64}
+
+        with self.assertRaisesRegex(
+            ValueError, "requires synthesis evidence provenance"
+        ):
+            _validate_evidence(provenance, {"alpha": "阿尔法"})
 
     def test_reviewed_glossary_requires_manifest_for_rag_use(self):
         self._publish()
