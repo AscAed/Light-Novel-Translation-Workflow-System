@@ -2247,6 +2247,29 @@ class TranslationPipeline:
                 raise ValueError(
                     "Project translation requires the current verified AI book bundle."
                 )
+            if Config.SOURCE_INPUT_MAP is not None:
+                # The runner supplies the full book map even for a selected run.
+                book_sources = {
+                    filename: {
+                        "filename": filename,
+                        "source_version_id": lineage["source_version_id"],
+                        "source_input_file": lineage["source_input_file"],
+                        "source_sha256": lineage["source_edition_sha256"],
+                    }
+                    for filename, lineage in Config.SOURCE_INPUT_MAP.items()
+                }
+                if (
+                    len(book_sources)
+                    != Config.EXPECTED_BOOK_BUNDLE.get("episode_count")
+                    or any(
+                        book_sources.get(source["filename"]) != source
+                        for source in expected_sources
+                    )
+                ):
+                    raise ValueError(
+                        "Translation sources do not match the verified AI book bundle."
+                    )
+                expected_sources = list(book_sources.values())
             self.story_summary = load_reviewed_story_summary(
                 Config.STORY_SUMMARY_PATH,
                 Config.RAW_DIR,

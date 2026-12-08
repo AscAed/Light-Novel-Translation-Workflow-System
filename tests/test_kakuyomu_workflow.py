@@ -78,6 +78,44 @@ class KakuyomuWorkflowTests(unittest.TestCase):
                     {**plan, "plan_sha256": "b" * 64},
                 )
 
+    def test_local_run_resume_is_bound_to_its_selected_episode_scope(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            plan = {
+                "work_id": "synthetic-local",
+                "plan_sha256": "c" * 64,
+            }
+            first = _prepare_translation_run_directory(
+                temporary,
+                "3" * 32,
+                plan,
+                episode_ids=["episode-1", "episode-2"],
+            )
+            self.assertFalse(first[3])
+            scope_path = first[1] / "run_scope.json"
+            self.assertEqual(
+                json.loads(scope_path.read_text(encoding="utf-8")),
+                {
+                    "schema_version": 1,
+                    "work_id": "synthetic-local",
+                    "plan_sha256": "c" * 64,
+                    "episode_ids": ["episode-1", "episode-2"],
+                },
+            )
+            resumed = _prepare_translation_run_directory(
+                temporary,
+                "3" * 32,
+                plan,
+                episode_ids=["episode-1", "episode-2"],
+            )
+            self.assertEqual(resumed[:3], first[:3])
+            with self.assertRaisesRegex(ValueError, "episode scope"):
+                _prepare_translation_run_directory(
+                    temporary,
+                    "3" * 32,
+                    plan,
+                    episode_ids=["episode-3"],
+                )
+
     def test_completed_manifest_retry_recovers_review_pending_state(self):
         with tempfile.TemporaryDirectory() as temporary:
             workspace = Path(temporary)

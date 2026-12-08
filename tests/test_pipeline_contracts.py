@@ -1049,7 +1049,7 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
         load_json.assert_not_called()
         rag_engine.assert_not_called()
 
-    def test_project_pipeline_binds_reviewed_summary_to_current_ai_map(self):
+    def test_project_pipeline_binds_reviewed_summary_to_full_map_for_selected_chapter(self):
         with tempfile.TemporaryDirectory() as temporary:
             summary_path = Path(temporary) / "STORY_SUMMARY_reviewed.json"
             summary_path.write_text("{}", encoding="utf-8")
@@ -1070,7 +1070,7 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
                 "bundle_set_sha256": "c" * 64,
                 "ai_bundle_relative_path": "collections/ai/book.json",
                 "ai_bundle_sha256": "d" * 64,
-                "episode_count": 1,
+                "episode_count": 2,
             }
             source_input_map = {
                 "editions/ai/episode-1.md": {
@@ -1082,7 +1082,17 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
                     "source_sha256": source_sha256,
                     "source_edition_sha256": source_sha256,
                     "raw_source_sha256": "e" * 64,
-                }
+                },
+                "editions/ai/episode-2.md": {
+                    "source_file": "editions/ai/episode-2.md",
+                    "source_version_id": "ai-version-2",
+                    "normalized_source_version_id": "normalized-version-2",
+                    "raw_source_version_id": "raw-version-2",
+                    "source_input_file": "episodes/episode-2.md",
+                    "source_sha256": "f" * 64,
+                    "source_edition_sha256": "a" * 64,
+                    "raw_source_sha256": "b" * 64,
+                },
             }
             rag_engine = Mock(return_value=Mock())
             with (
@@ -1146,7 +1156,13 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
                     "source_version_id": "ai-version-1",
                     "source_input_file": "episodes/episode-1.md",
                     "source_sha256": source_sha256,
-                }
+                },
+                {
+                    "filename": "editions/ai/episode-2.md",
+                    "source_version_id": "ai-version-2",
+                    "source_input_file": "episodes/episode-2.md",
+                    "source_sha256": "a" * 64,
+                },
             ],
             source_input_root="RAWs_AI",
             source_input_map=source_input_map,

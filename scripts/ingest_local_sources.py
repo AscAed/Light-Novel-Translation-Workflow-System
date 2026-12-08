@@ -1,6 +1,7 @@
 """Archive explicitly listed local source files without making network requests."""
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -8,32 +9,22 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from source_catalog import (  # noqa: E402
+    DEFAULT_MAX_CATALOG_FILE_BYTES,
+    load_local_source_catalog_snapshot,
+)
 from source_ingestion import (  # noqa: E402
-    EpisodeMetadata,
     DEFAULT_MAX_CATALOG_BYTES,
     DEFAULT_MAX_EPISODE_BYTES,
     LocalEpisodeFile,
     LocalFileAdapter,
     collect_source,
 )
-from utils import open_regular_file, resolve_relative_path  # noqa: E402
-
-
-_CATALOG_FIELDS = frozenset({"schema_version", "work_id", "episodes"})
-DEFAULT_MAX_CATALOG_FILE_BYTES = 16 * 1024 * 1024
-_ENTRY_REQUIRED_FIELDS = frozenset(
-    {"episode_id", "title", "position", "relative_path"}
+from utils import (  # noqa: E402
+    open_regular_file,
+    resolve_relative_path,
+    write_new_relative_bytes,
 )
-_ENTRY_FIELDS = _ENTRY_REQUIRED_FIELDS | {"source_ref"}
-
-
-def _reject_duplicate_keys(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("Local source catalog contains a duplicate JSON field.")
-        result[key] = value
-    return result
 
 
 def _positive_int(value: str) -> int:
@@ -68,67 +59,16 @@ def _load_catalog(
         or max_catalog_file_bytes < 1
     ):
         raise ValueError("Local source catalog byte limit must be positive.")
-    source_root_path = Path(source_root).resolve(strict=True)
-    catalog_path = resolve_relative_path(
-        str(source_root_path),
+    snapshot = load_local_source_catalog_snapshot(
+        source_root,
         catalog_relative_path,
+        max_catalog_file_bytes=max_catalog_file_bytes,
     )
-    if not catalog_path.is_file():
-        raise ValueError("Local source catalog must be a regular file.")
-
-    with open_regular_file(catalog_path, binary=True) as catalog_file:
-        catalog_bytes = catalog_file.read(max_catalog_file_bytes + 1)
-    if len(catalog_bytes) > max_catalog_file_bytes:
-        raise ValueError("Local source catalog exceeds the configured byte limit.")
-    try:
-        catalog = json.loads(
-            catalog_bytes.decode("utf-8"),
-            object_pairs_hook=_reject_duplicate_keys,
-        )
-    except RecursionError as exc:
-        raise ValueError("Local source catalog has excessive nesting.") from exc
-
-    if not isinstance(catalog, dict) or set(catalog) != _CATALOG_FIELDS:
-        raise ValueError("Local source catalog has an invalid field set.")
-    version = catalog["schema_version"]
-    if isinstance(version, bool) or not isinstance(version, int) or version != 1:
-        raise ValueError("Unsupported local source catalog schema_version.")
-    work_id = catalog["work_id"]
-    if (
-        not isinstance(work_id, str)
-        or not work_id
-        or work_id.strip() != work_id
-        or any(ord(character) < 32 for character in work_id)
-    ):
-        raise ValueError("Local source catalog has an invalid work_id.")
-
-    episode_records = catalog["episodes"]
-    if not isinstance(episode_records, list):
-        raise ValueError("Local source catalog episodes must be an array.")
-    if not episode_records:
-        raise ValueError("Local source catalog must contain at least one episode.")
-    episodes = []
-    for record in episode_records:
-        if (
-            not isinstance(record, dict)
-            or not _ENTRY_REQUIRED_FIELDS <= set(record)
-            or not set(record) <= _ENTRY_FIELDS
-        ):
-            raise ValueError("Local source catalog has an invalid episode entry.")
-        metadata = EpisodeMetadata(
-            episode_id=record["episode_id"],
-            title=record["title"],
-            position=record["position"],
-            source_ref=record.get("source_ref"),
-        )
-        episodes.append(
-            LocalEpisodeFile(
-                metadata=metadata,
-                relative_path=record["relative_path"],
-            )
-        )
-
-    return work_id, tuple(episodes), catalog_path
+    episodes = tuple(
+        LocalEpisodeFile(episode.metadata, episode.relative_path)
+        for episode in snapshot["episodes"]
+    )
+    return snapshot, episodes
 
 
 def _paths_alias(first: Path, second: Path) -> bool:
@@ -149,6 +89,7 @@ def _validate_output_paths(
     episodes: tuple[LocalEpisodeFile, ...],
     manifest_relative_path: str,
     checkpoint_relative_path: str,
+    archive_catalog_relative_path: str,
 ) -> None:
     source_root_path = Path(source_root).resolve(strict=True)
     output_root_path = Path(output_root).resolve(strict=True)
@@ -162,14 +103,37 @@ def _validate_output_paths(
         resolve_relative_path(
             str(output_root_path), checkpoint_relative_path, allow_missing=True
         ),
+        resolve_relative_path(
+            str(output_root_path),
+            archive_catalog_relative_path,
+            allow_missing=True,
+        ),
     )
+    for index, output_path in enumerate(output_paths):
+        if any(_paths_alias(output_path, prior) for prior in output_paths[:index]):
+            raise ValueError("Local source outputs must use distinct paths.")
     input_paths = [catalog_path]
     input_paths.extend(
         resolve_relative_path(str(source_root_path), episode.relative_path)
         for episode in episodes
     )
-    if any(_paths_alias(output, source) for output in output_paths for source in input_paths):
+    if any(
+        _paths_alias(output, source)
+        for output in output_paths
+        for source in input_paths
+    ):
         raise ValueError("Source outputs must not overwrite catalog input files.")
+
+
+def _write_immutable_catalog(root: str, relative_path: str, content: bytes) -> None:
+    destination = resolve_relative_path(root, relative_path, allow_missing=True)
+    try:
+        write_new_relative_bytes(root, relative_path, content)
+    except FileExistsError:
+        with open_regular_file(destination, binary=True) as stream:
+            existing = stream.read(len(content) + 1)
+        if existing != content:
+            raise ValueError("Existing archived source catalog differs.")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -215,14 +179,20 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--manifest", default="source_manifest.json")
     parser.add_argument("--checkpoint", default="source_checkpoint.json")
+    parser.add_argument(
+        "--archive-catalog",
+        default="catalog.json",
+        help="Create-only path for the exact input catalog in --output-root.",
+    )
     args = parser.parse_args(argv)
 
     try:
-        work_id, episodes, catalog_path = _load_catalog(
+        catalog, episodes = _load_catalog(
             args.source_root,
             args.catalog,
             max_catalog_file_bytes=args.max_catalog_file_bytes,
         )
+        catalog_path = catalog["path"]
         _validate_output_paths(
             args.source_root,
             args.output_root,
@@ -230,6 +200,19 @@ def main(argv: list[str] | None = None) -> int:
             episodes,
             args.manifest,
             args.checkpoint,
+            args.archive_catalog,
+        )
+        with open_regular_file(catalog_path, binary=True) as stream:
+            catalog_bytes = stream.read(args.max_catalog_file_bytes + 1)
+        if (
+            len(catalog_bytes) > args.max_catalog_file_bytes
+            or hashlib.sha256(catalog_bytes).hexdigest() != catalog["sha256"]
+        ):
+            raise ValueError("Local source catalog changed after validation.")
+        _write_immutable_catalog(
+            args.output_root,
+            args.archive_catalog,
+            catalog_bytes,
         )
         adapter = LocalFileAdapter(
             args.source_root,
@@ -241,11 +224,17 @@ def main(argv: list[str] | None = None) -> int:
         report = collect_source(
             adapter,
             root=args.output_root,
-            work_id=work_id,
+            work_id=catalog["work_id"],
             manifest_relative_path=args.manifest,
             checkpoint_relative_path=args.checkpoint,
             max_archive_bytes=args.max_archive_bytes,
+            work_metadata=catalog["work_metadata"],
         )
+        if catalog["schema_version"] >= 2:
+            report["catalog_relative_path"] = args.archive_catalog.replace(
+                "\\", "/"
+            )
+            report["catalog_sha256"] = catalog["sha256"]
     except (OSError, UnicodeError, ValueError) as exc:
         print(f"ERROR: {type(exc).__name__}", file=sys.stderr)
         return 1

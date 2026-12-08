@@ -9,9 +9,9 @@ import tempfile
 from pathlib import Path
 
 from scripts.ingest_kakuyomu_pages import (
-    _load_catalog_snapshot,
     _reject_duplicate_keys,
 )
+from source_catalog import load_source_catalog_snapshot
 from source_editions import (
     DEFAULT_EDITION_MANIFEST,
     _load_source_edition_index,
@@ -168,17 +168,36 @@ def _load_complete_checkpoint(
     return checkpoint
 
 
-def _metadata_provenance(work_metadata: dict) -> dict:
-    source_url = work_metadata["source_url"]
+def _metadata_provenance(
+    work_metadata: dict,
+    *,
+    source_type: str,
+    catalog_sha256: str,
+) -> dict:
+    if source_type == "kakuyomu":
+        source_url = work_metadata["source_url"]
+        scope = "fields_exposed_by_kakuyomu_catalog_schema_v3"
+        unknown_fields = "not represented by the catalog schema"
+    elif source_type == "local":
+        source_url = None
+        scope = "fields_declared_by_local_catalog_schema_v2"
+        unknown_fields = "not declared in the local catalog"
+    else:
+        raise ValueError("Book bundle has an unsupported source type.")
     fields = {}
     for field, value in work_metadata.items():
         fields[field] = {
             "status": "observed" if value is not None else "unavailable_or_not_exposed",
             "source_url": source_url,
+            **(
+                {"catalog_sha256": catalog_sha256}
+                if source_type == "local"
+                else {}
+            ),
         }
     return {
-        "scope": "fields_exposed_by_kakuyomu_catalog_schema_v3",
-        "unknown_fields": "not represented by the catalog schema",
+        "scope": scope,
+        "unknown_fields": unknown_fields,
         "fields": fields,
     }
 
@@ -217,6 +236,7 @@ def _build_human_bundle(
     bundle_id: str,
     work_id: str,
     work_metadata: dict,
+    source_type: str,
     metadata_provenance: dict,
     catalog_sha256: str,
     groups: list[dict],
@@ -229,6 +249,7 @@ def _build_human_bundle(
         "edition": "human_reading",
         "bundle_id": bundle_id,
         "source_snapshot_id": snapshot_id,
+        **({"source_type": source_type} if source_type == "local" else {}),
         "work_id": work_id,
         "work_metadata": work_metadata,
         "work_metadata_provenance": metadata_provenance,
@@ -321,24 +342,36 @@ def export_book_bundles(
         human_index_relative_path=human_index_relative_path,
         ai_index_relative_path=ai_index_relative_path,
     )
-    catalog = _load_catalog_snapshot(
+    catalog = load_source_catalog_snapshot(
         str(source_path),
         catalog_relative_path,
     )
-    if catalog["schema_version"] != 3 or not isinstance(
-        catalog["work_metadata"], dict
-    ):
-        raise ValueError(
-            "Book bundles require catalog schema v3 with captured work metadata."
-        )
+    source_type = catalog["source_type"]
     work_metadata = catalog["work_metadata"]
-    public_count = work_metadata["public_episode_count"]
+    if not isinstance(work_metadata, dict):
+        raise ValueError(
+            "Book bundles require versioned catalog work metadata."
+        )
+    if source_type == "kakuyomu" and catalog["schema_version"] != 3:
+        raise ValueError(
+            "Kakuyomu book bundles require catalog schema v3 metadata."
+        )
+    if source_type == "local" and catalog["schema_version"] != 2:
+        raise ValueError("Local book bundles require local catalog schema v2.")
+    public_count = (
+        work_metadata["public_episode_count"]
+        if source_type == "kakuyomu"
+        else None
+    )
     episode_ids = [
         episode.metadata.episode_id for episode in catalog["episodes"]
     ]
-    if public_count != len(episode_ids) or not catalog["chapters"]:
+    if (
+        (public_count is not None and public_count != len(episode_ids))
+        or not catalog["chapters"]
+    ):
         raise ValueError(
-            "Book bundles require chapter groups covering the declared public catalog."
+            "Book bundles require chapter groups covering their declared catalog."
         )
 
     manifest_path = resolve_relative_path(
@@ -639,9 +672,14 @@ def export_book_bundles(
         ) != expected_sha256:
             raise RuntimeError("Book bundle source files changed during export.")
 
-    metadata_provenance = _metadata_provenance(work_metadata)
+    metadata_provenance = _metadata_provenance(
+        work_metadata,
+        source_type=source_type,
+        catalog_sha256=catalog_sha256,
+    )
     source_identity = {
         "schema_version": 1,
+        **({"source_type": source_type} if source_type == "local" else {}),
         "work_id": catalog["work_id"],
         "catalog_sha256": catalog_sha256,
         "source_manifest_sha256": manifest_sha256,
@@ -654,20 +692,36 @@ def export_book_bundles(
     }
     snapshot_digest = _sha256_bytes(_canonical_json_bytes(source_identity))
     snapshot_id = f"source-v1-{snapshot_digest}"
-    completeness = {
-        "status": "complete_for_declared_public_catalog",
-        "declared_public_episode_count": public_count,
-        "catalog_episode_count": len(episode_ids),
-        "checkpoint_episode_count": len(
-            checkpoint["completed_episode_ids"]
-        ),
-        "platform_enumeration_exhaustiveness": "not_independently_proven",
-        "collection_time_window": {
-            "started_at_utc": None,
-            "completed_at_utc": None,
-            "status": "not_recorded_by_checkpoint_schema_v5",
-        },
-    }
+    if source_type == "kakuyomu":
+        completeness = {
+            "status": "complete_for_declared_public_catalog",
+            "declared_public_episode_count": public_count,
+            "catalog_episode_count": len(episode_ids),
+            "checkpoint_episode_count": len(
+                checkpoint["completed_episode_ids"]
+            ),
+            "platform_enumeration_exhaustiveness": "not_independently_proven",
+            "collection_time_window": {
+                "started_at_utc": None,
+                "completed_at_utc": None,
+                "status": "not_recorded_by_checkpoint_schema_v5",
+            },
+        }
+    else:
+        completeness = {
+            "status": "complete_for_frozen_local_catalog",
+            "declared_episode_count": len(episode_ids),
+            "catalog_episode_count": len(episode_ids),
+            "checkpoint_episode_count": len(
+                checkpoint["completed_episode_ids"]
+            ),
+            "local_catalog_basis": "explicit_frozen_catalog",
+            "collection_time_window": {
+                "started_at_utc": None,
+                "completed_at_utc": None,
+                "status": "not_recorded_by_checkpoint_schema_v5",
+            },
+        }
     provenance = {
         "catalog": {
             "relative_path": catalog_relative_path.replace("\\", "/"),
@@ -699,8 +753,9 @@ def export_book_bundles(
         "edition": "raw_source",
         "bundle_id": snapshot_id,
         "source_snapshot_id": snapshot_id,
+        **({"source_type": source_type} if source_type == "local" else {}),
         "work_id": catalog["work_id"],
-        "source_url": work_metadata["source_url"],
+        "source_url": work_metadata.get("source_url"),
         "work_metadata": work_metadata,
         "work_metadata_provenance": metadata_provenance,
         "completeness": completeness,
@@ -757,6 +812,7 @@ def export_book_bundles(
         bundle_id=human_bundle_id,
         work_id=catalog["work_id"],
         work_metadata=work_metadata,
+        source_type=source_type,
         metadata_provenance=metadata_provenance,
         catalog_sha256=catalog_sha256,
         groups=groups,
@@ -974,7 +1030,10 @@ def load_verified_ai_book_bundle(
         or episode_count < 1
         or not isinstance(bundle_set.get("completeness"), dict)
         or bundle_set["completeness"].get("status")
-        != "complete_for_declared_public_catalog"
+        not in {
+            "complete_for_declared_public_catalog",
+            "complete_for_frozen_local_catalog",
+        }
     ):
         raise ValueError("Book bundle set is not complete for its catalog.")
     bundle_records = bundle_set.get("bundles")
@@ -1035,6 +1094,8 @@ def load_verified_ai_book_bundle(
         or raw_bundle.get("source_snapshot_id")
         != bundle_set["source_snapshot_id"]
         or ai_bundle.get("work_id") != raw_bundle.get("work_id")
+        or ai_bundle.get("source_type", "kakuyomu")
+        != raw_bundle.get("source_type", "kakuyomu")
         or ai_bundle.get("completeness")
         != bundle_set["completeness"]
     ):
@@ -1067,17 +1128,40 @@ def load_verified_ai_book_bundle(
         ):
             raise ValueError("Current source provenance differs from the AI bundle.")
 
-    catalog = _load_catalog_snapshot(
+    catalog = load_source_catalog_snapshot(
         str(source_path),
         catalog_relative_path,
     )
     episode_ids = [item.metadata.episode_id for item in catalog["episodes"]]
+    source_type = catalog["source_type"]
+    if source_type == "kakuyomu":
+        catalog_is_current = (
+            catalog["schema_version"] == 3
+            and catalog["work_metadata"] == ai_bundle.get("work_metadata")
+            and catalog["work_metadata"]["public_episode_count"]
+            == episode_count
+            and bundle_set["completeness"]["status"]
+            == "complete_for_declared_public_catalog"
+            and bundle_set["completeness"].get(
+                "declared_public_episode_count"
+            )
+            == episode_count
+        )
+    else:
+        catalog_is_current = (
+            catalog["schema_version"] == 2
+            and catalog["work_metadata"] == ai_bundle.get("work_metadata")
+            and bundle_set["completeness"]["status"]
+            == "complete_for_frozen_local_catalog"
+            and bundle_set["completeness"].get("declared_episode_count")
+            == episode_count
+        )
     if (
-        catalog["schema_version"] != 3
+        source_type not in {"kakuyomu", "local"}
+        or source_type != ai_bundle.get("source_type", "kakuyomu")
+        or not catalog_is_current
         or catalog["work_id"] != ai_bundle["work_id"]
-        or catalog["work_metadata"] != ai_bundle.get("work_metadata")
         or len(episode_ids) != episode_count
-        or catalog["work_metadata"]["public_episode_count"] != episode_count
     ):
         raise ValueError("AI book bundle no longer matches the current catalog.")
 
@@ -1206,6 +1290,7 @@ def load_verified_ai_book_bundle(
 
     return {
         "status": "verified",
+        "source_type": source_type,
         "work_id": catalog["work_id"],
         "source_snapshot_id": bundle_set["source_snapshot_id"],
         "ai_bundle_id": ai_bundle["bundle_id"],

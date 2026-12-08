@@ -37,6 +37,9 @@ from book_bundles import (  # noqa: E402
     load_verified_ai_book_bundle,
     source_input_map_from_verified_ai_book_bundle,
 )
+from local_bundle_translation_plan import (  # noqa: E402
+    build_local_bundle_translation_plan,
+)
 from scripts.ingest_kakuyomu_pages import (  # noqa: E402
     _load_catalog,
     _load_catalog_snapshot,
@@ -64,6 +67,7 @@ from source_manifest import (  # noqa: E402
     verify_manifest_artifact,
     verify_current_normalized_source_metadata,
 )
+from source_catalog import load_source_catalog_snapshot  # noqa: E402
 from source_editions import (  # noqa: E402
     StaleAIEditionCatalogError,
     prepare_source_editions,
@@ -72,6 +76,7 @@ from source_editions import (  # noqa: E402
 )
 from story_summary_review import load_reviewed_story_summary  # noqa: E402
 from translation_plan_approval import (  # noqa: E402
+    load_translation_plan,
     translation_plan_sha256,
     verify_approval_receipt,
     verify_plan_review_template,
@@ -192,6 +197,8 @@ def _prepare_translation_run_directory(
     workspace_dir: str,
     run_id: str | None,
     plan: dict,
+    *,
+    episode_ids: list[str] | None = None,
 ) -> tuple[str, Path, Path, bool]:
     if run_id is None:
         run_id = uuid.uuid4().hex
@@ -213,11 +220,54 @@ def _prepare_translation_run_directory(
     except ValueError as exc:
         raise ValueError("Translation run path must remain inside its project.") from exc
 
+    scope_path = run_path / "run_scope.json"
+    expected_scope = (
+        {
+            "schema_version": 1,
+            "work_id": plan["work_id"],
+            "plan_sha256": plan["plan_sha256"],
+            "episode_ids": episode_ids,
+        }
+        if episode_ids is not None
+        else None
+    )
+    if expected_scope is not None:
+        if scope_path.exists():
+            scope = _load_json_regular(str(scope_path), "translation run scope")
+            if scope != expected_scope:
+                raise ValueError("Run ID is already bound to another episode scope.")
+        elif (run_path / "run.json").exists():
+            _, existing_run, _ = _load_run(run_path)
+            existing_episode_ids = [
+                item.get("episode_id")
+                for item in existing_run.get("episodes", [])
+                if isinstance(item, dict)
+            ]
+            if (
+                existing_run.get("plan_sha256") != plan["plan_sha256"]
+                or existing_episode_ids != episode_ids
+            ):
+                raise ValueError("Run ID is already bound to another episode scope.")
+        elif (run_path / "run_state.json").exists():
+            raise ValueError("Cannot resume a local run without its saved episode scope.")
+        else:
+            write_new_json(scope_path, expected_scope)
+
     manifest_path = run_path / "run.json"
     if manifest_path.exists():
         _, existing_run, _ = _load_run(run_path)
         if existing_run["plan_sha256"] != plan["plan_sha256"]:
             raise ValueError("Run ID is already bound to a different translation plan.")
+        if (
+            expected_scope is not None
+            and [
+                item.get("episode_id")
+                for item in existing_run.get("episodes", [])
+                if isinstance(item, dict)
+            ]
+            != episode_ids
+        ):
+            raise ValueError("Run ID is already bound to another episode scope.")
         draft_path = run_path / existing_run["draft_root"]
         if draft_path.is_symlink() or not draft_path.is_dir():
             raise ValueError("Existing translation run has an invalid draft directory.")
@@ -240,7 +290,7 @@ def _prepare_translation_run_directory(
         state = _load_json_regular(str(state_path), "translation run state")
         if state != expected_state:
             raise ValueError("Run ID is already bound to another task.")
-    elif any(run_path.iterdir()):
+    elif any(path != scope_path for path in run_path.iterdir()):
         raise ValueError("Run directory contains files without a valid run state.")
     else:
         write_new_json(state_path, expected_state)
@@ -855,6 +905,7 @@ def run_workflow(
     source_root: str,
     catalog: str | None = None,
     work_url: str | None = None,
+    local_bundle_plan_path: str | None = None,
     translation_root: str,
     config_file: str,
     approval_receipt: str | None = None,
@@ -870,11 +921,37 @@ def run_workflow(
     max_episodes: int = DEFAULT_MAX_EPISODES,
     request_delay_seconds: float = DEFAULT_REQUEST_DELAY_SECONDS,
     run_id: str | None = None,
+    episode_ids: list[str] | None = None,
     config_loader=None,
     discovery_factory=None,
     adapter_factory=None,
 ) -> dict:
-    if (catalog is None) == (work_url is None):
+    local_bundle_plan = None
+    if local_bundle_plan_path is not None:
+        if catalog is not None or work_url is not None:
+            raise ValueError(
+                "A local bundle plan cannot be combined with catalog or URL input."
+            )
+        local_bundle_plan = load_translation_plan(local_bundle_plan_path)
+        bundle_identity = local_bundle_plan.get("verified_book_bundle")
+        if not isinstance(bundle_identity, dict):
+            raise ValueError("A verified local bundle translation plan is required.")
+        if (
+            Path(local_bundle_plan["source_root"]).resolve(strict=True)
+            != Path(source_root).resolve(strict=True)
+            or Path(local_bundle_plan["translation_root"]).resolve(strict=True)
+            != Path(translation_root).resolve(strict=True)
+        ):
+            raise ValueError("Local bundle plan roots differ from the run inputs.")
+        catalog = local_bundle_plan["catalog"]
+        manifest = local_bundle_plan["manifest"]
+        source_edition = "ai"
+        ai_edition_root = bundle_identity["ai_root"]
+        edition_manifest = local_bundle_plan["source_edition"]["manifest"]
+        checkpoint = bundle_identity["checkpoint_relative_path"]
+    elif episode_ids is not None:
+        raise ValueError("Episode selection is supported only for local bundle plans.")
+    elif (catalog is None) == (work_url is None):
         raise ValueError("Specify exactly one of catalog or work_url.")
     source_path, translation_path = _resolve_roots(
         source_root, translation_root
@@ -916,7 +993,11 @@ def run_workflow(
     workspace_dir = getattr(Config, "WORKSPACE_DIR", None)
     if not isinstance(workspace_dir, str) or not workspace_dir:
         workspace_dir = str(source_path.parent)
-    human_edition_root = _resolve_project_human_edition_root(workspace_dir)
+    human_edition_root = (
+        local_bundle_plan["verified_book_bundle"]["human_root"]
+        if local_bundle_plan is not None
+        else _resolve_project_human_edition_root(workspace_dir)
+    )
     ai_edition_root = selected_ai_edition_root or str(
         source_path.parent / "RAWs_AI"
     )
@@ -951,6 +1032,21 @@ def run_workflow(
             discovered_catalog,
             allow_missing=True,
         )
+    elif local_bundle_plan is not None:
+        catalog_snapshot = load_source_catalog_snapshot(
+            str(source_path),
+            catalog,
+        )
+        if (
+            catalog_snapshot.get("source_type") != "local"
+            or catalog_snapshot.get("schema_version") != 2
+            or catalog_snapshot.get("work_id") != local_bundle_plan["work_id"]
+        ):
+            raise ValueError("Local translation plan no longer matches its catalog.")
+        work_id = catalog_snapshot["work_id"]
+        episodes = catalog_snapshot["episodes"]
+        catalog_path = resolve_relative_path(str(source_path), catalog)
+        catalog_work_metadata = catalog_snapshot["work_metadata"]
     else:
         catalog_snapshot = _load_catalog_snapshot(str(source_path), catalog)
         work_id = catalog_snapshot["work_id"]
@@ -965,8 +1061,25 @@ def run_workflow(
         manifest,
         checkpoint,
     )
-    targets = _translation_targets(work_id, episodes)
+    targets = (
+        [
+            {
+                "episode_id": item["episode_id"],
+                "position": item["position"],
+                "translation_file": item["translation_file"],
+                "tm_key": item["tm_key"],
+            }
+            for item in local_bundle_plan["episodes"]
+        ]
+        if local_bundle_plan is not None
+        else _translation_targets(work_id, episodes)
+    )
     _check_translation_targets(translation_path, targets)
+    plan_catalog = (
+        catalog.replace("\\", "/")
+        if catalog is not None
+        else str(catalog_path.relative_to(source_path)).replace("\\", "/")
+    )
     if discovery is not None:
         catalog_path = save_discovered_work_catalog(
             source_path,
@@ -977,59 +1090,55 @@ def run_workflow(
             work_metadata=discovery.work_metadata,
         )
 
-    if adapter_factory is not None:
-        adapter = adapter_factory(work_id, episodes)
-    elif discovery is not None:
-        adapter = discovery.create_page_adapter(max_episodes=max_episodes)
-    else:
-        adapter = KakuyomuPageAdapter(
-            work_id,
-            episodes,
-            max_episodes=max_episodes,
-            request_delay_seconds=request_delay_seconds,
-        )
-    source_report = collect_source(
-        adapter,
-        root=str(source_path),
-        work_id=work_id,
-        manifest_relative_path=manifest,
-        checkpoint_relative_path=checkpoint,
-        max_archive_bytes=max_archive_bytes,
-        work_metadata=(
-            discovery.work_metadata.to_catalog_record()
-            if discovery is not None
-            else catalog_work_metadata
-        ),
-    )
-    if source_report["status"] != "complete":
-        return {
-            "status": "source_incomplete",
-            "source_status": source_report["status"],
-            "pause_reason": source_report["reason"],
-            "work_id": work_id,
-            "discovered_count": source_report["discovered_count"],
-            "completed_count": source_report["completed_count"],
-            "pending_count": source_report["pending_count"],
-            "discovered_catalog": (
-                str(catalog_path.relative_to(source_path))
-                if uses_discovered_catalog
-                else None
-            ),
-        }
-
-    for target in targets:
-        materialize_episode_markdown(
-            str(source_path),
+    if local_bundle_plan is None:
+        if adapter_factory is not None:
+            adapter = adapter_factory(work_id, episodes)
+        elif discovery is not None:
+            adapter = discovery.create_page_adapter(max_episodes=max_episodes)
+        else:
+            adapter = KakuyomuPageAdapter(
+                work_id,
+                episodes,
+                max_episodes=max_episodes,
+                request_delay_seconds=request_delay_seconds,
+            )
+        source_report = collect_source(
+            adapter,
+            root=str(source_path),
             work_id=work_id,
-            episode_id=target["episode_id"],
             manifest_relative_path=manifest,
+            checkpoint_relative_path=checkpoint,
+            max_archive_bytes=max_archive_bytes,
+            work_metadata=(
+                discovery.work_metadata.to_catalog_record()
+                if discovery is not None
+                else catalog_work_metadata
+            ),
         )
-    plan_catalog = (
-        catalog.replace("\\", "/")
-        if catalog is not None
-        else str(catalog_path.relative_to(source_path)).replace("\\", "/")
-    )
-    if selected_ai_edition_root is not None:
+        if source_report["status"] != "complete":
+            return {
+                "status": "source_incomplete",
+                "source_status": source_report["status"],
+                "pause_reason": source_report["reason"],
+                "work_id": work_id,
+                "discovered_count": source_report["discovered_count"],
+                "completed_count": source_report["completed_count"],
+                "pending_count": source_report["pending_count"],
+                "discovered_catalog": (
+                    str(catalog_path.relative_to(source_path))
+                    if uses_discovered_catalog
+                    else None
+                ),
+            }
+
+        for target in targets:
+            materialize_episode_markdown(
+                str(source_path),
+                work_id=work_id,
+                episode_id=target["episode_id"],
+                manifest_relative_path=manifest,
+            )
+    if selected_ai_edition_root is not None and local_bundle_plan is None:
         edition_report = prepare_source_editions(
             source_root=str(source_path),
             catalog_relative_path=plan_catalog,
@@ -1046,7 +1155,7 @@ def run_workflow(
         }
     book_bundle_report = None
     verified_book_bundle = None
-    if selected_ai_edition_root is not None:
+    if selected_ai_edition_root is not None and local_bundle_plan is None:
         book_bundle_report = export_book_bundles(
             source_root=str(source_path),
             catalog_relative_path=plan_catalog,
@@ -1056,11 +1165,13 @@ def run_workflow(
             manifest_relative_path=manifest,
             edition_manifest_relative_path=edition_manifest,
         )
+    if local_bundle_plan is not None:
+        bundle_identity = local_bundle_plan["verified_book_bundle"]
         verified_book_bundle = load_verified_ai_book_bundle(
             source_root=str(source_path),
             catalog_relative_path=plan_catalog,
             checkpoint_relative_path=checkpoint,
-            bundle_set_relative_path=book_bundle_report[
+            bundle_set_relative_path=bundle_identity[
                 "bundle_set_relative_path"
             ],
             human_root=human_edition_root,
@@ -1068,15 +1179,60 @@ def run_workflow(
             manifest_relative_path=manifest,
             edition_manifest_relative_path=edition_manifest,
         )
-    plan = preview_translation_plan(
-        source_root=str(source_path),
-        catalog=plan_catalog,
-        translation_root=str(translation_path),
-        manifest=manifest,
-        source_edition=source_edition,
-        ai_edition_root=selected_ai_edition_root,
-        edition_manifest=edition_manifest,
-    )
+        if (
+            verified_book_bundle["bundle_set_sha256"]
+            != bundle_identity["bundle_set_sha256"]
+            or verified_book_bundle["ai_bundle_sha256"]
+            != bundle_identity["ai_bundle_sha256"]
+        ):
+            raise ValueError("Current local bundle differs from the approved plan.")
+        book_bundle_report = {
+            "status": "verified",
+            "bundle_set_relative_path": verified_book_bundle[
+                "bundle_set_relative_path"
+            ],
+            "source_snapshot_id": verified_book_bundle["source_snapshot_id"],
+            "episode_count": verified_book_bundle["episode_count"],
+        }
+        edition_report = {"status": "verified"}
+        plan = build_local_bundle_translation_plan(
+            source_root=str(source_path),
+            catalog=plan_catalog,
+            checkpoint=checkpoint,
+            bundle_set=bundle_identity["bundle_set_relative_path"],
+            human_root=human_edition_root,
+            ai_root=ai_edition_root,
+            translation_root=str(translation_path),
+            manifest=manifest,
+            edition_manifest=edition_manifest,
+        )
+        if plan["plan_sha256"] != local_bundle_plan["plan_sha256"]:
+            raise ValueError("Current local source mapping differs from its approval.")
+        if plan["status"] != "ready_for_review":
+            raise ValueError("Approved local translation plan is currently blocked.")
+    else:
+        if selected_ai_edition_root is not None:
+            verified_book_bundle = load_verified_ai_book_bundle(
+                source_root=str(source_path),
+                catalog_relative_path=plan_catalog,
+                checkpoint_relative_path=checkpoint,
+                bundle_set_relative_path=book_bundle_report[
+                    "bundle_set_relative_path"
+                ],
+                human_root=human_edition_root,
+                ai_root=ai_edition_root,
+                manifest_relative_path=manifest,
+                edition_manifest_relative_path=edition_manifest,
+            )
+        plan = preview_translation_plan(
+            source_root=str(source_path),
+            catalog=plan_catalog,
+            translation_root=str(translation_path),
+            manifest=manifest,
+            source_edition=source_edition,
+            ai_edition_root=selected_ai_edition_root,
+            edition_manifest=edition_manifest,
+        )
     verified_source_input_map = (
         source_input_map_from_verified_ai_book_bundle(
             verified_book_bundle,
@@ -1234,11 +1390,56 @@ def run_workflow(
             "pre_translation_freshness": pre_translation_freshness,
         }
 
+    planned_episode_ids = [episode["episode_id"] for episode in plan["episodes"]]
+    if episode_ids is None:
+        selected_episode_ids = set(planned_episode_ids)
+    else:
+        if (
+            not isinstance(episode_ids, list)
+            or not episode_ids
+            or any(
+                not isinstance(episode_id, str)
+                or not episode_id
+                or episode_id != episode_id.strip()
+                for episode_id in episode_ids
+            )
+            or len(episode_ids) != len(set(episode_ids))
+            or not set(episode_ids) <= set(planned_episode_ids)
+        ):
+            raise ValueError(
+                "Selected episode IDs must be unique members of the approved plan."
+            )
+        selected_episode_ids = set(episode_ids)
+    selected_plan_episodes = [
+        episode
+        for episode in plan["episodes"]
+        if episode["episode_id"] in selected_episode_ids
+    ]
+    targets = [
+        target
+        for target in targets
+        if target["episode_id"] in selected_episode_ids
+    ]
+    chapter_map = [
+        chapter
+        for chapter, episode in zip(chapter_map, plan["episodes"])
+        if episode["episode_id"] in selected_episode_ids
+    ]
+    Config.CHAPTER_MAP = chapter_map
+
     resolved_run_id, run_path, draft_path, run_already_completed = (
         _prepare_translation_run_directory(
             workspace_dir,
             run_id,
             plan,
+            episode_ids=(
+                [
+                    episode["episode_id"]
+                    for episode in selected_plan_episodes
+                ]
+                if local_bundle_plan is not None
+                else None
+            ),
         )
     )
     if run_already_completed:
@@ -1349,7 +1550,7 @@ def run_workflow(
 
         pending_episodes = [
             episode
-            for episode in plan["episodes"]
+            for episode in selected_plan_episodes
             if episode["episode_id"] not in completed_publication_ids
         ]
         if not pending_episodes:
@@ -1359,7 +1560,7 @@ def run_workflow(
         ]
         Config.CHAPTER_MAP = [
             chapter
-            for chapter, episode in zip(chapter_map, plan["episodes"])
+            for chapter, episode in zip(chapter_map, selected_plan_episodes)
             if episode["episode_id"] not in completed_publication_ids
         ]
         asyncio.run(pipeline.run_all())
@@ -1439,6 +1640,40 @@ def run_workflow(
     }
 
 
+def preview_local_bundle_translation_plan(
+    *,
+    plan_path: str,
+    source_root: str,
+    translation_root: str,
+) -> dict:
+    """Rebuild a saved local plan from its current verified bundle."""
+    recorded = load_translation_plan(plan_path)
+    bundle_identity = recorded.get("verified_book_bundle")
+    if not isinstance(bundle_identity, dict):
+        raise ValueError("A verified local bundle translation plan is required.")
+    if (
+        Path(recorded["source_root"]).resolve(strict=True)
+        != Path(source_root).resolve(strict=True)
+        or Path(recorded["translation_root"]).resolve(strict=True)
+        != Path(translation_root).resolve(strict=True)
+    ):
+        raise ValueError("Local bundle plan roots differ from the run inputs.")
+    current = build_local_bundle_translation_plan(
+        source_root=recorded["source_root"],
+        catalog=recorded["catalog"],
+        checkpoint=bundle_identity["checkpoint_relative_path"],
+        bundle_set=bundle_identity["bundle_set_relative_path"],
+        human_root=bundle_identity["human_root"],
+        ai_root=bundle_identity["ai_root"],
+        translation_root=recorded["translation_root"],
+        manifest=recorded["manifest"],
+        edition_manifest=recorded["source_edition"]["manifest"],
+    )
+    if current["plan_sha256"] != recorded["plan_sha256"]:
+        raise ValueError("Current local source mapping differs from its plan.")
+    return current
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
@@ -1454,6 +1689,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--work-url",
         help="Discover the public episode catalog from this Kakuyomu work URL.",
+    )
+    parser.add_argument(
+        "--local-bundle-plan",
+        help=(
+            "Execute a saved local v2 plan after re-verifying its current "
+            "catalog and verified bundle."
+        ),
     )
     parser.add_argument(
         "--discovered-catalog",
@@ -1524,6 +1766,15 @@ def main(argv: list[str] | None = None) -> int:
             "hexadecimal ID."
         ),
     )
+    parser.add_argument(
+        "--episode-id",
+        action="append",
+        dest="episode_ids",
+        help=(
+            "Local bundle only: restrict this run to the listed approved "
+            "episode IDs. Repeat the option for each episode."
+        ),
+    )
     parser.add_argument("--manifest", default="source_manifest.json")
     parser.add_argument("--checkpoint")
     parser.add_argument(
@@ -1545,21 +1796,31 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     args = parser.parse_args(argv)
+    if args.episode_ids and not args.local_bundle_plan:
+        parser.error("--episode-id is supported only with --local-bundle-plan.")
     if args.plan_only:
         if args.config:
             parser.error("--config is not used with --plan-only.")
+        if args.local_bundle_plan and (args.catalog or args.work_url):
+            parser.error(
+                "--local-bundle-plan cannot be combined with catalog or URL input."
+            )
         if args.approval_receipt:
             parser.error("--approval-receipt is only used for translation.")
         if args.review or args.human_index:
             parser.error("--review and --human-index are only used for translation.")
         if args.run_id:
             parser.error("--run-id is only used for translation execution.")
-        if args.work_url:
+        if args.episode_ids:
+            parser.error("--episode-id is only used for translation execution.")
+        if args.work_url and not args.local_bundle_plan:
             parser.error("--plan-only requires an existing --catalog; it does not access the network.")
-        if not args.catalog:
+        if not args.catalog and not args.local_bundle_plan:
             parser.error("--plan-only requires --catalog.")
         if args.plan_output is not None and not args.plan_output.strip():
             parser.error("--plan-output must be a non-empty path.")
+        if args.plan_output and args.local_bundle_plan:
+            parser.error("--plan-output cannot be combined with --local-bundle-plan.")
         if args.plan_output:
             try:
                 _validate_plan_output_location(
@@ -1568,6 +1829,19 @@ def main(argv: list[str] | None = None) -> int:
                 )
             except (OSError, ValueError) as exc:
                 parser.error(str(exc))
+    elif args.local_bundle_plan:
+        if args.catalog or args.work_url:
+            parser.error(
+                "--local-bundle-plan cannot be combined with catalog or URL input."
+            )
+        if not args.config or not args.approval_receipt:
+            parser.error(
+                "--config and --approval-receipt are required for local translation."
+            )
+        if not args.review or not args.human_index:
+            parser.error(
+                "Local AI edition translation requires --review and --human-index."
+            )
     elif not args.config:
         parser.error("--config is required unless --plan-only is set.")
     elif not args.approval_receipt:
@@ -1580,20 +1854,28 @@ def main(argv: list[str] | None = None) -> int:
         )
     elif args.plan_output:
         parser.error("--plan-output can only be used with --plan-only.")
-    if (args.catalog is None) == (args.work_url is None):
+    if not args.local_bundle_plan and (args.catalog is None) == (args.work_url is None):
         if not args.plan_only:
             parser.error("Specify exactly one of --catalog or --work-url.")
 
     try:
         if args.plan_only:
-            report = preview_translation_plan(
-                source_root=args.source_root,
-                catalog=args.catalog,
-                translation_root=args.translation_root,
-                manifest=args.manifest,
-                source_edition=args.source_edition,
-                ai_edition_root=args.ai_edition_root,
-                edition_manifest=args.edition_manifest,
+            report = (
+                preview_local_bundle_translation_plan(
+                    plan_path=args.local_bundle_plan,
+                    source_root=args.source_root,
+                    translation_root=args.translation_root,
+                )
+                if args.local_bundle_plan
+                else preview_translation_plan(
+                    source_root=args.source_root,
+                    catalog=args.catalog,
+                    translation_root=args.translation_root,
+                    manifest=args.manifest,
+                    source_edition=args.source_edition,
+                    ai_edition_root=args.ai_edition_root,
+                    edition_manifest=args.edition_manifest,
+                )
             )
             if args.plan_output:
                 report["filesystem_writes"] = 1
@@ -1603,12 +1885,14 @@ def main(argv: list[str] | None = None) -> int:
                 source_root=args.source_root,
                 catalog=args.catalog,
                 work_url=args.work_url,
+                local_bundle_plan_path=args.local_bundle_plan,
                 translation_root=args.translation_root,
                 config_file=args.config,
                 approval_receipt=args.approval_receipt,
                 review_path=args.review,
                 human_index_path=args.human_index,
                 run_id=args.run_id,
+                episode_ids=args.episode_ids,
                 discovered_catalog=args.discovered_catalog,
                 manifest=args.manifest,
                 source_edition=args.source_edition,

@@ -41,6 +41,13 @@ from source_ingestion import (
     materialize_episode_markdown,
 )
 from scripts.plan_knowledge_extraction import plan_full_book_extraction
+from local_bundle_translation_plan import build_local_bundle_translation_plan
+from translation_plan_approval import (
+    create_plan_review_template,
+    translation_plan_sha256,
+    verify_plan_review_template,
+    write_new_json,
+)
 
 
 class BookBundleTests(unittest.TestCase):
@@ -160,6 +167,87 @@ class BookBundleTests(unittest.TestCase):
         arguments.update(overrides)
         return export_book_bundles(**arguments)
 
+    def _export_local_v2(self):
+        source_input = self.root / "local-input"
+        source_root = self.root / "local-archive"
+        human_root = self.root / "local-human"
+        ai_root = self.root / "local-ai"
+        for path in (source_input, source_root, human_root, ai_root):
+            path.mkdir()
+
+        work_id = "local-synthetic-work"
+        work_metadata = {"title": "Local synthetic work"}
+        episodes = []
+        for episode_id, title, position, content in (
+            ("local-1", "Local episode one", 1, "Local first source.\n"),
+            ("local-2", "Local episode two", 2, "Local second source.\n"),
+        ):
+            relative_path = f"{episode_id}.md"
+            (source_input / relative_path).write_text(content, encoding="utf-8")
+            episodes.append(
+                LocalEpisodeFile(
+                    EpisodeMetadata(episode_id, title, position),
+                    relative_path,
+                )
+            )
+        collect_source(
+            LocalFileAdapter(source_input, episodes),
+            root=source_root,
+            work_id=work_id,
+            work_metadata=work_metadata,
+        )
+        catalog = {
+            "schema_version": 2,
+            "source_type": "local",
+            "work_id": work_id,
+            "work_metadata": work_metadata,
+            "episodes": [
+                {
+                    "episode_id": item.metadata.episode_id,
+                    "title": item.metadata.title,
+                    "position": item.metadata.position,
+                    "relative_path": item.relative_path,
+                }
+                for item in episodes
+            ],
+            "chapters": [
+                {
+                    "group_id": "local-chapter-1",
+                    "chapter_id": "local-chapter-1",
+                    "title": None,
+                    "level": 1,
+                    "position_start": 1,
+                    "position_end": 2,
+                    "episode_ids": ["local-1", "local-2"],
+                }
+            ],
+        }
+        (source_root / "catalog.json").write_text(
+            json.dumps(catalog, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        for item in episodes:
+            materialize_episode_markdown(
+                source_root,
+                work_id=work_id,
+                episode_id=item.metadata.episode_id,
+            )
+        prepare_source_editions(
+            source_root=str(source_root),
+            catalog_relative_path="catalog.json",
+            manifest_relative_path="source_manifest.json",
+            human_root=str(human_root),
+            ai_root=str(ai_root),
+        )
+        report = export_book_bundles(
+            source_root=str(source_root),
+            catalog_relative_path="catalog.json",
+            human_root=str(human_root),
+            ai_root=str(ai_root),
+            checkpoint_relative_path="source_checkpoint.json",
+        )
+        return report, source_root, human_root, ai_root
+
     def test_exports_complete_self_contained_bundles_and_manifest(self):
         report = self._export()
         bundle_set = json.loads(
@@ -208,6 +296,271 @@ class BookBundleTests(unittest.TestCase):
                 hashlib.sha256(path.read_bytes()).hexdigest(),
                 bundle_set["bundles"][edition]["sha256"],
             )
+
+    def test_local_v2_catalog_exports_and_loads_frozen_catalog_bundle(self):
+        report, source_root, human_root, ai_root = self._export_local_v2()
+        bundle_set = json.loads(
+            (source_root / report["bundle_set_relative_path"]).read_text(
+                encoding="utf-8"
+            )
+        )
+        raw_bundle = json.loads(
+            (
+                source_root
+                / bundle_set["bundles"]["raw"]["relative_path"]
+            ).read_text(encoding="utf-8")
+        )
+
+        verified = load_verified_ai_book_bundle(
+            source_root=str(source_root),
+            catalog_relative_path="catalog.json",
+            checkpoint_relative_path="source_checkpoint.json",
+            bundle_set_relative_path=report["bundle_set_relative_path"],
+            human_root=str(human_root),
+            ai_root=str(ai_root),
+        )
+
+        self.assertEqual(verified["status"], "verified")
+        self.assertEqual(verified["source_type"], "local")
+        self.assertEqual(verified["episode_count"], 2)
+        self.assertEqual(
+            bundle_set["completeness"]["status"],
+            "complete_for_frozen_local_catalog",
+        )
+        self.assertEqual(bundle_set["completeness"]["declared_episode_count"], 2)
+        self.assertNotIn(
+            "declared_public_episode_count",
+            bundle_set["completeness"],
+        )
+        self.assertIsNone(raw_bundle["source_url"])
+        self.assertEqual(raw_bundle["source_type"], "local")
+        self.assertTrue(
+            all(
+                episode["source_ref"].startswith("local:")
+                and episode["page_url"] is None
+                for episode in raw_bundle["episodes"]
+            )
+        )
+
+        expected_sources = [
+            {
+                "source_file": f"editions/ai/{episode['episode_id']}.md",
+                "source_version_id": episode["source_edition_version_id"],
+                "source_input_file": source_input_file,
+                "source_sha256": episode["source_edition_sha256"],
+            }
+            for source_input_file, episode in verified[
+                "episodes_by_source_input_file"
+            ].items()
+        ]
+        source_map = source_input_map_from_verified_ai_book_bundle(
+            verified,
+            expected_sources,
+        )
+        self.assertEqual(set(source_map), {item["source_file"] for item in expected_sources})
+
+        class CharacterTokenizer:
+            def encode(self, text):
+                return SimpleNamespace(ids=list(text))
+
+        with patch(
+            "scripts.plan_knowledge_extraction.load_tokenizer_json",
+            return_value=(CharacterTokenizer(), "a" * 64),
+        ):
+            plan = plan_full_book_extraction(
+                source_root=str(source_root),
+                catalog_relative_path="catalog.json",
+                checkpoint_relative_path="source_checkpoint.json",
+                bundle_set_relative_path=report["bundle_set_relative_path"],
+                human_root=str(human_root),
+                ai_root=str(ai_root),
+                tokenizer_json="synthetic-tokenizer.json",
+                model_id="synthetic-model-v1",
+                max_input_characters=10_000,
+                context_window_tokens=100_000,
+                max_output_tokens=1_000,
+                safety_margin_tokens=1_000,
+                message_overhead_tokens=100,
+                max_provider_calls=10,
+            )
+
+        self.assertEqual(plan["status"], "ready_for_extraction")
+        self.assertEqual(plan["episode_count"], 2)
+        self.assertEqual(plan["provider_calls_made"], 0)
+        self.assertEqual(plan["files_written"], 0)
+
+    def test_local_bundle_loader_rejects_changed_frozen_catalog(self):
+        report, source_root, human_root, ai_root = self._export_local_v2()
+        catalog_path = source_root / "catalog.json"
+        catalog_path.write_bytes(catalog_path.read_bytes() + b"\n")
+
+        with self.assertRaisesRegex(
+            ValueError,
+            "Current source provenance differs from the AI bundle",
+        ):
+            load_verified_ai_book_bundle(
+                source_root=str(source_root),
+                catalog_relative_path="catalog.json",
+                checkpoint_relative_path="source_checkpoint.json",
+                bundle_set_relative_path=report["bundle_set_relative_path"],
+                human_root=str(human_root),
+                ai_root=str(ai_root),
+            )
+
+    def test_local_bundle_loader_rejects_changed_source_body(self):
+        report, source_root, human_root, ai_root = self._export_local_v2()
+        verified = load_verified_ai_book_bundle(
+            source_root=str(source_root),
+            catalog_relative_path="catalog.json",
+            checkpoint_relative_path="source_checkpoint.json",
+            bundle_set_relative_path=report["bundle_set_relative_path"],
+            human_root=str(human_root),
+            ai_root=str(ai_root),
+        )
+        raw_source_version = verified["bundle"]["episodes"][0][
+            "raw_source_version_id"
+        ]
+        source_manifest = json.loads(
+            (source_root / "source_manifest.json").read_text(encoding="utf-8")
+        )
+        source_file = next(
+            artifact["relative_path"]
+            for artifact in source_manifest["artifacts"]
+            if artifact["version_id"] == raw_source_version
+        )
+        source_path = source_root / source_file
+        source_path.write_bytes(source_path.read_bytes() + b"changed")
+
+        with self.assertRaises(ValueError):
+            load_verified_ai_book_bundle(
+                source_root=str(source_root),
+                catalog_relative_path="catalog.json",
+                checkpoint_relative_path="source_checkpoint.json",
+                bundle_set_relative_path=report["bundle_set_relative_path"],
+                human_root=str(human_root),
+                ai_root=str(ai_root),
+            )
+
+    def test_local_bundle_loader_rejects_stale_derived_ai_edition(self):
+        report, source_root, human_root, ai_root = self._export_local_v2()
+        ai_index = json.loads(
+            (ai_root / "catalog.json").read_text(encoding="utf-8")
+        )
+        ai_edition_path = ai_root / ai_index["episodes"][0]["ai_relative_path"]
+        ai_edition_path.write_bytes(ai_edition_path.read_bytes() + b"stale")
+
+        with self.assertRaises(ValueError):
+            load_verified_ai_book_bundle(
+                source_root=str(source_root),
+                catalog_relative_path="catalog.json",
+                checkpoint_relative_path="source_checkpoint.json",
+                bundle_set_relative_path=report["bundle_set_relative_path"],
+                human_root=str(human_root),
+                ai_root=str(ai_root),
+            )
+
+    def test_local_bundle_loader_rejects_missing_catalog_episode(self):
+        report, source_root, human_root, ai_root = self._export_local_v2()
+        bundle_set_path = source_root / report["bundle_set_relative_path"]
+        bundle_set = json.loads(bundle_set_path.read_text(encoding="utf-8"))
+        ai_bundle_path = ai_root / bundle_set["bundles"]["ai"]["relative_path"]
+        ai_bundle = json.loads(ai_bundle_path.read_text(encoding="utf-8"))
+        ai_bundle["episodes"] = ai_bundle["episodes"][:-1]
+        ai_bundle_bytes = json.dumps(
+            ai_bundle,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        ai_bundle_path.write_bytes(ai_bundle_bytes)
+        bundle_set["bundles"]["ai"]["sha256"] = hashlib.sha256(
+            ai_bundle_bytes
+        ).hexdigest()
+        bundle_set_path.write_text(
+            json.dumps(bundle_set, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+        with self.assertRaisesRegex(ValueError, "complete catalog"):
+            load_verified_ai_book_bundle(
+                source_root=str(source_root),
+                catalog_relative_path="catalog.json",
+                checkpoint_relative_path="source_checkpoint.json",
+                bundle_set_relative_path=report["bundle_set_relative_path"],
+                human_root=str(human_root),
+                ai_root=str(ai_root),
+            )
+
+    def test_local_bundle_translation_plan_binds_verified_bundle_and_review(self):
+        report, source_root, human_root, ai_root = self._export_local_v2()
+        translation_root = self.root / "local-translations"
+        translation_root.mkdir()
+        plan = build_local_bundle_translation_plan(
+            source_root=str(source_root),
+            catalog="catalog.json",
+            checkpoint="source_checkpoint.json",
+            bundle_set=report["bundle_set_relative_path"],
+            human_root=str(human_root),
+            ai_root=str(ai_root),
+            translation_root=str(translation_root),
+        )
+
+        self.assertEqual(plan["status"], "ready_for_review")
+        self.assertEqual(plan["verified_source_count"], 2)
+        self.assertEqual(plan["provider_calls"], 0)
+        self.assertFalse(plan["source_text_included"])
+        self.assertEqual(
+            plan["verified_book_bundle"]["bundle_set_sha256"],
+            report["bundle_set_sha256"],
+        )
+        self.assertNotIn("Local first source.", json.dumps(plan))
+
+        human_index = human_root / "SOURCE_MAP.json"
+        review_path = self.root / "plan-review.json"
+        review = create_plan_review_template(plan, human_index)
+        write_new_json(review_path, review)
+        verified_review, _ = verify_plan_review_template(
+            review_path,
+            plan,
+            human_index,
+            require_complete=False,
+        )
+        self.assertEqual(verified_review["review_scope"], "full_content_review")
+        self.assertTrue(
+            all(
+                episode["ai_edition_decision"] == "pending"
+                and episode["human_edition_decision"] == "pending"
+                for episode in verified_review["episodes"]
+            )
+        )
+
+        changed_identity = dict(plan["verified_book_bundle"])
+        changed_identity["bundle_set_sha256"] = "0" * 64
+        changed_plan = dict(plan, verified_book_bundle=changed_identity)
+        self.assertNotEqual(
+            plan["plan_sha256"],
+            translation_plan_sha256(changed_plan),
+        )
+
+    def test_local_bundle_translation_review_rejects_stale_bundle(self):
+        report, source_root, human_root, ai_root = self._export_local_v2()
+        translation_root = self.root / "local-translations"
+        translation_root.mkdir()
+        plan = build_local_bundle_translation_plan(
+            source_root=str(source_root),
+            catalog="catalog.json",
+            checkpoint="source_checkpoint.json",
+            bundle_set=report["bundle_set_relative_path"],
+            human_root=str(human_root),
+            ai_root=str(ai_root),
+            translation_root=str(translation_root),
+        )
+        human_index = human_root / "SOURCE_MAP.json"
+        bundle_set_path = source_root / report["bundle_set_relative_path"]
+        bundle_set_path.write_bytes(bundle_set_path.read_bytes() + b"\n")
+
+        with self.assertRaisesRegex(ValueError, "bundle changed"):
+            create_plan_review_template(plan, human_index)
 
     def test_knowledge_extraction_plan_uses_verified_current_bundle(self):
         report = self._export()
@@ -901,7 +1254,7 @@ class BookBundleTests(unittest.TestCase):
         self.assertEqual(verified["episode_count"], 2)
 
     def test_catalog_change_after_parse_is_detected(self):
-        original_loader = book_bundles._load_catalog_snapshot
+        original_loader = book_bundles.load_source_catalog_snapshot
         changed = [False]
 
         def load_then_change(source_root, relative_path, **kwargs):
@@ -914,7 +1267,7 @@ class BookBundleTests(unittest.TestCase):
             return snapshot
 
         with patch(
-            "book_bundles._load_catalog_snapshot",
+            "book_bundles.load_source_catalog_snapshot",
             side_effect=load_then_change,
         ):
             with self.assertRaisesRegex(

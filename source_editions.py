@@ -9,7 +9,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from scripts.ingest_kakuyomu_pages import _load_catalog_snapshot
+from source_catalog import load_source_catalog_snapshot
 from source_ingestion import (
     DEFAULT_MAX_EPISODE_BYTES,
     _load_episode_metadata,
@@ -504,7 +504,7 @@ def verify_ai_edition_index(
     ):
         raise ValueError("AI edition index has invalid catalog provenance.")
     catalog_relative_path = catalog_record["relative_path"]
-    catalog = _load_catalog_snapshot(
+    catalog = load_source_catalog_snapshot(
         str(source_path),
         catalog_relative_path,
     )
@@ -515,6 +515,7 @@ def verify_ai_edition_index(
             "sha256": catalog["sha256"],
         }
         or index["work_id"] != catalog["work_id"]
+        or index.get("source_type", "kakuyomu") != catalog["source_type"]
     ):
         raise StaleAIEditionCatalogError(
             "AI edition index is stale for the current catalog."
@@ -720,7 +721,7 @@ def validate_source_editions(
         human_index_relative_path,
         edition="human_reading",
     )
-    catalog = _load_catalog_snapshot(
+    catalog = load_source_catalog_snapshot(
         str(source_path),
         catalog_relative_path,
     )
@@ -731,6 +732,7 @@ def validate_source_editions(
     }
     if (
         ai_index.get("work_id") != catalog["work_id"]
+        or ai_index.get("source_type", "kakuyomu") != catalog["source_type"]
         or ai_index.get("catalog") != expected_catalog_record
     ):
         raise ValueError("AI edition index is stale for the current catalog.")
@@ -746,6 +748,7 @@ def validate_source_editions(
 
     shared_fields = (
         "schema_version",
+        "source_type",
         "work_id",
         "source_manifest",
         "edition_manifest",
@@ -1288,7 +1291,7 @@ def prepare_source_editions(
         human_root,
         ai_root,
     )
-    catalog = _load_catalog_snapshot(
+    catalog = load_source_catalog_snapshot(
         str(source_path),
         catalog_relative_path,
     )
@@ -1502,6 +1505,11 @@ def prepare_source_editions(
 
     common_metadata = {
         "schema_version": 2,
+        **(
+            {"source_type": catalog["source_type"]}
+            if catalog["source_type"] == "local"
+            else {}
+        ),
         "work_id": catalog["work_id"],
         "source_manifest": {
             "relative_path": manifest_relative_path,

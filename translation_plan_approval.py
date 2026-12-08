@@ -41,6 +41,19 @@ _EPISODE_FIELDS = (
     "translation_file",
     "tm_key",
 )
+_VERIFIED_BOOK_BUNDLE_FIELDS = frozenset(
+    {
+        "source_type",
+        "source_snapshot_id",
+        "bundle_set_relative_path",
+        "bundle_set_sha256",
+        "ai_bundle_relative_path",
+        "ai_bundle_sha256",
+        "checkpoint_relative_path",
+        "human_root",
+        "ai_root",
+    }
+)
 _RECEIPT_FIELDS = frozenset(
     {
         "schema_version",
@@ -193,6 +206,25 @@ def _validate_plan_shape(plan: dict) -> list[dict]:
             _require_text(source_edition[field], field, maximum=4096)
         for field in ("index_sha256", "manifest_sha256"):
             _require_sha256(source_edition[field], field)
+    if "verified_book_bundle" in plan:
+        bundle = plan["verified_book_bundle"]
+        if (
+            not isinstance(bundle, dict)
+            or set(bundle) != _VERIFIED_BOOK_BUNDLE_FIELDS
+            or bundle.get("source_type") != "local"
+        ):
+            raise ValueError("Translation plan verified book bundle is invalid.")
+        for field in (
+            "source_snapshot_id",
+            "bundle_set_relative_path",
+            "ai_bundle_relative_path",
+            "checkpoint_relative_path",
+            "human_root",
+            "ai_root",
+        ):
+            _require_text(bundle[field], field, maximum=4096)
+        for field in ("bundle_set_sha256", "ai_bundle_sha256"):
+            _require_sha256(bundle[field], field)
 
     episode_count = plan["episode_count"]
     episodes = plan.get("episodes")
@@ -242,6 +274,8 @@ def translation_plan_sha256(plan: dict) -> str:
     identity = {field: plan[field] for field in _PLAN_FIELDS}
     if "source_edition" in plan:
         identity["source_edition"] = plan["source_edition"]
+    if "verified_book_bundle" in plan:
+        identity["verified_book_bundle"] = plan["verified_book_bundle"]
     identity["episodes"] = [
         {field: episode[field] for field in _EPISODE_FIELDS}
         for episode in episodes
@@ -364,6 +398,38 @@ def _verify_human_edition_lineage(
         )
     if ai_result["index_sha256"] != source_edition["index_sha256"]:
         raise ValueError("AI edition index changed after translation planning.")
+    bundle_identity = plan.get("verified_book_bundle")
+    if bundle_identity is not None:
+        from book_bundles import load_verified_ai_book_bundle
+
+        verified_bundle = load_verified_ai_book_bundle(
+            source_root=plan["source_root"],
+            catalog_relative_path=plan["catalog"],
+            checkpoint_relative_path=bundle_identity[
+                "checkpoint_relative_path"
+            ],
+            bundle_set_relative_path=bundle_identity[
+                "bundle_set_relative_path"
+            ],
+            human_root=bundle_identity["human_root"],
+            ai_root=bundle_identity["ai_root"],
+            manifest_relative_path=plan["manifest"],
+            edition_manifest_relative_path=source_edition["manifest"],
+        )
+        if (
+            verified_bundle.get("source_type") != "local"
+            or verified_bundle.get("source_snapshot_id")
+            != bundle_identity["source_snapshot_id"]
+            or verified_bundle.get("bundle_set_sha256")
+            != bundle_identity["bundle_set_sha256"]
+            or verified_bundle.get("ai_bundle_relative_path")
+            != bundle_identity["ai_bundle_relative_path"]
+            or verified_bundle.get("ai_bundle_sha256")
+            != bundle_identity["ai_bundle_sha256"]
+        ):
+            raise ValueError(
+                "Verified local book bundle changed after translation planning."
+            )
     ai_index = ai_result["index"]
     if (
         ai_index.get("work_id") != plan["work_id"]

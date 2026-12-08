@@ -1,5 +1,21 @@
 # 轻小说翻译系统评测方案
 
+## 2026-12-08 原创短篇试点准备
+
+- `部分实现` 已在本机忽略目录 `projects/synthetic-lantern/` 准备原创两章四话日文测试材料及独立的 `ReviewerOnly/` 参考；这些文件不随仓库提交，其他工作区不保证存在。篇幅、草稿摘要、归档结果和限制见该目录的 `README.md`。
+- `已验证` 本地来源采集和逐话 Markdown 物化完成 4/4，v2 manifest 的 12 个文件通过摘要核验。对原文的 ruby、旁点分别检查了独立文本转换；这不是完整双版本导出。
+- `已验证` 本轮相关来源、清洗、页面解析及评审材料 fixture 的 80 项单元测试通过；既有 loopback mock E2E 7 项通过。测试使用既有合成输入，不证明本作品的完整链路或真实 Provider 已通过。
+- `部分实现` 本地来源目录与正式双版本/全书 bundle 依赖的 Kakuyomu 分组及作品元数据契约不一致；尚未为本地原创作品实现来源兼容。不得为绕过校验伪造平台身份；正式知识抽取、审核、翻译和 EPUB 试点仍未运行。
+- `未验证` 独立日中评审、材料与答案冻结、真实模型配置/费用和真实译文质量。本轮未发送 Provider 请求。现有评审者校准包仍仅用于练习，不是本试点的生成译文。
+
+### 本轮试点选择与执行条件
+
+`计划` 本轮选择一部 AI 生成的原创日语短篇，不新增公开作品。以整部四话建立经审核的全书知识；正式流程接通后先翻译、审核首话，再翻译第二话并观察已审核知识和可用 TM 的作用，复盘后决定余下两话。公开平台采集另用现有 mock 验证，不把本地来源结果表述为实时平台验收。隔离副本可注入错误验证漏译、有限返工、审批失效及恢复，不污染正式成果；已通过审核的话目再检查发布产物和 EPUB candidate。
+
+用户已指定使用现有 API 池，暂不设金额预算上限。用户提供的 2026-12-08 本地诊断显示 JYQF `gemini-3.6-flash` 承担生成/知识职责，JOJO `gpt-6.1-terra` 承担知识审核和终审；这是配置声明，不是远端可用性、身份或质量证明。Gemini tokenizer 为近似匹配；JOJO 来源声明日期 2026-12-12 晚于本次日期。实际调用前须按[接入方案](local-source-bundle-plan.md#试点操作边界与待确认)核实 tokenizer、来源日期、路由、grant、费用和工作流预检。现有调用次数和审核门禁继续生效；入口强制估算上限时不能以虚构价格绕过。
+
+先由独立日中评审检查原文自然度和 `ReviewerOnly/` 事实清单，再冻结原文、目录和参考答案的版本与摘要。清单不进入知识或翻译请求。真实运行分别记录请求、usage、已知费用、失败及人工耗时；超时且结果未知先对账。质量评审单列严重忠实错误、漏译和无依据增译，不以流畅度抵消；缺少独立评审时只报告探索性结果。本段为本次单配置试点决策；下方 2026-11-28 的双模型比较保留为历史和另行立项方案，不是本轮前置条件。
+
 ## 状态、范围与证据
 
 - `计划` 本文规定日译中轻小说的测试材料、评测方法、资源与实施顺序；不代表已运行真实模型、作品已获所有用途授权，或系统已经达到专业水平。
@@ -7,7 +23,7 @@
 - `已实现` 项目名模式使用 `SourceArchive/` 和 `RAWs_AI/` 的版本绑定输入，并要求 reviewed 全书概要、术语和章节知识；兼容 JSON 路径的约束不同。代码入口见 [pipeline.py](../pipeline.py)，流程与当前限制见[翻译流程](translation-workflow.md)和[知识库治理](knowledge-governance.md)。完整工作流有候选、审核、有限返工与发布路径；其本地结构保证不能证明译文正确。
 - `已实现` [Embedding 排名评测器](../scripts/evaluate_tm_embeddings.py)和[Decision 排名评测器](../scripts/evaluate_tm_decision.py)处理匿名标签、排名及可选章节分组统计；它们测的是特定 TM 检索/重排任务，不是完整小说质量评测。金标、候选池、计时和留出集的限制分别见[Embedding 评测](embedding-ranking-evaluation.md)与[Decision 评测](decision-ranking-evaluation.md)。
 - `部分实现` 本机是 Python CLI/TUI；依赖与 CI 分别见 [requirements.txt](../requirements.txt)和[测试工作流](../.github/workflows/tests.yml)。Windows/Ubuntu Python 3.14 的历史本地或 CI/mock 记录不能证明真实 Provider、当前账号、网络、模型、价格或完整部署可用；具体历史结果见[开发与验证](development.md)。
-- `已实现/验证` E1 合成双故事校准材料与 development 导出、E1 分析器、E2 Gemini Decision/Embedding 联合消融器及 split/freeze/held-out CLI/TUI 均已有本地实现和合成验证。当前整仓单测 1,717 项运行、9 项 Windows 能力跳过，其余通过；loopback mock E2E 7 项通过，详见[当前工作树复验](history/2026-12-07-pre-refactor/development.md#2026-11-30-当前工作树整仓复验)。
+- `已实现` E1 合成双故事校准材料与 development 导出、E1 分析器、E2 Gemini Decision/Embedding 联合消融器及 split/freeze/held-out CLI/TUI 均已有本地实现和合成验证。2026-11-30 的历史记录为整仓单测 1,717 项运行、9 项 Windows 能力跳过，其余通过；loopback mock E2E 7 项通过，详见[当时的工作树复验](history/2026-12-07-pre-refactor/development.md#2026-11-30-当前工作树整仓复验)；不代表本轮重跑。
 - `未验证` 尚无独立评审者完成的盲评表、仲裁结果或冻结阈值；没有真实 Gemini 质量结果、完整轻小说评测集或专业译者对照。工具、合成测试和 loopback 均不替代这些证据。
 
 本文是端到端评测方案；具体来源采集、[知识治理](knowledge-governance.md)、[翻译工作流](translation-workflow.md)和两个 TM 专题仍分别维护其实现契约。整体实施顺序仍以[路线图](roadmap.md)为准。

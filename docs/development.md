@@ -46,7 +46,7 @@ git diff --check
 
 `tests/test_e2e.py` 需要 runner 创建本机 mock server；不要直接把该模块当作自包含测试。测试日志中的负向响应和故障注入不代表测试失败，最终以 unittest 汇总及进程退出码为准。
 
-## 本轮验证
+## 2026-12-07 自检验证
 
 - `依赖` 当前 Windows 环境 `pip check` 通过。已检查版本：`aiohttp 3.14.5`、`google-genai 3.7.0`、`numpy 2.5.5`、`openai 3.50.0`、`tokenizers 0.23.3`、`prompt_toolkit 3.0.53`、`hf-xet 1.8.0`。
 - `平台` `keyring` 按 `sys_platform == "linux"` 条件安装，本次 Windows 环境未安装；Linux 条件依赖未在本机核验。
@@ -59,9 +59,69 @@ git diff --check
 - `文档` 初始自检记录的 Markdown 本地链接检查覆盖 482 个文件、1,426 个链接。PR review 跟进另检查 Git 已跟踪的 114 个 Markdown 文件、1,425 个本地链接，0 个失效目标；未扫描项目作品数据目录。
 - 发现、修复和验证边界汇总于[2026-12-07 项目自检](audits/2026-12-07-project-self-check.md)。
 
+## 2026-12-08 本地来源适配验证
+
+- `定向测试` `.venv\Scripts\python.exe -m unittest tests.test_source_catalog tests.test_local_source_ingestion_cli tests.test_source_editions tests.test_book_bundles -v`：最终 64 项通过。新增 local frozen-catalog 变更拒绝回归在完整单测之后单独加入并通过。
+- `本地导入` `scripts\ingest_local_sources.py` 从显式 local v2 catalog 导入 4/4 话目；新归档保留原始 catalog 字节及 SHA-256。旧 catalog 和 `SourceArchive-v2` 未覆盖。
+- `双版本` 使用现有 `scripts\materialize_source_markdown.py` 物化 4 个 `normalized_source`；`scripts\export_source_editions.py` 生成 2 章/4 话 AI、人读版本；`scripts\validate_source_editions.py` 返回 `verified`。
+- `Bundle` `scripts\export_book_bundles.py` 返回 `complete`；直接调用 `load_verified_ai_book_bundle` 返回 `verified`、`source_type=local`、4 话。
+- `来源摘要` `scripts\validate_source_manifest.py --root projects\synthetic-lantern\SourceArchive-v3 --manifest source_manifest.json`：13/13 文件摘要通过。样本及派生产物在 Git 忽略区。
+- `边界` 上述只证明本地契约、文件摘要和 verified loader；未调用 Provider，未运行真实翻译、人工双语验收或发布流程。
+- `完整单元测试` `scripts\run_unit_tests.py`：运行时收集 1,822 项，11 项跳过；1,809 项通过，2 项在 Windows Credential Manager 合成凭据往返测试中因写入错误码 1312 报错。该次运行早于上条新增的 1 个 local stale 回归；未读取或修改凭据配置。
+- `E2E` `tests\run_tests.py`：7 项 loopback mock 测试通过，退出码 0，用时 245.860 秒。负向用例会打印被测流水线的失败堆栈；runner 最终断言通过。
+- `E2E 范围` `tests.test_e2e.E2ETestSuite.test_local_source_archive_flows_through_versioned_mock_translation` 覆盖 local v1 导入、normalized 物化和手工 `CHAPTER_MAP` 的 mock 翻译；不覆盖本轮新增的 local v2 bundle-backed plan/approval 入口。
+- `静态检查` 本轮变更的 Python 源码和测试 `py_compile` 通过；`git diff --check` 通过；8 个更新的 Markdown 文件中 71 个本地链接目标均存在。
+- `依赖` `.venv\Scripts\python.exe -m pip check`：No broken requirements found.
+
+## 2026-12-09 local bundle 翻译计划入口
+
+- `实现` `local_bundle_translation_plan.py` 从 verified local bundle 派生章节映射并绑定 bundle 身份；`translator_cli.py` 暴露 `local-bundle-translation-plan` plan-only 入口。现有 review/approval 在创建或验证时复核 bundle 与 edition lineage。
+- `定向测试` `.venv\Scripts\python.exe -m unittest tests.test_book_bundles tests.test_translation_plan_approval tests.test_translator_cli`：202 项通过，1 项因 Windows 无法创建符号链接而跳过。
+- `local v2 负向回归` 覆盖当前 manifest 绑定的 raw source 正文改变、AI bundle 缺少 catalog episode、AI 派生 edition 文件过期；三项均确认 loader 拒绝。另有 stale plan/review 和 CLI 入口测试通过。
+- `E2E` `.venv\Scripts\python.exe tests\run_tests.py tests.test_e2e.E2ETestSuite.test_local_v2_verified_bundle_plan_approval_flows_through_mock_translation`：1 项通过，4 次 HTTP 请求均发往本机 loopback mock，退出码 0。此结果不代表真实模型或交互 `translation-run` 已验证。
+- `2026-12-09 CLI 执行接线` `local-bundle-translation-run` 接收计划路径；当会话上下文指向 bundle-backed 计划时，`translation-run` 也转入该执行器。CLI 先运行 local `--plan-only` freshness 检查、验证完整 review 和审批回执、展示外发范围并要求单独输入 `yes`，之后才加载保存的 profile 和启动 Provider runner。runner 执行时再次核验 catalog、verified bundle 摘要、重建计划摘要及既有知识/run/freshness 门禁。
+- `CLI 定向回归` 已批准计划预检、stale plan 拒绝、取消确认不加载 profile/不启动 Provider、菜单分发共 4 项通过。调用使用 mock process runner；未验证 Windows 完整 TTY 操作。
+- `兼容与执行回归` `.venv\Scripts\python.exe -m unittest tests.test_book_bundles tests.test_translation_plan_approval tests.test_translator_cli tests.test_kakuyomu_workflow`：223 项通过、1 项因 Windows 符号链接权限跳过。覆盖 local bundle episode scope、scope-bound resume 及 Kakuyomu workflow。
+- `静态与文档检查` local runner/CLI/计划模块及相关测试 `py_compile` 通过，`git diff --check` 通过；本轮更新的 6 个 Markdown 文件中本地链接目标 0 个失效。
+- `初版 E2E` runner 使用合成 pipeline，直接调用 `TranslationPipeline` 的 loopback 翻译另行验证。当前回归已把两段接通，见[选话执行续验](#2026-12-09-local-bundle-选话执行续验)。
+- `Windows TTY smoke` `.venv\Scripts\python.exe run_translator.py --line-mode`：交互菜单进入 local bundle 执行入口，对 4 话计划选择 `ep01,ep02`，临时 synthetic review/receipt/config 通过本地预检，摘要显示 2/4 话；输入 `no` 后 CLI 明确报告取消且 Provider 未被调用，返回菜单并退出。此项验证范围选择、提示顺序、TTY 输入和取消门禁；临时 review 的 synthetic pass 值不代表实际内容审核或有效审批。
+- `当前缺口` 确认后 TTY 执行、真实 Provider 和真实译文待验证。L2 人工日中及 ruby、旁点、标题、换行和目标阅读器呈现仍须抽查。
+- `TTY harness 边界` 仓库现有 `tests/run_windows_temporary_api_translation_tui_smoke.py` 仍只驱动通用 `/translation-run`，不覆盖 local bundle prompts。本次以行模式交互终端手工完成了 local 专用提示路径；所用计划位于忽略区，config 为空、review/receipt 是临时 synthetic fixture，且在 Provider 确认处取消。没有新增自动化 TTY harness。
+- `试点前置` 当前忽略区 `synthetic-lantern/Knowledge/` 不存在；runner 要求与完整 bundle 绑定的已审核全书 summary，并启用 reviewed chapter knowledge/glossary 门禁。缺失时返回 `full_book_knowledge_required`；mock E2E 有拒绝回归。当前 profile 只完成了本地非秘密诊断，provider/tokenizer/授权/价格仍未验证。
+- `当前 bundle 校验` `.venv\Scripts\python.exe scripts\validate_source_editions.py --source-root projects\synthetic-lantern\SourceArchive-v3 --catalog catalog.json --human-root projects\synthetic-lantern\HumanEdition-v3 --ai-root projects\synthetic-lantern\RAWs_AI-v3`：`verified`，4 话；catalog、human index、AI index 摘要见[AI 辅助审阅记录](local-source-bundle-plan.md#2026-12-09-ai-辅助材料审阅)。
+- `材料与配置审阅` AI 本地阅读四话原文和双版本产物，并查看 reviewer-only 指南；因审阅者接触参考答案，此项是探索性检查而非盲审。结构与格式观察及待人工核对点见[local bundle 方案](local-source-bundle-plan.md#2026-12-09-ai-辅助材料审阅)。本地 API pool diagnostics 只读非秘密 route/capability/tokenizer 元数据，无网络请求；不能验证凭据、接收方、授权效力、模型身份、连通性、配额或价格。JOJO profile 来源日期 2026-12-12 晚于本记录日期，需配置所有者核实。未调用 Provider。
+- `用户决定` 金额预算上限暂不设置；此前两次 JYQF 调用对账不属于当前任务。其他按次/token、安全、来源和 review 门禁不因此改变。
+- `2026-12-09 离线知识预算预检` 本地只读计划经显式 approximate tokenizer opt-in 后完成：verified bundle 4 话/169 段，输入 7,175 字符、29,895 estimated tokens、1 个 extraction batch、最低 1 次 Provider call；返回 `provider_calls_made=0`、`files_written=0`、`source_text_included=false`。未提供价格，费用估值为 null/未知。预检输入与限制见[local bundle 方案](local-source-bundle-plan.md#试点操作边界与待确认)；不代表服务端 token 计数、上下文能力、实际价格、授权或抽取质量。
+
 ## 配置与数据
 
 - API profile、授权和 route 设置见[模型与 API 配置](model-provider-configuration-plan.md)及 `.env.example`。
 - Provider 请求需要明确的数据类别授权；测试里的随机 key 仅用于本机 mock。
 - 作品数据位于本地项目目录。改变来源、episode 或 review artifact 前先核对哈希与 lineage，避免用旧回执覆盖新数据。
 - 历史验证记录保存在[历史文档区](history/README.md)，其依赖版本和测试数量只代表各自记录日期。
+
+## 2026-12-09 全量回归续验
+
+- `单元测试（首次运行）` `.venv\Scripts\python.exe scripts\run_unit_tests.py`：1,834 项运行，1,821 项通过、11 项跳过、2 项 Windows Credential Manager 合成凭据写入/往返用例因错误码 1312 报错，退出码 1。
+- `凭据定向复核` 经批准在沙箱外重跑上述两个合成凭据用例：2 项通过。随后在同一受控沙箱外环境完整重跑 `.venv\Scripts\python.exe scripts\run_unit_tests.py`：1,834 项运行，1,823 项通过、11 项跳过、0 失败，耗时 206.298 秒，退出码 0。对比支持首轮 1312 由受限执行会话导致、不是本轮可复现的存取缺陷；未读取真实凭据，测试只写入并清理随机合成项。
+- `E2E` `.venv\Scripts\python.exe tests\run_tests.py`：8 项 loopback mock 测试通过，248.932 秒，退出码 0。runner 创建本机 mock server；负向故障注入会打印被测子进程失败输出，最终 unittest 汇总为 `OK`。
+- `静态检查` `.venv\Scripts\python.exe -m pip check` 返回 `No broken requirements found.`；`run_translator.py --help` 正常；local bundle 源码及对应测试文件经 `py_compile` 通过。最终差异涉及的 17 份 Markdown 共检查 209 个本地文件链接目标，0 个失效；`git diff --check` 通过。
+- `边界` 本次没有调用真实 Provider，也没有验证真实 API 凭据、模型服务或译文质量。此前 local v2 专项 E2E 仍作为单独证据记录。
+
+## 2026-12-09 local bundle 选话执行续验
+
+- 在 `tests.test_pipeline_contracts.TestProviderRouting.test_project_pipeline_binds_reviewed_summary_to_full_map_for_selected_chapter` 中复现全书摘要复验只收到选中话目的问题。修正 `TranslationPipeline` 后重跑同一用例通过。它以完整 verified source map 核验全书摘要，并核对本次选择与对应来源的文件、版本和派生版摘要。
+- `.venv\Scripts\python.exe tests\run_tests.py tests.test_e2e.E2ETestSuite.test_local_v2_verified_bundle_plan_approval_flows_through_mock_translation` 通过。两话合成计划在缺摘要时被拒绝。提供绑定 bundle 的合成知识后，runner 调用真实流水线，四次请求均由本机 mock 响应，仅所选一话写入草稿和 TM。恢复命中同一份 run manifest，未重新调用流水线。
+- `.venv\Scripts\python.exe -m pip check`、`run_translator.py --help` 及 `-m py_compile pipeline.py tests/test_pipeline_contracts.py tests/test_e2e.py` 通过。按本页前述 `validate_source_editions.py` 命令复验试点双版本为 `verified`、4 话，三份索引摘要与先前记录一致。已核实试点计划存在，`Knowledge/` 不存在。
+- `scripts/run_kakuyomu_workflow.py --local-bundle-plan <当前试点计划> --plan-only` 配合计划中记录的两端根路径重建同一份计划。四话均纳入预检，状态为 `ready_for_review`，计划 SHA-256 与保存值一致。
+- `.venv\Scripts\python.exe scripts\run_unit_tests.py` 运行 1,834 项，1,823 通过、11 跳过、0 失败，耗时 233.248 秒。`.venv\Scripts\python.exe tests\run_tests.py` 的 8 项 loopback E2E 全部通过，耗时 288.326 秒。两项命令均以退出码 0 结束。确认后 TTY 实测、真实 Provider 请求和独立质量验收仍待进行。
+
+## 2026-12-09 项目自检续验
+
+- `缺失计划回归` `.venv\Scripts\python.exe -m unittest tests.test_translator_cli.TranslatorCliTests.test_translation_execution_refuses_missing_saved_plan_without_fallback -v`：1 项通过。会话已绑定的计划文件缺失时，CLI 明确拒绝且不调用通用 runner 或 local executor。
+- `全量单测` `.venv\Scripts\python.exe scripts\run_unit_tests.py`：复跑收集 1,835 项，1,824 项通过、11 项跳过、0 失败，211.856 秒，退出码 0。首轮整套执行遇到 Gemini Decision loopback 用例的连接重置；该用例单独复跑通过，随后全套复跑通过。首轮瞬时错误未能复现，不能据此断言根因。
+- `loopback E2E` `.venv\Scripts\python.exe tests\run_tests.py`：8 项通过，241.481 秒，退出码 0。使用仓库 runner 启动的本机 mock server；未调用真实 Provider。
+- `依赖` `.venv\Scripts\python.exe -m pip check` 返回 `No broken requirements found.`。通过 `uvx --from pip-audit pip-audit --path .venv\Lib\site-packages` 扫描当前环境，结果 `No known vulnerabilities found`。该工具运行于临时 `uvx` 环境，不修改项目依赖。
+- `版本维护` 经 Clash 代理访问 PyPI 后，索引报告 `google-genai` 3.7.0 可更新至 3.8.0、`openai` 3.50.0 可更新至 3.66.0；当前 `requirements.txt` 未锁定全部直接依赖。未升级这些 SDK：本轮没有发现已知漏洞或兼容故障，更新后 Provider 运行仍需独立兼容验证。
+- `静态与文档` `run_translator.py --help`、所有变更 Python 文件 `py_compile`、`git diff --check` 均通过；18 份变更 Markdown 检查 227 个相对目标，0 个缺失。`.ai/PLAN.md` 的任务状态词已统一为项目允许的标签。
+- `边界` 本轮未读取作品正文、译文、profile 或凭据；未调用 Provider、执行发布或部署。全量测试通过不等于真实作品语义、安全门禁或生产部署通过，详见[2026-12-09 项目自检](audits/2026-12-09-project-self-check.md)。
