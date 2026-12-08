@@ -125,3 +125,11 @@ git diff --check
 - `版本维护` 经 Clash 代理访问 PyPI 后，索引报告 `google-genai` 3.7.0 可更新至 3.8.0、`openai` 3.50.0 可更新至 3.66.0；当前 `requirements.txt` 未锁定全部直接依赖。未升级这些 SDK：本轮没有发现已知漏洞或兼容故障，更新后 Provider 运行仍需独立兼容验证。
 - `静态与文档` `run_translator.py --help`、所有变更 Python 文件 `py_compile`、`git diff --check` 均通过；18 份变更 Markdown 检查 227 个相对目标，0 个缺失。`.ai/PLAN.md` 的任务状态词已统一为项目允许的标签。
 - `边界` 本轮未读取作品正文、译文、profile 或凭据；未调用 Provider、执行发布或部署。全量测试通过不等于真实作品语义、安全门禁或生产部署通过，详见[2026-12-09 项目自检](audits/2026-12-09-project-self-check.md)。
+
+## 2026-12-09 local bundle 来源回归复验
+
+- `定向测试` `.venv\Scripts\python.exe -m unittest tests.test_source_catalog tests.test_local_source_ingestion_cli tests.test_source_editions tests.test_book_bundles -v`：69 项通过，40.778 秒，退出码 0。覆盖 local v2 catalog、来源正文变更、缺失 catalog episode、过期 AI 派生产物、解析后 catalog 变化、来源历史 freshness、manifest 篡改及 stale bundle review 拒绝。
+- `bundle 集成用例` 知识抽取/审核/发布路径用例使用 `AsyncMock` 客户端、synthetic route 与 `provider.invalid` 地址；API key 读取和外部 client 构造均被替换，本次没有真实 Provider 请求。
+- `当前双版本校验` `.venv\Scripts\python.exe scripts\validate_source_editions.py --source-root projects\synthetic-lantern\SourceArchive-v3 --catalog catalog.json --human-root projects\synthetic-lantern\HumanEdition-v3 --ai-root projects\synthetic-lantern\RAWs_AI-v3`：`verified`，4 话；catalog、human index、AI index 摘要与[本地来源方案记录](local-source-bundle-plan.md#2026-12-09-ai-辅助材料审阅)一致。
+- `当前来源 manifest` `.venv\Scripts\python.exe scripts\validate_source_manifest.py --root projects\synthetic-lantern\SourceArchive-v3 --manifest source_manifest.json`：13/13 文件摘要通过。
+- `边界` 这些测试和验证确认来源/派生产物身份及拒绝回归；不验证日语自然度、中文译文质量、目标阅读器呈现、内容安全许可或真实 Provider 能力。独立日中人工验收仍待完成。
