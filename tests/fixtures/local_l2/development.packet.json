@@ -1,0 +1,37 @@
+{
+  "schema": "translatorai.synthetic-api-l2-packet.v1",
+  "packet_id": "local-l2-development-2026-12-09",
+  "split": "development",
+  "cases": [
+  {
+    "id": "l2-dev-01",
+    "source": {"title": "開館のお知らせ", "paragraphs": ["図書館は午前九時に開きます。"]},
+    "candidate": {"title": "开馆通知", "paragraphs": ["图书馆上午九点开门。"]}
+  },
+  {
+    "id": "l2-dev-02",
+    "source": {"title": "展示室", "paragraphs": ["展示室では写真を撮ってはいけません。"]},
+    "candidate": {"title": "展厅", "paragraphs": ["展厅内可以拍照。"]}
+  },
+  {
+    "id": "l2-dev-03",
+    "source": {"title": "切符売り場", "paragraphs": ["改札の前で切符を買ってください。窓口では現金しか使えません。"]},
+    "candidate": {"title": "售票处", "paragraphs": ["请在检票口前买票。"]}
+  },
+  {
+    "id": "l2-dev-04",
+    "source": {"title": "休館のお知らせ", "paragraphs": ["美術館は木曜日だけ休みです。"]},
+    "candidate": {"title": "开馆通知", "paragraphs": ["美术馆仅周四闭馆。"]}
+  },
+  {
+    "id": "l2-dev-05",
+    "source": {"title": "朝の支度", "paragraphs": ["窓を開けた。", "机の上に本を置いた。"]},
+    "candidate": {"title": "晨间准备", "paragraphs": ["我打开了窗户。我把书放在桌上。"]}
+  },
+  {
+    "id": "l2-dev-06",
+    "source": {"title": "港の掲示板", "paragraphs": ["港には<ruby>潮見<rt>しおみ</rt></ruby>という人がいる。"]},
+    "candidate": {"title": "港口告示牌", "paragraphs": ["港口有个叫潮见的人。"]}
+  }
+  ]
+}

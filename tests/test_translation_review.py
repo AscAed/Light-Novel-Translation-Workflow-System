@@ -3402,6 +3402,9 @@ class TranslationReviewTests(unittest.TestCase):
             kwargs["stdout"] = subprocess.PIPE
             kwargs["stderr"] = subprocess.PIPE
             kwargs["text"] = True
+            child_env = os.environ.copy()
+            child_env["TRANSLATORAI_TEST_ALLOW_SYNTHETIC_CONTENT"] = "1"
+            kwargs["env"] = child_env
             return subprocess.run(argv, **kwargs)
 
         def dispatch(command, answers):

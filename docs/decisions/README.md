@@ -1,12 +1,30 @@
 # 决策记录
 
-## 2026-12-09 本地 AI 安全分类与 L2 reviewer
+## API-only 发送门禁与 L2 reviewer（需要人类决策）
 
-- `已决定` 安全门禁采用纯本地 AI 分类；模型或输入无法可靠判定时 fail-closed 并升级人工。明确禁止类别不得由人工覆盖放行。
-- `已决定` 日中 L2 采用 AI 首审以减少逐项人工工作；reviewer 默认本地运行且隔离 `ReviewerOnly/`、答案键及其他 reviewer 意见。低置信、冲突或无法自动检查的阅读器呈现问题才升级人工。
-- `已验证` 负责人于 2026-12-09 批准详细设计；契约与验证条件见[设计稿](../superpowers/specs/2026-12-09-local-ai-content-safety-and-l2-review-design.md)。
-- `部分实现` Provider 传输、发送前与本地发布入口已有 fail-closed 拒绝检查；没有本地分类器或 bundle-bound `allow` 回执，生产内容仍不能处理或发布。
-- `未实现` 本地推理运行时和模型尚未选择/安装；不得自动下载模型或将请求回退到远端 reviewer。任何远端 L2 方案须另行核实接收方、类别、用途和授权。AI L2 在资格评测完成前不得签发 `ai_l2_pass`。
+- `已确认` 负责人于 2026-12-09 指定 API 调用，不使用本地 AI；固定合成探测选择现有 JYQF/JOJO route，但两者都没有成功取得完整响应。
+- `目标偏好` 用户希望用 AI 承担经资格验证的日常 L2 审核以减少人工介入；低置信、冲突和无法自动核验的项目仍需升级处理。这是当前 API 路线的目标偏好，不代表 API reviewer 设计、route 授权或质量门槛已批准。
+- `当前事实` `ai_translation_review.review_translation_candidate` 在读取 run 前调用 `require_qualified_local_ai_l2`。随后使用 `FINAL_REVIEW_MODEL` 作两次结构化评审，并把结果写入审核决策链；通过时继续调用正式发布流程。该入口不适合作为只评估模型质量的资格工具。
+- `当前事实` 已有 Gemini evaluator 读取 development packet/key 并分析人工 reviewer 表，不调用 API；仓库通用 `answer-key.json` 含可见的 held-out 标签，且声明标签未经独立 reviewer 验证。当前没有合格 API reviewer 或隔离的确认性 held-out 金标。
+- `问题描述` 移除本地 AI 依赖时，需要确定 API-only 的发送前许可方式，以及 API L2 资格评测与正式审核/发布如何隔离。获准 API reviewer 仍须通过外部 route 接收当前候选文本；模型评测不能替代数据授权。
+
+| 方案 | 做法 | 优点 | 缺点 | 适用情形 |
+| --- | --- | --- | --- | --- |
+| A：独立 API L2 资格器（推荐） | 先由配置/数据所有者确认 route、最终接收方和数据类别授权；使用 bundle/payload-bound 确定性许可控制发送。新增只读 API L2 合成评测入口，复用现有 reviewer route/结构化响应约束，但不写审核决策、不发布。独立 held-out 金标和 route 合格后，再评估接入正式审核。 | 贴合 API-only；资格测试不可能经同一入口发布；先完成 S3 所需证据。 | 需新增评测器和独立 held-out 金标；现有 API endpoint 尚未通过固定探测。 | 先建立 API reviewer 资格证据，再决定生产接入。 |
+| B：直接迁移正式 reviewer | 将现有 L2 gate 改为 API 资格 gate，并使当前 `FINAL_REVIEW_MODEL` 参与正式审核；通过后仍进入发布链。 | 生产流程与目标 API reviewer 较早接通，少维护一套评测调用器。 | 资格和生产决策耦合；现有函数通过会触发发布，必须同时实现评测/发布隔离、独立资格证据和新的拒绝门禁。当前 route 与授权未核实。 | API route、许可、L2 rubric 和隔离测试已确认后。 |
+| C：首轮人工 L2 | API 只承担已授权的翻译/知识请求，首轮输出由人工 L2；API reviewer 暂不进入决策或发布链。 | 不依赖未经资格验证的自动 reviewer；可先获取真实质量基线。 | 人工投入较大，不能达成常规 AI reviewer 减少人工的目标。 | 需要先验证单话工作流、而 API L2 条件尚未齐备时。 |
+
+- `推荐方案` 先采 A。此选择只定义实现顺序，不代表作品内容已获外发授权。确定性许可只能证明来源、route、类别授权声明和 payload 绑定符合本地策略；接收方和授权事实仍需所有者确认。
+- `待确认` 采用 A、B 或 C；是否要求 API 语义预筛后再做翻译。若要求 API 预筛，候选文本会在预筛时首先发往所选 API，预筛不是本地隐私屏障。
+- `待确认` 无论采用哪一方案，独立 held-out 金标的 reviewer、保管位置、严重项定义/阈值、正常样本误报上限、弃权升级规则均需明确。答案键不得进入 API 请求。
+- `未授权动作` 本记录未开放 Provider 发送、内容许可或发布门禁；现有 production fail-closed 行为保持有效。
+
+## 2026-12-09 本地 AI 安全分类与 L2 reviewer（已由 API-only 路线取代）
+
+- `历史决策` 负责人于 2026-12-09 曾批准本地 AI 分类及隔离 AI L2 设计；当时设计稿与验证条件见[历史设计稿](../superpowers/specs/2026-12-09-local-ai-content-safety-and-l2-review-design.md)。
+- `已被取代` 后续负责人明确改为 API 调用、不使用本地 AI。因此本节的本地分类器、本地推理运行时及本地 L2 不再是当前实施目标；旧设计保留为决策历史，不构成 API 内容外发授权。
+- `仍有效的实现事实` Provider 传输、发送前与本地发布入口已有 fail-closed 拒绝检查；没有可签发真实内容许可的分类/许可实现，生产内容仍不能处理或发布。旧实现采用的本地 AI L2 gate 与新 API-only 方向不兼容，须在策略和许可设计完成后另行迁移。
+- `当前 API 前置` 采用 API reviewer 前，须完成 S1 route 可用性核实、S2 接收方及数据类别授权、S3 API reviewer qualification 与生产门禁隔离设计。资格未完成前不得签发 `ai_l2_pass`。
 
 ## 2026-11-20 用户确认的自动化方向
 

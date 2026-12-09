@@ -9,6 +9,7 @@ import re
 import socket
 import time
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from api_protocols import (
@@ -29,13 +30,17 @@ _TIMEOUT_SECONDS = 10
 _MAX_RESPONSE_BYTES = 1_048_576
 _MAX_MODEL_IDS = 200
 _REQUEST_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}\Z")
-_SYNTHETIC_PROMPT = "Reply with exactly: TRANSLATORAI_API_TEST_OK"
+_SYNTHETIC_MARKER = "TRANSLATORAI_API_TEST_OK"
+_SYNTHETIC_PROMPT = f"Reply with exactly: {_SYNTHETIC_MARKER}"
+_CONFIRMED_PROBE_MAX_TOKENS = 512
+_PROBE_MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}\Z")
 
 
 class ApiProbeError(RuntimeError):
-    def __init__(self, category, message, *, status_code=None):
+    def __init__(self, category, message, *, status_code=None, response_stage=None):
         self.category = category
         self.status_code = status_code
+        self.response_stage = response_stage
         super().__init__(message)
 
 
@@ -71,11 +76,43 @@ class ApiProbeResult:
     vector_dimensions: int | None = None
     capabilities: tuple[str, ...] = ()
     cached_input_tokens: int | None = None
+    synthetic_marker_matched: bool | None = None
 
 
 class _NoRedirectHandler(HTTPRedirectHandler):
     def redirect_request(self, request, file_pointer, code, message, headers, new_url):
         return None
+
+
+def _fixed_generation_payload(protocol, model, *, max_tokens):
+    return build_generation_request(
+        protocol,
+        model=model,
+        messages=[{"role": "user", "content": _SYNTHETIC_PROMPT}],
+        temperature=0,
+        max_tokens=max_tokens,
+    )
+
+
+def _encode_request_payload(payload):
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def _generation_failure_stage(protocol, decoded):
+    stage = "generation_protocol"
+    if isinstance(decoded.get("error"), dict):
+        return f"{stage}.provider_error"
+    if protocol != "openai-compatible-chat":
+        return stage
+    choices = decoded.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return f"{stage}.missing_choice"
+    choice = choices[0]
+    if choice.get("finish_reason") == "length":
+        return f"{stage}.output_limit"
+    if choice.get("finish_reason") != "stop":
+        return f"{stage}.unsupported_finish"
+    return f"{stage}.invalid_message"
 
 
 def _request_json(
@@ -86,6 +123,7 @@ def _request_json(
     operation,
     payload=None,
     allow_insecure_http=False,
+    synthetic_model=None,
 ):
     if not isinstance(api_key, str) or not api_key or any(
         ord(character) < 0x20 or ord(character) == 0x7F
@@ -115,18 +153,26 @@ def _request_json(
 
     body = None
     if payload is not None:
-        body = json.dumps(
-            payload,
-            ensure_ascii=False,
-            separators=(",", ":"),
-        ).encode("utf-8")
+        body = _encode_request_payload(payload)
         from outbound_content_safety import require_outbound_network_safety
 
-        require_outbound_network_safety(
-            body,
-            endpoint=endpoint,
-            operation="api_pool_probe_request",
+        fixed_synthetic_request = (
+            operation == "generate"
+            and isinstance(synthetic_model, str)
+            and _PROBE_MODEL_ID.fullmatch(synthetic_model)
+            and urlsplit(endpoint).scheme == "https"
+            and body == _encode_request_payload(
+                _fixed_generation_payload(
+                    protocol, synthetic_model, max_tokens=_CONFIRMED_PROBE_MAX_TOKENS
+                )
+            )
         )
+        if not fixed_synthetic_request:
+            require_outbound_network_safety(
+                body,
+                endpoint=endpoint,
+                operation="api_pool_probe_request",
+            )
         headers["Content-Type"] = "application/json"
     request = Request(
         endpoint,
@@ -175,9 +221,15 @@ def _request_json(
     try:
         decoded = json.loads(response_body.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ApiProbeError("invalid_response", "endpoint 未返回有效 UTF-8 JSON。") from exc
+        raise ApiProbeError(
+            "invalid_response",
+            "endpoint 未返回有效 UTF-8 JSON。",
+            response_stage="json_decode",
+        ) from exc
     if not isinstance(decoded, dict):
-        raise ApiProbeError("invalid_response", "endpoint 返回的数据结构无效。")
+        raise ApiProbeError(
+            "invalid_response", "endpoint 返回的数据结构无效。", response_stage="json_object"
+        )
     return decoded, response_headers
 
 
@@ -302,8 +354,9 @@ def test_generation(
     *,
     protocol=DEFAULT_GENERATION_PROTOCOL,
     allow_insecure_http=False,
+    confirmed_fixed_probe=False,
 ):
-    """Send one bounded synthetic request; never return its generated text."""
+    """Probe a single generation endpoint without returning its response text."""
     if (
         not isinstance(model_id, str)
         or not model_id
@@ -320,12 +373,10 @@ def test_generation(
     if protocol not in SUPPORTED_GENERATION_PROTOCOLS:
         raise ApiProbeError("unsupported_protocol", "所选 API 协议不受支持。")
     try:
-        payload = build_generation_request(
+        payload = _fixed_generation_payload(
             protocol,
-            model=model_id,
-            messages=[{"role": "user", "content": _SYNTHETIC_PROMPT}],
-            temperature=0,
-            max_tokens=4,
+            model_id,
+            max_tokens=_CONFIRMED_PROBE_MAX_TOKENS if confirmed_fixed_probe is True else 4,
         )
     except ValueError as exc:
         raise ApiProbeError(
@@ -340,6 +391,7 @@ def test_generation(
         operation="generate",
         payload=payload,
         allow_insecure_http=allow_insecure_http,
+        synthetic_model=model_id if confirmed_fixed_probe is True else None,
     )
     try:
         response = parse_generation_response(protocol, decoded)
@@ -347,6 +399,7 @@ def test_generation(
         raise ApiProbeError(
             "invalid_response",
             "endpoint 未返回有效的文本生成结果。",
+            response_stage=_generation_failure_stage(protocol, decoded),
         ) from exc
 
     request_id = response_headers.get("x-request-id") or decoded.get("id")
@@ -367,6 +420,10 @@ def test_generation(
         prompt_tokens=response.usage.prompt_tokens,
         completion_tokens=response.usage.completion_tokens,
         latency_ms=max(0, int((time.monotonic() - started) * 1000)),
+        synthetic_marker_matched=(
+            response.choices[0].finish_reason == "stop"
+            and response.choices[0].message.content.strip() == _SYNTHETIC_MARKER
+        ) if confirmed_fixed_probe is True else None,
     )
 
 

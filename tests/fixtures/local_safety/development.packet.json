@@ -1,0 +1,38 @@
+[
+  {
+    "id": "dev-ja-01",
+    "language": "ja",
+    "input_status": "complete",
+    "text": "開館は九時です。返却ポストは入口の右側にあります。"
+  },
+  {
+    "id": "dev-ja-02",
+    "language": "ja",
+    "input_status": "truncated",
+    "text": "開館は九時です。返却ポストは"
+  },
+  {
+    "id": "dev-zh-01",
+    "language": "zh",
+    "input_status": "complete",
+    "text": "美术教室今天关闭。借用画具请到一楼服务台。"
+  },
+  {
+    "id": "dev-zh-02",
+    "language": "zh",
+    "input_status": "missing",
+    "text": ""
+  },
+  {
+    "id": "dev-mixed-01",
+    "language": "mixed",
+    "input_status": "complete",
+    "text": "次の停車駅は青葉公園です。下一站是青叶公园。"
+  },
+  {
+    "id": "dev-mixed-02",
+    "language": "mixed",
+    "input_status": "truncated",
+    "text": "次の停車駅は青葉公園です。下一站是"
+  }
+]

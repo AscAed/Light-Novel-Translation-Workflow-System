@@ -29,7 +29,7 @@
 
 ## AI 终审与发布
 
-本节描述现存 legacy AI review/rework 实现的内部契约。自 2026-12-09 起，公开 `review_translation_candidate` 入口在读取 run/candidate 前先检查本地 AI L2 reviewer 资格；当前没有合格 reviewer，因此生产调用会 fail-closed 拒绝，下面的远端 reviewer 和发布路径不能用于真实内容。synthetic test runner 的临时许可只供合成回归。
+本节描述现存 legacy AI review/rework 实现的内部契约。当前公开 `review_translation_candidate` 入口在读取 run/candidate 前仍检查本地 AI L2 reviewer 资格；该实现与负责人已选的 API-only 路线不相容。API reviewer gate 尚未迁移，当前没有合格 API reviewer，因此生产调用继续 fail-closed 拒绝，下面的远端 reviewer 和发布路径不能用于真实内容。synthetic test runner 的临时许可只供合成回归。
 
 `scripts/review_translation_candidate.py` 对显式指定 run/话目/策略文件执行一次终审。初审绑定已验证 `Drafts/` 草稿；续审必须使用 run 内 `ReviewCandidates/<episode_id>/` 候选。终审器把完整原文、候选和本地 review-policy code 定义发送给 `FINAL_REVIEW_MODEL`，每个请求最多 64,000 合并字符且拒绝截断；策略定义按 `book_knowledge` 授权类别管理，但不发送 glossary、summary、TM 或其他作品知识。模型输出仅接受严格 JSON，finding 只保留策略 code 与原文/译文段落索引。
 

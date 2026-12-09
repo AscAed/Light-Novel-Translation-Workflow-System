@@ -37,6 +37,7 @@ from knowledge_cost_budget import (
 )
 from knowledge_batching import validate_batch_budget
 from knowledge_extraction_execution import find_unresolved_synthesis_requests
+from local_bundle_translation_plan import verify_local_bundle_resume
 from translation_plan_approval import (
     load_translation_plan,
     verify_approval_receipt,
@@ -2844,20 +2845,32 @@ def _run_local_bundle_translation_execution(
             text=True,
         )
         plan = json.loads(plan_result.stdout)
+        blocked_plan = isinstance(plan, dict) and plan.get("status") == "blocked"
         if (
             not isinstance(plan, dict)
-            or plan.get("status") != "ready_for_review"
+            or plan.get("status") not in {"ready_for_review", "blocked"}
             or plan.get("source_text_included") is not False
             or plan.get("network_requests") != 0
             or plan.get("provider_calls") != 0
             or plan.get("filesystem_writes") != 0
             or not isinstance(plan.get("episodes"), list)
-            or plan_result.returncode != 0
+            or plan_result.returncode != (2 if blocked_plan else 0)
         ):
             raise ValueError
+        if blocked_plan:
+            if plan["plan_sha256"] != saved_plan["plan_sha256"]:
+                raise ValueError
+            with open_regular_file(config_file) as config_stream:
+                config = json.load(config_stream)
+            workspace = (
+                config.get("WORKSPACE_DIR") if isinstance(config, dict) else None
+            )
+            if not isinstance(workspace, str) or not workspace:
+                raise ValueError
+            verify_local_bundle_resume(plan, selected_episode_ids, workspace)
         _, current_review_sha256 = verify_plan_review_template(
             review_path,
-            plan,
+            saved_plan if blocked_plan else plan,
             human_index_path,
             require_complete=True,
         )
@@ -2867,6 +2880,7 @@ def _run_local_bundle_translation_execution(
             current_review_sha256=current_review_sha256,
         )
     except (
+        KeyError,
         OSError,
         UnicodeError,
         TypeError,

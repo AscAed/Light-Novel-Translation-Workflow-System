@@ -442,28 +442,30 @@ class E2ETestSuite(unittest.TestCase):
         from pipeline import Config, TranslationPipeline
 
         run_config_path = Path(self.test_dir, "local-pipeline-config.json")
-        run_config_path.write_text("{}", encoding="utf-8")
+        config_overrides = dict(
+            WORKSPACE_DIR=self.test_dir,
+            TM_REVIEWED_PATH=None,
+            GLOSSARY_PATH=str(Path(self.knowledge_dir, "Glossary_reviewed.json")),
+            GUIDELINES_PATH=str(Path(self.knowledge_dir, "guidelines.txt")),
+            INFO_PATH=str(Path(self.knowledge_dir, "作品基本信息.json")),
+            TM_PATH=str(Path(self.knowledge_dir, "translation_memory.json")),
+            STORY_SUMMARY_PATH=str(
+                Path(self.knowledge_dir, "STORY_SUMMARY_reviewed.json")
+            ),
+            REQUIRE_REVIEWED_STORY_SUMMARY=True,
+            ALLOW_UNREVIEWED_TM=False,
+            PROVIDER_DATA_POLICY={},
+            GEMINI_FALLBACK_ENABLED=False,
+            STRICT_REFLECTION_MODE=False,
+            MIN_JITTER=0,
+            MAX_JITTER=0,
+        )
+        run_config_path.write_text(
+            json.dumps(config_overrides), encoding="utf-8"
+        )
         workflow_output = io.StringIO()
         with (
-            patch.multiple(
-                Config,
-                WORKSPACE_DIR=self.test_dir,
-                TM_REVIEWED_PATH=None,
-                GLOSSARY_PATH=str(Path(self.knowledge_dir, "Glossary_reviewed.json")),
-                GUIDELINES_PATH=str(Path(self.knowledge_dir, "guidelines.txt")),
-                INFO_PATH=str(Path(self.knowledge_dir, "作品基本信息.json")),
-                TM_PATH=str(Path(self.knowledge_dir, "translation_memory.json")),
-                STORY_SUMMARY_PATH=str(
-                    Path(self.knowledge_dir, "STORY_SUMMARY_reviewed.json")
-                ),
-                REQUIRE_REVIEWED_STORY_SUMMARY=True,
-                ALLOW_UNREVIEWED_TM=False,
-                PROVIDER_DATA_POLICY={},
-                GEMINI_FALLBACK_ENABLED=False,
-                STRICT_REFLECTION_MODE=False,
-                MIN_JITTER=0,
-                MAX_JITTER=0,
-            ),
+            patch.multiple(Config, **config_overrides),
             patch("scripts.run_kakuyomu_workflow.collect_source") as collect_source,
             patch(
                 "rag_engine.RAGEngine._generate_document_embeddings_sync",
@@ -561,6 +563,225 @@ class E2ETestSuite(unittest.TestCase):
             planned["source_version_id"],
         )
         self.assertEqual(set(tm["chapters"]), {planned["tm_key"]})
+
+        from translation_review import (
+            _REVIEW_CHECKS,
+            has_verified_translation_publication,
+            prepare_translation_review,
+            publish_reviewed_run,
+        )
+
+        run_root = Path(run_report["run_manifest"]).parent
+        episode_id = planned["episode_id"]
+        prepare_translation_review(str(run_root), episode_id)
+        publication_review_path = run_root / "Reviews" / f"{episode_id}.json"
+        publication_review = json.loads(
+            publication_review_path.read_text(encoding="utf-8")
+        )
+        publication_review.update(
+            reviewer_id="synthetic independent reviewer",
+            independence_confirmed=True,
+            reviewed_at_utc="2026-11-18T00:00:00Z",
+            decision="approved",
+            checks={check: "pass" for check in _REVIEW_CHECKS},
+            issues=[],
+        )
+        publication_review_path.write_text(
+            json.dumps(publication_review), encoding="utf-8"
+        )
+        publication = publish_reviewed_run(str(run_root))
+        self.assertEqual(publication["published_count"], 1, publication)
+        published = Path(self.output_dir, planned["translation_file"])
+        self.assertEqual(published.read_bytes(), draft.read_bytes())
+        self.assertFalse(Path(self.output_dir, excluded["translation_file"]).exists())
+
+        plan_preview_output = io.StringIO()
+        with redirect_stdout(plan_preview_output):
+            self.assertEqual(
+                run_workflow_main(
+                    [
+                        "--source-root",
+                        self.raw_dir,
+                        "--translation-root",
+                        self.output_dir,
+                        "--local-bundle-plan",
+                        str(plan_path),
+                        "--plan-only",
+                    ]
+                ),
+                2,
+            )
+        blocked_plan = json.loads(plan_preview_output.getvalue())
+        self.assertEqual(blocked_plan["status"], "blocked")
+        self.assertEqual(blocked_plan["plan_sha256"], plan["plan_sha256"])
+        self.assertEqual(
+            blocked_plan["issues"],
+            [{"episode_id": episode_id, "code": "translation_target_exists"}],
+        )
+        verify_approval_receipt(
+            receipt_path, blocked_plan, current_review_sha256=verified_review[1]
+        )
+
+        import translator_cli
+
+        def preflight_menu(selection, confirmation=None):
+            answers = [
+                str(plan_path), str(run_config_path), str(receipt_path),
+                str(review_path), "", selection,
+            ]
+            if confirmation is not None:
+                answers.append(confirmation)
+            response = iter(answers)
+            output = io.StringIO()
+            with patch.object(
+                translator_cli, "_process_runner_with_saved_profile"
+            ) as load_profile:
+                translator_cli.dispatch(
+                    "local-bundle-translation-run",
+                    process_runner=subprocess.run,
+                    input_fn=lambda _: next(response),
+                    output=output,
+                    project_context={},
+                )
+                load_profile.assert_not_called()
+            return output.getvalue()
+
+        self.assertIn("本地预检通过", preflight_menu(excluded["episode_id"], "no"))
+        self.assertIn("预检未通过", preflight_menu(episode_id))
+        published_bytes = published.read_bytes()
+        continuation = {
+            **workflow_arguments,
+            "run_id": "b" * 32,
+            "episode_ids": [excluded["episode_id"]],
+        }
+        with (
+            patch.multiple(Config, **config_overrides),
+            patch(
+                "rag_engine.RAGEngine._generate_document_embeddings_sync",
+                side_effect=_synthetic_document_embeddings,
+            ),
+            patch(
+                "scripts.run_kakuyomu_workflow.TranslationPipeline",
+                wraps=TranslationPipeline,
+            ) as continuation_pipeline,
+            redirect_stdout(io.StringIO()),
+        ):
+            with self.assertRaisesRegex(ValueError, "explicit unpublished"):
+                run_workflow(**{**continuation, "episode_ids": [episode_id]})
+            with self.assertRaisesRegex(ValueError, "episode scope"):
+                run_workflow(**{**continuation, "run_id": run_report["run_id"]})
+            published.write_bytes(published_bytes + b"\nchanged")
+            self.assertIn("预检未通过", preflight_menu(excluded["episode_id"]))
+            with self.assertRaisesRegex(ValueError, "translation is not verified"):
+                run_workflow(**continuation)
+            continuation_pipeline.assert_not_called()
+            self.assertFalse((run_root.parent / continuation["run_id"]).exists())
+            published.write_bytes(published_bytes)
+            publication_receipt = run_root / "Published" / f"{episode_id}.json"
+            publication_receipt_bytes = publication_receipt.read_bytes()
+            publication_receipt.write_text("{}", encoding="utf-8")
+            self.assertIn("预检未通过", preflight_menu(excluded["episode_id"]))
+            with self.assertRaisesRegex(ValueError, "translation is not verified"):
+                run_workflow(**continuation)
+            publication_receipt.write_bytes(publication_receipt_bytes)
+            pending_source = ai_root / excluded["source_input_file"]
+            pending_source_bytes = pending_source.read_bytes()
+            pending_source.write_bytes(pending_source_bytes + b"\nchanged")
+            self.assertIn("预检未通过", preflight_menu(excluded["episode_id"]))
+            with self.assertRaises(ValueError):
+                run_workflow(**continuation)
+            pending_source.write_bytes(pending_source_bytes)
+            receipt_bytes = receipt_path.read_bytes()
+            stale_receipt = json.loads(receipt_bytes)
+            stale_receipt["review_sha256"] = "0" * 64
+            receipt_path.write_text(json.dumps(stale_receipt), encoding="utf-8")
+            self.assertIn("预检未通过", preflight_menu(excluded["episode_id"]))
+            with self.assertRaisesRegex(ValueError, "current content review"):
+                run_workflow(**continuation)
+            continuation_pipeline.assert_not_called()
+            self.assertFalse((run_root.parent / continuation["run_id"]).exists())
+            receipt_path.write_bytes(receipt_bytes)
+
+        mock_origin = {
+            "model_origin_class": "overseas",
+            "model_producer": "Synthetic loopback fixture",
+            "model_origin_evidence": "tests/mock_server.py",
+            "model_origin_verified_at": "2026-12-09",
+        }
+        # The CLI and its runner inherit only the synthetic loopback routes.
+        cli_env = {
+            name: os.environ[name]
+            for name in ("SystemRoot", "WINDIR", "PATH", "TEMP", "TMP", "TMPDIR")
+            if name in os.environ
+        }
+        cli_env.update(
+            PYTHONUTF8="1",
+            MOCK_SERVER_PORT=self.mock_port,
+            GEMINI_API_KEY="mock-test-key",
+            PROVIDER_DATA_POLICY=os.environ["PROVIDER_DATA_POLICY"],
+            TRANSLATORAI_GEMINI_DATA_TIER="paid",
+            TRANSLATORAI_MODEL_ORIGINS=json.dumps(
+                {
+                    "sakura": {"sakura-14b": mock_origin},
+                    "deepseek": {
+                        "deepseek-v4-flash": mock_origin,
+                        "deepseek-v4-pro": mock_origin,
+                    },
+                    "gemini": {"gemini-embedding-2": mock_origin},
+                }
+            ),
+            TRANSLATORAI_TEST_ALLOW_SYNTHETIC_CONTENT="1",
+            TRANSLATORAI_TEST_ALLOW_SYNTHETIC_LOOPBACK="1",
+            TRANSLATORAI_DISABLE_REPOSITORY_DOTENV="1",
+            TRANSLATORAI_TEMP_API_SESSION="1",
+        )
+        cli_inputs = [
+            "/local-bundle-translation-run",
+            str(plan_path),
+            str(run_config_path),
+            str(receipt_path),
+            str(review_path),
+            continuation["run_id"],
+            excluded["episode_id"],
+            "yes",
+            "/quit",
+        ]
+        repo_root = Path(__file__).resolve().parents[1]
+        interactive = os.environ.get("TRANSLATORAI_LOCAL_V2_TTY_SMOKE") == "1"
+        if interactive:
+            self.assertTrue(sys.stdin.isatty() and sys.stdout.isatty())
+            print("\nEnter these synthetic smoke inputs at the CLI prompts:", flush=True)
+            print("\n".join(cli_inputs), flush=True)
+        result = subprocess.run(
+            [sys.executable, str(repo_root / "run_translator.py"), "--line-mode"],
+            cwd=repo_root,
+            env=cli_env,
+            input=None if interactive else "\n".join(cli_inputs) + "\n",
+            capture_output=not interactive,
+            encoding="utf-8",
+            timeout=120,
+        )
+        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+        if not interactive:
+            self.assertIn("本地预检通过：本次选择 1/2 话", result.stdout)
+            self.assertIn("翻译命令已完成", result.stdout, result.stderr)
+            self.assertIn('"status": "review_pending"', result.stdout)
+        continuation_run = run_root.parent / continuation["run_id"]
+        continuation_manifest = json.loads(
+            (continuation_run / "run.json").read_text(encoding="utf-8")
+        )
+        continuation_scope = json.loads(
+            (continuation_run / "run_scope.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            [episode["episode_id"] for episode in continuation_manifest["episodes"]],
+            continuation["episode_ids"],
+        )
+        self.assertEqual(continuation_scope["episode_ids"], continuation["episode_ids"])
+        continuation_drafts = continuation_run / continuation_manifest["draft_root"]
+        self.assertTrue((continuation_drafts / excluded["translation_file"]).is_file())
+        self.assertFalse((continuation_drafts / planned["translation_file"]).exists())
+        self.assertEqual(published.read_bytes(), published_bytes)
 
     def test_kakuyomu_page_archive_flows_through_versioned_mock_translation(self):
         adapter, opener, _ = make_kakuyomu_adapter()
@@ -781,8 +1002,19 @@ class E2ETestSuite(unittest.TestCase):
             "STORY_SUMMARY_reviewed.json",
             source_input_root=os.path.join(self.test_dir, "RAWs_AI"),
         )
-        episode = planned_episodes[0]
-        local_source = source_files[0]
+        for episode, source_file, source_text in zip(
+            planned_episodes, source_files, source_texts, strict=True
+        ):
+            self._write_reviewed_episode_knowledge_fixture(
+                episode, source_file, source_text, bundle_report
+            )
+        self._write_reviewed_glossary_fixture(
+            source_files, input_characters, bundle_report
+        )
+
+    def _write_reviewed_episode_knowledge_fixture(
+        self, episode, local_source, source_text, bundle_report
+    ):
         local_source_digest = episode["source_sha256"]
         local_version_key = hashlib.sha256(
             episode["source_version_id"].encode("utf-8")
@@ -825,8 +1057,8 @@ class E2ETestSuite(unittest.TestCase):
                     "complete_for_configured_chapters": False,
                     "configured_chapter_count": 1,
                     "included_chapter_count": 1,
-                    "input_characters": len(source_texts[0]),
-                    "input_character_limit": max(1, len(source_texts[0])),
+                    "input_characters": len(source_text),
+                    "input_character_limit": max(1, len(source_text)),
                 },
                 "chapter_local": {
                     "episode_id": episode["episode_id"],
@@ -852,7 +1084,7 @@ class E2ETestSuite(unittest.TestCase):
                 "reviewer": {
                     "provider_id": "synthetic-reviewer",
                     "model_id": "fixture-v1",
-                    "review_id": "chapter-summary-review-001",
+                    "review_id": f"chapter-summary-review-{episode['position']:03d}",
                 },
                 "reviewed_at_utc": "2026-11-18T00:00:00Z",
                 "decision": "approved",
@@ -871,6 +1103,10 @@ class E2ETestSuite(unittest.TestCase):
             "STORY_SUMMARY_reviewed.json",
             source_input_root=os.path.join(self.test_dir, "RAWs_AI"),
         )
+
+    def _write_reviewed_glossary_fixture(
+        self, source_files, input_characters, bundle_report
+    ):
         reviewed_terms = {"東京": "东京"}
         canonical_terms = json.dumps(
             reviewed_terms,

@@ -38,17 +38,17 @@
 - 自检保留“内容拦截即停止”的实现边界，删除明确放宽安全阈值的 Gemini 参数，并移除提示模型忽略敏感题材限制的全局指令。普通调用错误仍须由操作者显式开启 Gemini 回退，回退会把同一请求发送给另一 Provider。
 - CLI 目前在首个失败章节抛出错误并结束运行；失败章节跳过、继续后续章节和可恢复任务状态尚未实现。相关用户体验见[决策 D-06](decisions/README.md)。
 
-## 内容安全设计已批准、拒绝屏障已接入（2026-12-09）
+## 内容安全拒绝屏障与 API-only 路线（2026-12-09）
 
 - 可访问的历史 chat `翻译工作流开发实施（旧2）` 记录了一条要求将涉及未成年人的性内容纳入翻译和出版链的消息。该历史消息不是本项目安全策略、内容处理授权或合规依据；本记录不保存相关作品材料。
 - `门禁实施前的缺口检查` 对当时的仓库 Python 源码和 Markdown 文档检索了相关术语，未找到覆盖翻译、知识抽取、评测与发布入口的明确本地语义预检规则。`pipeline.py` 的 `UnifiedAgent.call` 对 Provider 返回的 `ContentBlockedError` 直接停止；`tests/test_pipeline_contracts.py::test_content_filter_does_not_trigger_provider_failover` 与 `test_jojo_auth_contract_and_content_errors_do_not_fall_back` 验证拦截响应不会触发跨 Provider fallback。这些只覆盖 Provider 已返回拦截信号，不证明发送前分类或所有工作流入口都能识别该类内容；当前拒绝屏障状态见下文。
-- `已决定` 负责人选择方案 B：纯本地 AI 分类；分类不确定时停止并升级人工。L2 采用 AI 首审以减少常规人工投入，优先本地运行；不得因模型不可用而自动回退到远端 reviewer。
-- `已验证` 负责人于 2026-12-09 批准详细设计，见[本地 AI 安全与 L2 设计稿](superpowers/specs/2026-12-09-local-ai-content-safety-and-l2-review-design.md)。
+- `已废弃` 2026-12-09 曾批准纯本地 AI 分类及本地 AI 首审 L2 设计。负责人随后明确改用 API；该[本地 AI 设计稿](superpowers/specs/2026-12-09-local-ai-content-safety-and-l2-review-design.md)仅保留为历史决策记录，不是当前实施目标或外发授权。
+- `已决定` 当前路线为 API-only，并沿用现有 API route。发送许可、首次外发前审核方式、实际接收方与上游、数据类别授权及 API L2 资格仍待落实；未核实前不得发起内容请求。
 - `部分实现` `outbound_content_safety.py` 提供请求内容拒绝、底层 HTTP 发送检查、本地发布检查和未合格 L2 reviewer 拒绝。登记的 Provider send call sites 和七类发布入口都有静态清单，合成测试只允许仓库 runner 的显式 loopback 测试模式。
-- `未实现` 当前没有本地语义分类器、版本化策略、合格模型、bundle/payload-bound `allow` 回执或 OS 网络/文件隔离。缺少分类器时真实 Provider 请求与发布均 fail-closed；该代码是拒绝屏障，不是 AI 分类许可系统。AI L2 reviewer 同样未合格，不能签发 `ai_l2_pass`。
+- `未实现` 当前拒绝屏障仍拒绝真实 Provider 请求与发布；当前代码没有已接入 API-only 的发送许可流程，也没有合格 API L2 reviewer，不能签发 `ai_l2_pass`。适用于 API 路线的许可策略、回执绑定和必要隔离要求尚未定稿。此拒绝代码不等于 API 许可系统。
 - local bundle CLI 在现有 plan/review/approval/确认之后会进入 runner；Provider 传输钩子和发送前门禁在请求发出前拒绝。合成测试、静态清单和拒绝屏障不构成本地分类器、OS 隔离或真实 Provider 验收。
 - 已知本地来源、来源哈希、一般外发授权和 Provider 返回后的内容拒绝，均不能替代上述事前门禁。loopback、synthetic fixture 与结构验证也不构成门禁实现或真实内容批准。
-- AI L2 是质量审查，不是内容安全许可、人工认证或 Provider 授权。未来 reviewer 必须隔离 `ReviewerOnly/` 与答案材料；本地模型、策略和回执摘要均须固定并版本化。
+- API L2 是质量审查，不是内容安全许可、人工认证或 Provider 授权。reviewer 不得接收 `ReviewerOnly/` 与答案材料；API reviewer、策略、route 身份和结果摘要的固定/版本要求仍需按当前资格计划核准。
 
 ### 已核验的代码入口
 

@@ -1,5 +1,7 @@
 # 2026-12-09 项目自检
 
+> **历史快照，部分决策已被后续决策取代。** 本文记录自检时的本地 AI 分类/L2 方案和当时待批状态。负责人随后选择 API-only；当前代码仍有本地 AI 专用 L2 gate，API gate 尚未迁移。本文中的本地 AI 实施建议不再是当前路线。
+
 ## 基线与范围
 
 - 当前 checkout：`codex/translation-workflow-audit-20261117`，基线 HEAD `744d5dd`，与本地 `origin/codex/translation-workflow-audit-20261117` 一致。

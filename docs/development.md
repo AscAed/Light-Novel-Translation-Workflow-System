@@ -47,6 +47,13 @@ git diff --check
 
 `tests/test_e2e.py` 需要 runner 创建本机 mock server；不要直接把该模块当作自包含测试。测试日志中的负向响应和故障注入不代表测试失败，最终以 unittest 汇总及进程退出码为准。
 
+## 2026-12-10 项目自检
+
+- `静态检查` 9 个受影响生产 Python 文件 `py_compile` 通过；当前 `.venv` 的 `pip check` 返回 `No broken requirements found.`；20 份 Markdown 的 262 个本地链接目标存在；`git diff --check` 通过。没有新增或运行测试。
+- `实现` `api_l2_evaluation.py` 对 JSON 浮点数和非标准常量执行有限值校验；`scripts/configure_api_pool.py --probe-saved` 在发送前展示目标 origin，不显示凭据或 URL 路径。
+- `环境` 本仓库仍是本地 Python CLI；CI 配置为 Windows/Ubuntu、Python 3.14。当前未发现打包或生产部署清单；requirements 无锁文件且有未限定版本的直接依赖。本轮不升级依赖或推断部署已就绪。
+- `边界` 未调用 Provider、未运行本地模型、未读取作品正文/译文、API profile 或凭据；未执行发布或部署。真实 route 状态、类别授权与 API L2 资格仍未验证。
+
 ## 2026-12-07 自检验证
 
 - `依赖` 当前 Windows 环境 `pip check` 通过。已检查版本：`aiohttp 3.14.5`、`google-genai 3.7.0`、`numpy 2.5.5`、`openai 3.50.0`、`tokenizers 0.23.3`、`prompt_toolkit 3.0.53`、`hf-xet 1.8.0`。
@@ -133,9 +140,11 @@ git diff --check
 - `bundle 集成用例` 知识抽取/审核/发布路径用例使用 `AsyncMock` 客户端、synthetic route 与 `provider.invalid` 地址；API key 读取和外部 client 构造均被替换，本次没有真实 Provider 请求。
 - `当前双版本校验` `.venv\Scripts\python.exe scripts\validate_source_editions.py --source-root projects\synthetic-lantern\SourceArchive-v3 --catalog catalog.json --human-root projects\synthetic-lantern\HumanEdition-v3 --ai-root projects\synthetic-lantern\RAWs_AI-v3`：`verified`，4 话；catalog、human index、AI index 摘要与[本地来源方案记录](local-source-bundle-plan.md#2026-12-09-ai-辅助材料审阅)一致。
 - `当前来源 manifest` `.venv\Scripts\python.exe scripts\validate_source_manifest.py --root projects\synthetic-lantern\SourceArchive-v3 --manifest source_manifest.json`：13/13 文件摘要通过。
-- `边界` 这些测试和验证确认来源/派生产物身份及拒绝回归；不验证日语自然度、中文译文质量、目标阅读器呈现、内容安全许可或真实 Provider 能力。此处记录当时的 AI 优先 L2 状态；负责人之后于 2026-12-09 批准设计，拒绝屏障现已接入，但分类器、合格 L2 reviewer 和真实内容验收仍未完成。
+- `边界` 这些测试和验证确认来源/派生产物身份及拒绝回归；不验证日语自然度、中文译文质量、目标阅读器呈现、内容安全许可或真实 Provider 能力。此处记录当时的 L2 状态；当日本地 AI 设计曾获批准，之后路线已切换为 API-only。当前拒绝屏障不等于 API 发送许可或 API L2 资格。
 
-## 2026-12-09 授权、依赖与 AI 评审设计续验
+## 历史记录：2026-12-09 授权、依赖与本地 AI 评审设计续验
+
+本节记录 API-only 决策前的状态；其中本地 AI 设计获批与待实现项不表示当前路线。
 
 - `Decision 授权` 复核发现 `tm_decision_trial.execute_trial` 原本只在环境中没有 Decision key 时调用 `require_provider_data_authorized`；直接带 key 的 binding 会跳过该检查。生产 binding 当前以 `include_credential=False` 加载，因此未证实正常 CLI 路径存在凭据来源绕过；仍将授权检查移到取凭据分支之前，令所有凭据来源共用门禁。回归把合成 key 与缺失 grant 组合，确认在写 intent、调用 rerank 或取 profile credential 前拒绝。
 - `依赖` `scripts/serena_recovery_prepare_home.py` 直接 `import yaml`，且由 Serena 恢复脚本实际调用；此前 PyYAML 仅通过传递依赖提供。现已在 `requirements.txt` 显式声明 `PyYAML>=6.0.2,<7`。以合成 Serena 配置执行该 helper，YAML 读取/写回通过；没有使用真实项目配置。
@@ -145,12 +154,65 @@ git diff --check
 - `设计审查` 独立只读 builder check 提出阈值、最终 payload 摘要、操作系统隔离、人工状态转换和 L2 模型资格五项关键问题；设计稿已补充这些前置条件及对应拒绝测试。安全/质量设计仍待负责人批准。
 - `范围` 本续验没有重跑 loopback E2E；前序基线 8 项 E2E 不宣称覆盖本次 Decision 授权改动。没有读取作品正文、译文、ReviewerOnly、API profile 或凭据；没有调用真实 Provider、发布或部署。
 
-## 2026-12-09 内容安全拒绝屏障续验
+## 历史记录：2026-12-09 内容安全拒绝屏障续验
 
-- `设计状态` 负责人已批准方案 B、本地 AI 分类与 AI-first 日中 L2 设计。现有改动建立拒绝屏障；本地分类器、bundle/payload-bound `allow` 回执、OS 隔离与合格 L2 reviewer 尚未实现，因此真实 Provider 请求、发布和 L2 pass 仍被拒绝。
+以下验证记录对应当时获批的本地 AI 设计。负责人随后改为 API-only；测试结果仍证明所述代码和拒绝行为在当时通过验证，不代表当前路线已经接入 API gate。
+
+- `当时设计状态` 负责人当时已批准本地 AI 分类与 AI-first 日中 L2 设计。该选择随后被 API-only 路线取代；拒绝屏障验证仍是代码历史证据，但本地分类器不再是当前待办。
 - `定向回归` 安全门禁、Gemini embedding transport、RAG embedding transport 与 API pool 相关用例 35 项通过；另有 1 项确认安全拒绝不会触发 Gemini fallback。
 - `全量单测` `.venv\Scripts\python.exe scripts\run_unit_tests.py`：1,845 项运行，1,834 项通过、11 项跳过、0 失败，238.067 秒，退出码 0。首次全量执行发现测试用例清空环境变量会移除 synthetic 标记，并发现两个旧 SDK mock 断言未覆盖新 transport 参数；测试启动器和断言已更新后复跑通过。
 - `loopback E2E` `.venv\Scripts\python.exe tests\run_tests.py`：8 项通过，248.802 秒，退出码 0。仓库 runner 创建本机 mock server；负向用例会打印预期的子进程失败堆栈，最终 unittest 汇总为 `OK`。不代表真实 Provider 可用或内容获准外发。
 - `依赖与入口` `.venv\Scripts\python.exe -m pip check` 返回 `No broken requirements found.`；经临时 `uvx` 工具环境运行 `pip-audit --path .venv\Lib\site-packages`，未发现已知漏洞，未改写项目依赖。本机 `httpx2 2.18.0`、`openai 3.50.0`、`google-genai 3.7.0` 符合当前直接依赖范围；`run_translator.py --help` 正常。
 - `静态与文档` 所有变更 Python 文件 `py_compile` 通过；本轮 15 份变更 Markdown 的本地相对链接目标均存在；`git diff --check` 通过。
 - `范围` 未读取作品正文、译文、profile、ReviewerOnly 或凭据；未调用真实 Provider、发布或部署。本机 mock 和安全拒绝回归不构成语义分类、OS 隔离、L2 资格或真实质量验收。
+
+## 2026-12-09 API 路线复验
+
+- `.venv\Scripts\python.exe scripts\_run_unittest_with_synthetic_mode.py tests.test_api_pool_probe tests.test_outbound_content_safety tests.test_gemini_quality_calibration tests.test_gemini_quality_calibration_fixture tests.test_gemini_quality_calibration_export tests.test_local_safety_evaluation` 通过 71 项，耗时 26.104 秒。HTTP 记录来自 loopback mock；另见下方已完成的固定合成真实 API 探测。
+- `生成探测菜单` 新增回归用真实发送门禁拦截合成外部 route，确认 UI 留在菜单、配置保持一致，并在建立 HTTP 传输前结束。修复前回归因 `ContentSafetyReviewRequired` 未捕获而失败。修复后 `.venv\Scripts\python.exe scripts\_run_unittest_with_synthetic_mode.py tests.test_api_pool_probe tests.test_outbound_content_safety tests.test_api_pool_diagnostics` 共 91 项通过，29.833 秒。
+- `已有 API 实测` 在当前 PowerShell 进程设置 `127.0.0.1:7897` 代理后执行 `.venv\Scripts\python.exe scripts\configure_api_pool.py --probe-saved <API 标识>`，每次单独确认。对 `Gemini-3.6-Flash-JYQF-pg-Gemini-Free` 发起 5 次固定合成探测。16 token 上限的三次探测均报告 `invalid_response`，第三次细分为 `generation_protocol.output_limit`。128 token 上限仍截断，512 token 上限时客户端等待超时。对 `GPT-6.1-Terra-JOJOCode-GPT-Plus` 发起一次探测，已保存的 Responses 路径返回 HTTP 404。六次均退出 1。没有记录响应正文或用量，超时请求的服务端状态待核实。
+- `最终定向复验` 同一条 API 探针、发送门禁和 profile 诊断命令通过 95 项，31.932 秒。固定应答不匹配返回失败，普通生成门禁继续阻断未经许可的请求。
+- `最终全量单测` `.venv\Scripts\python.exe scripts\run_unit_tests.py` 运行 1,856 项，1,845 项通过、11 项跳过，202.254 秒，退出码 0。
+- `local v2 复验` `.venv\Scripts\python.exe tests\run_tests.py tests.test_e2e.E2ETestSuite.test_local_v2_verified_bundle_plan_approval_flows_through_mock_translation` 通过，12.022 秒，四次 HTTP 请求均由本机 mock 响应。
+- `范围` 请求仅含固定合成提示及协议和模型字段。真实作品外发、API L2 资格、知识审核及发布验收未进行。
+- `S3 夹具盘点（本次只读）` 当前 Gemini calibration fixtures 包含 development/held-out input packet、development 专用 key 和通用 `answer-key.json`；通用 key 包含仓库可见的 held-out 标签，key 的 `notice` 明示标签未经独立 reviewer 验证。`local_l2` fixtures 只有 development packet/key。不能据此计算 API reviewer 的确认性 held-out 指标或资格。
+
+## 2026-12-09 API L2 S3a 本地评测器
+
+- 新增 `api_l2_evaluation.py`，提供带 split tag 的 development packet case 无标签请求对象、结构化 reviewer result 校验及本地 development key 评分；新增 CLI `scripts/evaluate_api_l2_synthetic.py`。packet/key 必须各自标记为 development split。`translatorai.api-l2-reviewer-result.development.v1` 合同要求正式 reviewer 的 3 个 stage verdict、8 个 publication check verdict 和 optimization potential 字段。
+- 请求构造只接收单个 source/candidate case，不接受答案键。评测器检查唯一 case ID、完整 stage/check verdict maps、optimization potential、registered dimension/severity、paragraph anchor 范围及重复 finding；评分报告分别呈现 severe/major/minor recall、positive/clean case 数、false-positive、abstention 和各 stage/check verdict 计数，不含案例正文，并固定声明 `qualification_claim_allowed: false`。verdict 计数是描述性统计，现有 key 没有 stage/check 金标，不能据此计算这些 verdict 的准确率。无某严重度金标时相应 recall 为 `null`；clean-case 假阳性率只以已完成审查的 clean case 为分母，clean case 的缺失和弃权另行计数；现有 key 只有 5 个 positive case 和 1 个 clean case，不能据此估计稳定误报率。
+- CLI 要求 `--split development`；评分阶段会读取答案键，但请求构造与评分函数分离。未接 API SDK、凭据/profile、正式审核决策或发布路径；没有 API 请求。
+- 当前 finding taxonomy coverage 不完整，六条 seed 标签未独立评审，stage/check verdict 没有金标，资格阈值未定义，且没有 API 输出；此实现仅是评分器开发验证，不是 API L2 qualification。项目初始严重度定义见[评测计划](translation-system-evaluation-plan.md#评分与通过门槛)，正式阈值仍须 development 校准并在 held-out 前冻结。
+- Held-out 仍未隔离：Gemini calibration 通用答案键在仓库可见且未独立审核。本地 trial 的 freeze marker 可作状态机参考，但不证明答案键的独立保管或 OS 访问隔离；建议由独立保管人于仓库外留存金标，先冻结 development rubric/config，再将无标签 packet 交给评测运行，结果锁定后由单独 scorer 一次性读取 key。
+- 验证：`.venv\Scripts\python.exe -m unittest tests.test_api_l2_evaluation -v`：10 项通过；覆盖完整 verdict map、无金标准确率声明及缺失 clean case 不降低假阳性率。`py_compile` 三个相关 Python 文件通过；`scripts\evaluate_api_l2_synthetic.py --help` 正常显示仅 `development` split。全量测试未运行。
+
+## 2026-12-09 API taxonomy 决策与合成子进程回归
+
+- 负责人选择 API L2 finding taxonomy 方案 B（独立版本化 taxonomy）。这是路线选择；taxonomy 的具体定义、severity、stage/check 映射、边界案例、development 标签独立审核及资格阈值仍待质量验收。生产 gate 未改，qualification claim 仍关闭。
+- 首次跨模块 synthetic runner 回归 `.venv\Scripts\python.exe scripts\_run_unittest_with_synthetic_mode.py tests.test_translation_review_state tests.test_translation_review tests.test_ai_translation_workflow_cli tests.test_api_l2_evaluation` 收集 140 项：139 通过、1 跳过、1 error。唯一异常为 `test_unified_cli_records_finalizes_and_publishes_synthetic_review`：测试通过子进程运行 CLI，父进程 `builtins` synthetic marker 不会继承到子进程，CLI 因 fail-closed publication gate 未生成预期文件。
+- 修正仅作用于该测试的 `run_child` helper：把 `TRANSLATORAI_TEST_ALLOW_SYNTHETIC_CONTENT=1` 传给测试子进程。隔离复跑该用例通过；随后同一四模块命令复跑 140 项，139 项通过、1 项因 Windows 环境能力跳过、0 失败，48.424 秒，退出码 0。生产 gate 未改。
+- 静态验证：`py_compile` 覆盖 evaluator、CLI 和两份相关测试文件通过；`evaluate_api_l2_synthetic.py --help` 确认仅开放 development split；5 份当前活动文档检查 65 个相对 Markdown 链接目标，0 个失效；`git diff --check` 通过。未运行全量测试、未调用 API、未运行本地模型推理。
+- taxonomy 草案阶段：新增 `docs/evaluation/api-l2-finding-taxonomy-v1-draft.md`，以现有评测计划 severity 定义和正式 reviewer stage/check 合同提出版本化 code、映射、版本规则及验收门槛。所有新 code/mapping 均为待核准提案；未接入现有 evaluator/schema，未扩展或重标 fixtures。API L2 定向测试 10 项通过；6 份活动文档检查 71 个相对链接目标、0 个失效；`git diff --check` 通过。
+- 本轮没有 API 调用、没有本地模型推理、没有真实作品请求/发布。
+
+## 2026-12-09 API L2 正例检出率续验
+
+- `复现` 新增单例 `test_unrelated_finding_does_not_count_as_positive_case_detection`。旧实现对一个只有无关 finding 的正例给出 `positive_case_detection_rate=0.2`，导致测试失败。
+- `修复` `api_l2_evaluation.py` 复用现有 finding 精确匹配结果。每个种子正例至少匹配一个 finding 才计为检出。缺失和弃权仍保留在正例分母中。
+- `验证` `.venv\Scripts\python.exe -m unittest tests.test_api_l2_evaluation -v` 通过 11 项。`py_compile` 覆盖评测器、CLI 和对应测试。验证使用仓库合成 development 夹具，API 资格仍待路线图 S3 验收。
+- `关联回归` `.venv\Scripts\python.exe scripts\_run_unittest_with_synthetic_mode.py tests.test_api_l2_evaluation tests.test_gemini_quality_calibration tests.test_gemini_quality_calibration_fixture tests.test_gemini_quality_calibration_export tests.test_api_pool_diagnostics tests.test_outbound_content_safety` 通过 79 项。
+
+## 2026-12-09 local v2 已发布话目续跑
+
+- `实现` `local_bundle_translation_plan.py` 校验每个目标冲突的发布证据及所选未发布话目。CLI 和 runner 共用该规则。两端按当前 bundle 重建计划，摘要匹配时用保存的获批计划复核 review，再按当前计划验证回执和既有知识门禁。
+- `定向单测` `.venv\Scripts\python.exe scripts\_run_unittest_with_synthetic_mode.py tests.test_translation_plan_approval tests.test_translator_cli tests.test_kakuyomu_workflow tests.test_api_l2_evaluation -q` 运行 212 项，211 通过，1 跳过。
+- `定向 E2E` `.venv\Scripts\python.exe tests\run_tests.py tests.test_e2e.E2ETestSuite.test_local_v2_verified_bundle_plan_approval_flows_through_mock_translation` 通过 1 项，36.804 秒。八次生成请求均发送至本机 mock。验证合成发布后续跑、原审批复用、未选话目不写草稿、旧译文保持字节一致。选中已发布话目、发布文件或凭证篡改、第二话 AI 来源变化、审批回执与 review 摘要不匹配、跨范围恢复均被拒绝。
+- `全量复验` `.venv\Scripts\python.exe scripts\run_unit_tests.py` 运行 1,867 项，1,856 通过、11 跳过，211.160 秒。`.venv\Scripts\python.exe tests\run_tests.py` 通过 8 项 loopback E2E，264.000 秒。新增的审批回执、发布凭证和 AI 来源篡改断言由最终定向 E2E 验证。
+
+## 2026-12-09 local v2 Windows 确认后续跑
+
+- `自动化` `tests/test_e2e.py` 使用临时两话合成项目，经 `run_translator.py --line-mode`、实际子进程和本机 mock 执行第二话。测试检查 `review_pending`、`run.json` 和 `run_scope.json` 仅绑定第二话、第一话发布文件字节不变。子进程使用专用合成环境并禁用仓库 `.env` 加载。
+- `复验命令` `.venv\Scripts\python.exe tests\run_tests.py tests.test_e2e.E2ETestSuite.test_local_v2_verified_bundle_plan_approval_flows_through_mock_translation`。首次进程复验在确认后因未提供合成模型来源登记返回 `PermissionError`。补齐合成登记后，重定向输入测试通过 1 项，42.478 秒。
+- `Windows 交互终端` 在 PowerShell 设置 `$env:TRANSLATORAI_LOCAL_V2_TTY_SMOKE = '1'`，运行上述定向命令，按夹具打印的答案逐行操作。终端预检显示 `1/2` 话。输入 `yes` 后观察到第二话进入 `review_pending` 和 CLI 完成提示，输入 `/quit` 正常退出。夹具产物断言通过，1 项用时 91.964 秒，退出码 0。
+- `全套 E2E 与静态检查` `.venv\Scripts\python.exe tests\run_tests.py` 通过 8 项，276.872 秒，退出码 0。`.venv\Scripts\python.exe -m py_compile tests\test_e2e.py`、6 份文档的 109 个本地链接及章节锚点、`git diff --check` 均通过。
+- `验收范围` 仅使用临时目录及合成回执。确认后观察到的四次生成请求均发送到 `127.0.0.1` mock。真实 Provider 试点、独立日中质量与阅读器验收仍待进行。

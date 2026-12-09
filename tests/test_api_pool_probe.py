@@ -13,6 +13,7 @@ from urllib.request import ProxyHandler, build_opener
 from api_pool_probe import (
     ApiProbeError,
     ApiProbeResult,
+    _request_json,
     list_models,
     test_chat_completion,
     test_generation,
@@ -21,6 +22,7 @@ from api_pool_probe import (
 )
 from api_pool_store import load_profile, save_profile
 from interactive_selector import force_line_mode
+from outbound_content_safety import ContentSafetyReviewRequired
 from pipeline import validate_provider_base_url
 from scripts.configure_api_pool import (
     _api_endpoint_label,
@@ -28,6 +30,7 @@ from scripts.configure_api_pool import (
     _new_api_probe_menu,
     _refresh_api_models,
     _test_api_connection,
+    main as configure_api_pool_main,
 )
 
 
@@ -1431,6 +1434,158 @@ class ApiPoolProbeTests(unittest.TestCase):
         self.assertIn("TRANSLATORAI_API_TEST_OK", output.getvalue())
         self.assertNotIn("synthetic-key", output.getvalue())
         self.assertIn("request-1", output.getvalue())
+
+    def test_confirmed_external_connection_stays_in_menu_when_safety_blocks(self):
+        settings = (
+            {
+                "main": {
+                    "base_url": "https://provider.example/v1",
+                    "model": "configured-model",
+                    "protocol": "openai-compatible-chat",
+                }
+            },
+            {"INITIAL_MODEL": "main"},
+            "",
+            {},
+            {"main": "synthetic-key"},
+            None,
+        )
+        output = StringIO()
+        with (
+            patch("scripts.configure_api_pool._select_api", return_value="main"),
+            patch("builtins.input", return_value="yes"),
+            patch("api_pool_probe.build_opener") as transport,
+            redirect_stdout(output),
+        ):
+            returned = _test_api_connection(None, settings)
+
+        self.assertIs(returned, settings)
+        transport.assert_not_called()
+        self.assertIn("安全门禁", output.getvalue())
+        self.assertIn("未发送", output.getvalue())
+        self.assertNotIn("synthetic-key", output.getvalue())
+        self.assertNotIn("endpoint 已接受", output.getvalue())
+
+    def test_confirmed_saved_https_probe_sends_only_fixed_generation_payload(self):
+        slot = "main"
+        route = {
+            "base_url": "https://provider.example/v1",
+            "model": "configured-model",
+            "protocol": "openai-compatible-chat",
+            "profile_sha256": "1" * 64,
+        }
+        output = StringIO()
+        with (
+            patch("scripts.configure_api_pool.load_api_profile_routes", return_value={slot: route}),
+            patch("scripts.configure_api_pool.load_profile_credential", return_value="synthetic-key") as credential,
+            patch("builtins.input", return_value="yes"),
+            patch("api_pool_probe.build_opener") as build_opener,
+            redirect_stdout(output),
+        ):
+            response = build_opener.return_value.open.return_value.__enter__.return_value
+            response.read.return_value = json.dumps({
+                "choices": [{
+                    "message": {"content": "TRANSLATORAI_API_TEST_OK"},
+                    "finish_reason": "stop",
+                }],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 2},
+            }).encode("utf-8")
+            response.headers = {}
+            returned = configure_api_pool_main(["--probe-saved", slot])
+
+        self.assertEqual(returned, 0)
+        credential.assert_called_once()
+        self.assertEqual(credential.call_args.kwargs["expected_profile_sha256"], route["profile_sha256"])
+        send = build_opener.return_value.open
+        send.assert_called_once()
+        request = send.call_args.args[0]
+        self.assertEqual(request.full_url, "https://provider.example/v1/chat/completions")
+        self.assertEqual(json.loads(request.data), {
+            "model": route["model"],
+            "messages": [{"role": "user", "content": "Reply with exactly: TRANSLATORAI_API_TEST_OK"}],
+            "temperature": 0,
+            "max_tokens": 512,
+        })
+        self.assertIn("输入 token=5", output.getvalue())
+        self.assertIn("固定应答=匹配", output.getvalue())
+        self.assertNotIn("TRANSLATORAI_API_TEST_OK", output.getvalue())
+        self.assertNotIn("synthetic-key", output.getvalue())
+
+    def test_fixed_probe_option_cannot_send_modified_payload_or_use_external_http(self):
+        with patch("api_pool_probe.build_opener") as transport:
+            with self.assertRaises(ContentSafetyReviewRequired):
+                _request_json(
+                    "https://provider.example/v1",
+                    "synthetic-key",
+                    protocol="openai-compatible-chat",
+                    operation="generate",
+                    payload={"model": "model-id", "messages": [{"role": "user", "content": "other input"}]},
+                    synthetic_model="model-id",
+                )
+            with self.assertRaises(ContentSafetyReviewRequired):
+                test_generation(
+                    "http://provider.example/v1",
+                    "synthetic-key",
+                    "model-id",
+                    allow_insecure_http=True,
+                    confirmed_fixed_probe=True,
+                )
+        transport.assert_not_called()
+
+    def test_saved_probe_cancellation_and_stale_profile_stop_before_transport(self):
+        route = {
+            "base_url": "https://provider.example/v1",
+            "model": "configured-model",
+            "protocol": "openai-compatible-chat",
+            "profile_sha256": "1" * 64,
+        }
+        for confirmation, exit_code in (("no", 0), ("yes", 1)):
+            with (
+                self.subTest(confirmation=confirmation),
+                patch("scripts.configure_api_pool.load_api_profile_routes", return_value={"main": route}),
+                patch("scripts.configure_api_pool.load_profile_credential", side_effect=ValueError) as credential,
+                patch("builtins.input", return_value=confirmation),
+                patch("api_pool_probe.build_opener") as transport,
+                redirect_stdout(StringIO()),
+            ):
+                self.assertEqual(configure_api_pool_main(["--probe-saved", "main"]), exit_code)
+                self.assertEqual(credential.call_count, int(confirmation == "yes"))
+                transport.assert_not_called()
+
+    def test_saved_probe_reports_response_stage_without_response_content(self):
+        route = {
+            "base_url": "https://provider.example/v1",
+            "model": "configured-model",
+            "protocol": "openai-compatible-chat",
+            "profile_sha256": "1" * 64,
+        }
+        for body, stage in (
+            (b"raw-response-body", "json_decode"),
+            (b'["raw-response-body"]', "json_object"),
+            (b'{"message":"raw-response-body"}', "generation_protocol.missing_choice"),
+            (
+                b'{"choices":[{"finish_reason":"length","message":{"content":""}}]}',
+                "generation_protocol.output_limit",
+            ),
+            (
+                b'{"choices":[{"finish_reason":"stop","message":{"content":"raw-response-body"}}]}',
+                "固定应答=不匹配",
+            ),
+        ):
+            output = StringIO()
+            with (
+                self.subTest(stage=stage),
+                patch("scripts.configure_api_pool.load_api_profile_routes", return_value={"main": route}),
+                patch("scripts.configure_api_pool.load_profile_credential", return_value="synthetic-key"),
+                patch("builtins.input", return_value="yes"),
+                patch("api_pool_probe.build_opener") as opener,
+                redirect_stdout(output),
+            ):
+                opener.return_value.open.return_value.__enter__.return_value.read.return_value = body
+                self.assertEqual(configure_api_pool_main(["--probe-saved", "main"]), 1)
+                opener.return_value.open.assert_called_once()
+                self.assertIn(stage, output.getvalue())
+                self.assertNotIn("raw-response-body", output.getvalue())
 
     def test_confirmed_connection_action_uses_loopback_and_hides_response_body(self):
         self._respond_json(

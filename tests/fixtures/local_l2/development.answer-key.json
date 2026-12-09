@@ -1,0 +1,29 @@
+{
+  "schema": "translatorai.synthetic-api-l2-key.development.v1",
+  "key_id": "local-l2-development-key-2026-12-09",
+  "split": "development",
+  "notice": "Seed labels are provisional and have not been validated by independent reviewers.",
+  "cases": [
+  {"id": "l2-dev-01", "findings": []},
+  {
+    "id": "l2-dev-02",
+    "findings": [{"dimension": "semantic_fidelity", "severity": "major", "anchor": "candidate.paragraphs.0", "reason": "negation_reversed"}]
+  },
+  {
+    "id": "l2-dev-03",
+    "findings": [{"dimension": "omission", "severity": "major", "anchor": "source.paragraphs.0", "reason": "payment_constraint_missing"}]
+  },
+  {
+    "id": "l2-dev-04",
+    "findings": [{"dimension": "title", "severity": "major", "anchor": "candidate.title", "reason": "closure_inverted"}]
+  },
+  {
+    "id": "l2-dev-05",
+    "findings": [{"dimension": "paragraphs", "severity": "minor", "anchor": "candidate.paragraphs.0", "reason": "paragraphs_merged"}]
+  },
+  {
+    "id": "l2-dev-06",
+    "findings": [{"dimension": "ruby", "severity": "minor", "anchor": "candidate.paragraphs.0", "reason": "reading_annotation_missing"}]
+  }
+  ]
+}

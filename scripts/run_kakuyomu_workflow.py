@@ -39,6 +39,7 @@ from book_bundles import (  # noqa: E402
 )
 from local_bundle_translation_plan import (  # noqa: E402
     build_local_bundle_translation_plan,
+    verify_local_bundle_resume,
 )
 from scripts.ingest_kakuyomu_pages import (  # noqa: E402
     _load_catalog,
@@ -1155,6 +1156,7 @@ def run_workflow(
         }
     book_bundle_report = None
     verified_book_bundle = None
+    local_resume = False
     if selected_ai_edition_root is not None and local_bundle_plan is None:
         book_bundle_report = export_book_bundles(
             source_root=str(source_path),
@@ -1208,8 +1210,9 @@ def run_workflow(
         )
         if plan["plan_sha256"] != local_bundle_plan["plan_sha256"]:
             raise ValueError("Current local source mapping differs from its approval.")
-        if plan["status"] != "ready_for_review":
-            raise ValueError("Approved local translation plan is currently blocked.")
+        if plan["status"] == "blocked" and approval_receipt is not None:
+            verify_local_bundle_resume(plan, episode_ids, workspace_dir)
+            local_resume = True
     else:
         if selected_ai_edition_root is not None:
             verified_book_bundle = load_verified_ai_book_bundle(
@@ -1283,7 +1286,7 @@ def run_workflow(
         if isinstance(episode, dict)
         and episode.get("translation_target_exists")
     }
-    resumable_plan = (
+    resumable_plan = local_resume or (
         plan.get("status") == "blocked"
         and isinstance(issues, list)
         and bool(issues)
@@ -1311,7 +1314,7 @@ def run_workflow(
     if review_path is not None and human_index_path is not None:
         _, current_review_sha256 = verify_plan_review_template(
             review_path,
-            plan,
+            local_bundle_plan if local_resume else plan,
             human_index_path,
             require_complete=True,
         )

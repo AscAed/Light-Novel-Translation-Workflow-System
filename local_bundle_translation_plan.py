@@ -7,7 +7,59 @@ from book_bundles import load_verified_ai_book_bundle
 from source_catalog import load_source_catalog_snapshot
 from source_editions import verify_ai_edition_index
 from translation_plan_approval import translation_plan_sha256
+from translation_review import has_verified_translation_publication
 from utils import resolve_relative_path
+
+
+def verify_local_bundle_resume(
+    plan: dict, episode_ids: list[str] | None, workspace: str
+) -> None:
+    """Require verified publications for all conflicts and an explicit pending scope."""
+    episodes = {item["episode_id"]: item for item in plan["episodes"]}
+    issues = plan["issues"]
+    if not isinstance(issues, list) or not issues or any(
+        not isinstance(issue, dict)
+        or issue.get("code") != "translation_target_exists"
+        or not isinstance(issue.get("episode_id"), str)
+        or issue["episode_id"] not in episodes
+        for issue in issues
+    ):
+        raise ValueError("Local bundle plan has an unresolved issue.")
+    conflicts = {issue["episode_id"] for issue in issues}
+    if (
+        len(conflicts) != len(issues)
+        or not isinstance(episode_ids, list)
+        or not episode_ids
+        or any(
+            not isinstance(episode_id, str)
+            or episode_id not in episodes
+            or episode_id in conflicts
+            for episode_id in episode_ids
+        )
+        or len(episode_ids) != len(set(episode_ids))
+    ):
+        raise ValueError("Local bundle resume requires explicit unpublished episodes.")
+    for episode_id in episode_ids:
+        target = resolve_relative_path(
+            plan["translation_root"],
+            episodes[episode_id]["translation_file"],
+            allow_missing=True,
+        )
+        if target.exists():
+            raise ValueError("A selected local bundle translation now exists.")
+    runs_root = Path(workspace).resolve(strict=True) / "Workflow" / "Runs"
+    for episode_id in conflicts:
+        episode = episodes[episode_id]
+        if not has_verified_translation_publication(
+            runs_root,
+            work_id=plan["work_id"],
+            episode_id=episode_id,
+            source_version_id=episode["source_version_id"],
+            source_sha256=episode["source_sha256"],
+            translation_file=episode["translation_file"],
+            translation_root=plan["translation_root"],
+        ):
+            raise ValueError("Existing local bundle translation is not verified.")
 
 
 def build_local_bundle_translation_plan(
