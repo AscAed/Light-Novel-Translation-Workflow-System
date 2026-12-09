@@ -46,4 +46,18 @@
 - 决策流程为先选择架构，再提交设计供负责人批准，然后实施并验证门禁。覆盖导入、知识抽取、翻译、评测和发布入口；未知或无法判定时失败关闭，并证明重试及跨 Provider 路径不能绕过。未完成前不得启动真实内容的 Provider 处理或发布。
 - 上述“不得启动”是当前项目的操作约束，不是已经落地的软件强制门禁。检查到的 local bundle CLI 会在来源计划、review、approval 和单独确认后启动 Provider runner；其他入口也尚未由统一事前语义门禁保护。不得把文档要求误读为代码已阻止外发。
 - 已知本地来源、来源哈希、一般外发授权和 Provider 返回后的内容拒绝，均不能替代上述事前门禁。loopback、synthetic fixture 与结构验证也不构成门禁实现或真实内容批准。
+
+### 已核验的代码入口
+
+| 环节 | 当前入口与行为 | 门禁设计影响 |
+| --- | --- | --- |
+| 本地导入 | [ingest_local_sources.py](../scripts/ingest_local_sources.py) 只归档 catalog 显式列出的本地文件，不请求 Provider。 | 设计需定义导入是仅建立待审来源，还是还要阻止本地归档；至少要在来源进入可执行 bundle 前验证许可。 |
+| 知识抽取与审核 | [auto_extract_knowledge.py](../scripts/auto_extract_knowledge.py) 和 [review_knowledge_candidates.py](../scripts/review_knowledge_candidates.py) 各自构造 Provider 请求并发送章节或知识候选。 | 两个调用链都需校验同一来源许可；知识审核发生在抽取之后，不能替代首次发送前的检查。 |
+| 翻译、AI 审核与返工 | [pipeline.py](../pipeline.py) 的 `UnifiedAgent` 经 `get_openai_client` 或协议适配器发送请求；译文审核/返工复用该 Agent。Provider 的 `ContentBlockedError` 是收到响应后才产生。 | 只在 `UnifiedAgent.call` 加检查不足以覆盖其他调用链；拒绝响应不撤回已发送内容。 |
+| 元数据翻译 | [generate_metadata_translation_candidate.py](../scripts/generate_metadata_translation_candidate.py) 核验 Provider 路由并创建客户端；[metadata_translation_executor.py](../metadata_translation_executor.py) 执行独立 chat 请求。 | 这是独立请求路径，必须显式继承被批准的 bundle/许可范围，或明确排除在策略外。 |
+| 嵌入、Decision 与模型辅助评测 | [embedding_provider.py](../embedding_provider.py) 使用独立 Gemini/OpenAI 客户端；[gemini_decision.py](../gemini_decision.py) 直接建立 Gemini 客户端；[tm_decision_trial.py](../tm_decision_trial.py) 将 query、原文候选及译文发送给 Decision；[gemini_embedding_batch.py](../gemini_embedding_batch.py) 可提交 Gemini 批量嵌入任务。 | 这些路径绕过 `get_openai_client`；每个发送入口和重试/恢复路径都要验证许可。离线评测模块本身不等于这些 Provider 辅助评测调用。 |
+| 审核与发布 | [translation_review.py](../translation_review.py) 要求包括 `sensitive_content` 在内的全部人工审核项通过后才发布译文；[story_summary_review.py](../story_summary_review.py) 使用独立审核回执和来源摘要发布概要。 | 现有回执能阻止未完成审核的发布，但没有绑定统一的 bundle 内容许可；发布前仍须核验许可与当前来源/派生产物身份。 |
+
+- `utils.require_provider_data_authorized` 校验 Provider、模型和声明的数据类别；函数不接收待发送正文、来源版本或 bundle SHA-256，因此本身不构成语义分类器或哈希许可校验器。
+- 代码不存在一个涵盖上述全部路径的共同请求传输层。后续设计需列出每个入口的许可校验位置，并覆盖 route fallback、checkpoint retry、batch submit/resume 和本地发布。
 - 历史消息仅用于说明风险来源，不推导任何内容类别授权。本节不保存作品正文或译文。
