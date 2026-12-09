@@ -1,6 +1,6 @@
 # 本地来源接入正式 Bundle 方案
 
-> 状态 `部分实现`。L0/L1 已完成。L2 双版本通过结构检查，独立人工验收待办。L3 bundle 完整性与 freshness 回归已补。L4 已用合成计划和已审核知识夹具，通过 runner 与真实流水线连接本机 mock，验证选话草稿和恢复。Windows TTY 实测到确认取消。真实 Provider 翻译仍待验证。
+> 状态 `部分实现`。L0/L1 已完成。L2 双版本通过结构检查；本地 AI 日中 reviewer 设计待批，尚未执行，低置信/冲突时升级人工。L3 bundle 完整性与 freshness 回归已补。L4 已用合成计划和已审核知识夹具，通过 runner 与真实流水线连接本机 mock，验证选话草稿和恢复。Windows TTY 实测到确认取消。真实 Provider 翻译仍待验证。
 
 ## 目标与现状
 
@@ -36,7 +36,7 @@
 | --- | --- | --- |
 | L0 基线 | `已验证` 核对 checkout、工作区、样本路径和摘要，检查 Python/依赖及已有测试入口。 | 2026-12-08 状态记录于 [handoff](../.ai/HANDOFF.md)；原始材料仅核对清单和 SHA-256。 |
 | L1 本地契约 | `已验证` 定义 local v2，统一目录视图验证元数据、唯一路径、有序位置、章节完整覆盖；保留 v1 导入和 Kakuyomu v3。 | `tests.test_source_catalog`、本地导入和双版本/bundle 定向测试通过；归档保留目录字节及 SHA-256，拒绝冲突覆盖。 |
-| L2 双版本 | `部分实现` 由统一目录视图生成 AI 与人读版，绑定索引和来源哈希。依赖 L1。 | 忽略区样本 2 章/4 话导出并经只读 validator 验证；内容人工抽查仍待完成。 |
+| L2 双版本 | `部分实现` 由统一目录视图生成 AI 与人读版，绑定索引和来源哈希。依赖 L1。 | 忽略区样本 2 章/4 话导出并经只读 validator 验证；隔离的本地 AI 日中/格式 reviewer 尚待设计批准、实现和运行，疑难项再升级人工。 |
 | L3 bundle | `已验证` 导出 raw、AI、人读 bundle，并用同一 verified loader 复核 local 来源。依赖 L2。 | 本机样本 loader 返回 `verified`、4 话；local catalog、来源正文改变、缺话和 AI 派生产物过期的拒绝回归通过。 |
 | L4 下游闭环 | `部分实现` local v2 verified bundle 可派生计划，CLI 执行器复核 review、approval 与 bundle freshness，再沿现有 pipeline 契约运行。依赖 L3。 | 本地计划 4/4 来源通过结构验证，CLI 执行参数与确认门禁有回归。runner 用真实流水线和 loopback 验证全书知识绑定、单话草稿及同 run 恢复。Windows TTY 的计划预检及确认取消已实测。 |
 | L5 真实试点 | `计划` AI 辅助审阅材料/配置并准备知识候选；配置所有者核实其有权确认的外发及运行条件。执行前必须具备绑定当前 bundle 的已审核全书 summary、chapter knowledge 与 glossary，再按既有门禁决定是否调用。依赖 L4 和[评测方案](translation-system-evaluation-plan.md#2026-12-08-原创短篇试点准备)。 | 用户决定金额预算上限不设置；按次记录可获得的 usage/费用，未知保持未知。逐步执行所选话目，复核后再决定后续范围并完成独立质量验收；此前调用记录对账按用户要求不在范围内。 |
@@ -55,7 +55,7 @@ L0–L4 的结构和合成验证适用于当前本地 CLI 与仓库测试条件�
 
 ## 试点操作边界与待确认
 
-- AI 对本地原文/双版本格式及现有路由、授权、tokenizer、预算配置做过辅助审阅；该审阅不能替代人工日中验收、配置所有者对授权和接收方的确认，或真实服务核验。`ReviewerOnly/` 不进入知识抽取、翻译提示或其他生成请求；现有校准集含答案和中文候选，只供评审练习。
+- 既有 AI 探索性审阅曾查看 `ReviewerOnly/`，不能作为独立 L2 评审或验收证据。未来 AI L2 reviewer 必须隔离该目录及答案材料；负责人已选择 AI 首审、低置信或冲突时升级人工，具体契约见[安全设计稿](superpowers/specs/2026-12-09-local-ai-content-safety-and-l2-review-design.md)。配置所有者对外发授权/接收方的确认与真实服务核验仍独立保留。
 - 首轮使用用户已配置的 API 池及当前职责路由，首话和第二话复盘后再决定余下两话；不以两套生成模型做全流程对照。实际接收方、外发类别、用途、可用性和审核路由独立性须在调用前按现有门禁核实。
 - 用户决定金额预算上限暂不设置；现有按次、token、安全、来源和审核门禁仍适用。价格、usage 和账单不可得时记录未知，不记为零。
 - 2026-12-09 本地 profile 非秘密诊断显示 schema v14 结构有效但低于代码当前 v15；未执行迁移。JYQF `gemini-3.6-flash` 绑定初译、校对、返工、反思、风格、知识、标注和元数据翻译；JOJO `gpt-6.1-terra` 绑定知识审核与终审，profile fallback 为空。两个 pool grant 都声明 `source_text`、`translation_text`、`book_knowledge`；这些是本地配置授权声明，不是服务商或数据主体授权证明。当前 exact-capability route selector 返回空：JYQF tokenizer 状态为文件摘要匹配但兼容性 `approximate`，JOJO tokenizer 兼容性 `unknown`；能力来源均为未认证登记。JOJO 来源声明日期 2026-12-12 晚于当前日期 2026-12-09，须由配置所有者核实。诊断未读取凭据、联网或验证接收方、模型身份、配额、价格和远端能力。
@@ -68,19 +68,19 @@ L0–L4 的结构和合成验证适用于当前本地 CLI 与仓库测试条件�
 - `2026-12-09 离线知识预算预检` 使用当前已验证的 local v2 bundle 和本地 `KNOWLEDGE_MODEL` 登记，显式允许 `gemini-3.5-flash` tokenizer 近似估算 `gemini-3.6-flash`。报告为 4 话、169 段、7,175 输入字符、29,895 estimated input tokens、1 个 extraction batch、minimum 1 provider call；`provider_calls_made=0`、`files_written=0`、`source_text_included=false`。按用户决定未设金额 cap，也未配置价格，因此 `provider_cost_estimate=null`，不表示免费。估算参数为 100,000 字符上限、1,000,000 context、1,048,576 model input、65,536 output、65,536 safety margin、1,024 message overhead、最多 100 calls；字符、margin、overhead 和 call 上限是本次规划输入，不是服务端保证。能力登记 `source_kind=unknown`，profile schema v14；不证明模型身份、token 计数精度、请求容量、授权、接收方或可用性。此预检仅证明当前本地 bundle 与登记可生成一份 approximate、无价格信息的计划，不批准真实抽取。
 - 未发送 Provider 请求。此前两次 JYQF 调用对账按用户明确要求排除在本任务和试点前置项之外。
 - 本计划不启用可选 Embedding/Decision 实验作为默认前置，也不改变其各自授权和评测门禁。公开作品的后续试验另核对当前作品版本、接收方和适用许可；旧试点记录不等于新批准。
-- `内容安全前置` 真实内容处理所需的 fail-closed 架构尚待负责人选择：冻结 bundle 的人工预审与哈希许可，或纯本地分类器并将不确定项转人工。选择后还须批准设计、实现覆盖导入/知识/翻译/评测/发布的门禁，并验证重试及跨 Provider 不可绕过。L4 local bundle 方案 B 不构成这项架构选择。当前“不得发送”的要求是操作规则，代码尚未强制执行；因此不得据此将现有 CLI 理解为已具备门禁。见[安全记录](security-notes.md#内容安全门禁待决2026-12-09)。
+- `内容安全前置` 已选本地 AI 分类、不确定时升级人工；安全设计待批准，尚无覆盖全入口的代码门禁。设计验收前不得处理或发送真实作品内容。该分类器不自动联网，不能替代 route/data grant。见[安全设计稿](superpowers/specs/2026-12-09-local-ai-content-safety-and-l2-review-design.md)。
 
 ## 2026-12-09 AI 辅助材料审阅
 
-- `范围` 本地检查四话当前 `SourceInput`、`HumanEdition-v3` 与 `RAWs_AI-v3`，并读取评测者指南以理解预期歧义和格式范围；没有调用 Provider、外部工具或写入作品目录。由于审阅者看过 `ReviewerOnly/reviewer-guide.md`，本次不是盲审、独立金标或质量验收，不能替代未接触参考材料的人类日中评审。
+- `范围` 本地检查四话当前 `SourceInput`、`HumanEdition-v3` 与 `RAWs_AI-v3`，并读取评测者指南以理解预期歧义和格式范围；没有调用 Provider、外部工具或写入作品目录。由于审阅者看过 `ReviewerOnly/reviewer-guide.md`，本次属于有参考材料的探索性检查，不能作为后续隔离 AI L2、独立盲审或质量验收的证据。
 - `结构与格式观察` 只读 `scripts/validate_source_editions.py` 返回 `verified`、4 话；catalog SHA-256 为 `0aad64ca485a2338c7f8e9b5c2377d375a0ad37aa482849a07d729bbefa8f2ab`，human index 为 `04178f75722b45f4f0caac976cf034215148e8e9bbfce12ce685960c659cd396`，AI index 为 `ce80fa5270c5091ed9d26d47f49c0a49e9aad4f1711f8b38885c63d63bf494df`。抽查可见 3 处 ruby 在人读版转为 HTML ruby、AI 版保留读音记法；第 4 话旁点转为 `text-emphasis` 标记。标题/话序一致，段落缩进按双版本规则分别保留和省略。未在目标阅读器中检查 HTML/CSS 的实际显示。
-- `待人工复核` ep02 关于雨后鞋底附水的措辞读起来略不自然；ep02 至 ep03 灯回忆祖母雨伞来源的时间表达应对照原意核实；全篇“十分”的十分钟/充分/十个圆点双关有意不解答，但第 4 话的圆点解释是否显得牵强应由日语评审决定。以上是 AI 阅读疑点，不是已确认缺陷。
+- `待 AI L2 复核` ep02 关于雨后鞋底附水的措辞读起来略不自然；ep02 至 ep03 灯回忆祖母雨伞来源的时间表达应对照原意核实；全篇“十分”的十分钟/充分/十个圆点双关有意不解答，但第 4 话的圆点解释是否显得牵强也需评估。以上是探索性阅读疑点，不是已确认缺陷；按已选流程由隔离 AI reviewer 首审，低置信、冲突或无法自动判断项再升级人工。
 - `结论边界` 当前证据支持结构与派生格式校验通过；不支持日语自然度、剧情连贯、中文翻译质量或读者呈现已验收。作品仍是未冻结草稿。
 
 ## 试点验收输入
 
 | 负责人 | 输入与验收 |
 | --- | --- |
-| 独立日中评审 | 以当前冻结快照的原文和两版产物评审四话。先记录自然度、标题、换行、ruby、旁点在每话的通过或阻断，再核对 AI 标出的语义疑点。记录快照身份、评审范围、结论和目标阅读器及版本。独立评审开始前隔离 `ReviewerOnly/`。 |
+| 本地 AI L2 | 设计与安全门禁完成后，对冻结 bundle 的原文和候选译文做隔离日中评审，检查忠实度、遗漏/增译、自然度、术语、标题、ruby、旁点和换行；ReviewerOnly/答案材料不得进入 reviewer 上下文。将回执绑定 bundle/候选摘要。仅低置信、结果冲突及无法自动验证的阅读器呈现问题升级人工。 |
 | 配置所有者 | 按生成、知识审核和终审职责提供已确认的接收方、上游与计费层、外发类别、用途及数据使用条件。核实 JOJO 的日期和 tokenizer 来源，明确 JYQF 的近似 tokenizer 是否适用于所选操作。凭据留在现有凭据存储中。 |
 | 试点执行者 | 以上前置满足后，按现有流程准备并审批当前 bundle 的全书 summary 和 glossary，以及所选话的 chapter knowledge。确认完整计划 review 和回执有效后执行首话，记录 run ID、bundle/plan 摘要、可得 usage 与费用、最终审阅和读者呈现。 |

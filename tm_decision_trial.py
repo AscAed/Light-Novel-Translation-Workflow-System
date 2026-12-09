@@ -1596,13 +1596,13 @@ def execute_trial(
             provider_data_policy = parse_provider_data_policy(
                 os.environ[_PROVIDER_POLICY_ENV]
             )
+            require_provider_data_authorized(
+                DECISION_PROVIDER,
+                {"source_text", "translation_text"},
+                provider_data_policy,
+                model_id=DECISION_MODEL,
+            )
             if not os.environ.get(_DECISION_KEY_ENV):
-                require_provider_data_authorized(
-                    DECISION_PROVIDER,
-                    {"source_text", "translation_text"},
-                    provider_data_policy,
-                    model_id=DECISION_MODEL,
-                )
                 from api_pool_runtime import get_runtime_profile_credential
 
                 api_key = get_runtime_profile_credential("decision")

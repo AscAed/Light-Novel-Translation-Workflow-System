@@ -38,14 +38,15 @@
 - 自检保留“内容拦截即停止”的实现边界，删除明确放宽安全阈值的 Gemini 参数，并移除提示模型忽略敏感题材限制的全局指令。普通调用错误仍须由操作者显式开启 Gemini 回退，回退会把同一请求发送给另一 Provider。
 - CLI 目前在首个失败章节抛出错误并结束运行；失败章节跳过、继续后续章节和可恢复任务状态尚未实现。相关用户体验见[决策 D-06](decisions/README.md)。
 
-## 内容安全门禁待决（2026-12-09）
+## 内容安全方案已选、设计待批（2026-12-09）
 
 - 可访问的历史 chat `翻译工作流开发实施（旧2）` 记录了一条要求将涉及未成年人的性内容纳入翻译和出版链的消息。该历史消息不是本项目安全策略、内容处理授权或合规依据；本记录不保存相关作品材料。
 - 对仓库 Python 源码和当前 Markdown 文档检索了未成年人/性内容相关术语，未找到覆盖翻译、知识抽取、评测与发布入口的明确本地语义预检规则。`pipeline.py` 的 `UnifiedAgent.call` 对 Provider 返回的 `ContentBlockedError` 直接停止；`tests/test_pipeline_contracts.py::test_content_filter_does_not_trigger_provider_failover` 与 `test_jojo_auth_contract_and_content_errors_do_not_fall_back` 验证拦截响应不会触发跨 Provider fallback。这些只覆盖 Provider 已返回拦截信号，不证明发送前分类或所有工作流入口都能识别该类内容。
-- `需要人类决策` 真实内容处理前置的安全架构尚未选择。方案 A：先冻结 bundle，由人工预审并签发绑定 bundle 哈希的许可；方案 B：使用纯本地分类器，分类不确定时转人工。local bundle 的计划/审批方案 B 与此选择无关。
-- 决策流程为先选择架构，再提交设计供负责人批准，然后实施并验证门禁。覆盖导入、知识抽取、翻译、评测和发布入口；未知或无法判定时失败关闭，并证明重试及跨 Provider 路径不能绕过。未完成前不得启动真实内容的 Provider 处理或发布。
+- `已决定` 负责人选择方案 B：纯本地 AI 分类；分类不确定时停止并升级人工。L2 采用 AI 首审以减少常规人工投入，优先本地运行；不得因模型不可用而自动回退到远端 reviewer。
+- `需要人类批准` 详细设计见[本地 AI 安全与 L2 设计稿](superpowers/specs/2026-12-09-local-ai-content-safety-and-l2-review-design.md)，目前尚待批准。批准后实施并验证覆盖导入、知识抽取、翻译、评测、重试/fallback、批量恢复和发布的全入口 fail-closed 门禁。验证完成前不得启动真实内容的 Provider 处理或发布。
 - 上述“不得启动”是当前项目的操作约束，不是已经落地的软件强制门禁。检查到的 local bundle CLI 会在来源计划、review、approval 和单独确认后启动 Provider runner；其他入口也尚未由统一事前语义门禁保护。不得把文档要求误读为代码已阻止外发。
 - 已知本地来源、来源哈希、一般外发授权和 Provider 返回后的内容拒绝，均不能替代上述事前门禁。loopback、synthetic fixture 与结构验证也不构成门禁实现或真实内容批准。
+- AI L2 是质量审查，不是内容安全许可、人工认证或 Provider 授权。未来 reviewer 必须隔离 `ReviewerOnly/` 与答案材料；本地模型、策略和回执摘要均须固定并版本化。
 
 ### 已核验的代码入口
 

@@ -4,4 +4,5 @@ numpy
 openai
 tokenizers
 prompt_toolkit>=3.0.53,<4
+PyYAML>=6.0.2,<7
 keyring>=25.7,<26; sys_platform == "linux"

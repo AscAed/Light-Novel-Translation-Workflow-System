@@ -4,10 +4,10 @@
 
 - 日期：2026-12-09。
 - 仓库：`D:\OWN\Programming\AI\TranslatorAI\Light Novel Translation Workflow System`。
-- 分支：`codex/translation-workflow-audit-20261117`；本轮基线 HEAD 为 `744d5dd`，开始时存在多项已有改动。本轮按用户授权复核并整理目标改动提交；未重置、清理或覆盖。恢复时先以 `git status --short --branch` 和 `git log -1` 核对实际状态。
+- 分支：`codex/translation-workflow-audit-20261117`；本次续验基线为 `c2445aa`，开始时工作区干净、分支领先远端 3 个提交；前序提交完整保留。恢复时先以 `git status --short --branch` 和 `git log -1` 核对当前状态。
 - 目标：按 local-source bundle 路线推进翻译工作流，逐项区分代码事实、验证结果、AI 辅助判断和待确认事项。
 - 权威路线与证据：[项目现状](../docs/project-status.md)、[路线图](../docs/roadmap.md)、[local bundle 方案](../docs/local-source-bundle-plan.md)、[开发与验证](../docs/development.md)、[工作区与工具](../docs/workspace-tools.md)。
-- 会话记录复核：Codex app 可访问当前 chat 和同项目近期记录。`梳理项目进展并完善文档` 说明 local bundle 最初处于文档方案阶段；GitHub 当前记录 PR #71 已合并，GitHub API 的合并时间为 `2026-12-07T16:29:20Z`（中国时间 2026-12-08），合并提交 `27967b7`。早期文档体系、计划和实施 chats 已读取最近一轮，但更早引用未完整回放；历史记录只作时间线线索。`翻译工作流开发实施（旧2）` 有一条不安全内容处理请求的历史消息；它不是本项目安全策略或内容授权。当前仓库未找到覆盖各工作流入口的本地语义拒绝规则。详见[安全记录](../docs/security-notes.md#内容安全门禁待决2026-12-09)。当前 Git 需通过单次 `-c safe.directory=...` 查询；没有改全局 Git 配置。
+- 会话记录复核：Codex app 可访问当前 chat 和同项目近期记录。`梳理项目进展并完善文档` 说明 local bundle 最初处于文档方案阶段；GitHub 当前记录 PR #71 已合并，GitHub API 的合并时间为 `2026-12-07T16:29:20Z`（中国时间 2026-12-08），合并提交 `27967b7`。早期文档体系、计划和实施 chats 已读取最近一轮，但更早引用未完整回放；历史记录只作时间线线索。`翻译工作流开发实施（旧2）` 有一条历史安全风险消息；它不是本项目授权依据。当前仓库未找到覆盖各工作流入口的本地语义拒绝规则。安全决策与待批设计见[安全记录](../docs/security-notes.md)及[设计稿](../docs/superpowers/specs/2026-12-09-local-ai-content-safety-and-l2-review-design.md)。当前 Git 需通过单次 `-c safe.directory=...` 查询；没有改全局 Git 配置。
 
 ## 已完成
 
@@ -29,25 +29,25 @@
 - 已复现并修复 runner 选话后流水线以子集复验全书摘要的问题。local v2 E2E 经 runner 调用真实流水线和本机 mock，验证缺摘要拒绝、两话只写所选一话草稿和 TM、相同 run 恢复无需重译。修复后全量单测 1,823 通过、11 跳过，loopback E2E 8 项通过。四话试点仍为 `ready_for_review`，只读重建的计划摘要与原值一致。执行和验证见[选话执行续验](../docs/development.md#2026-12-09-local-bundle-选话执行续验)。
 - 本轮审查发现 local bundle CLI 仅接受 `ready_for_review`；目标译文已存在时重建计划为 `blocked`，该入口无法续跑其他待处理话目。通用 Kakuyomu runner 与 approval verifier 对仅有目标冲突另有恢复分支。当前将其记录为限制，未接通执行路径；真实 Provider 路径须先完成安全架构决策、设计与全入口验证。
 - `2026-12-09 项目自检续验` 缺失已绑定计划回归 1 项通过；全量单测复跑 1,835 项、1,824 通过、11 跳过、0 失败（211.856 秒）；loopback E2E 8 项通过（241.481 秒）。首轮全套单测有一次 Gemini Decision loopback 连接重置，隔离用例及全量复跑均通过，根因未确认。`pip check`、`pip-audit`、CLI help、变更 Python 编译、227 个 Markdown 相对链接和 `git diff --check` 均通过。当前 `.venv` 的 `google-genai` 3.7.0、`openai` 3.50.0 低于索引版本；未升级，详见[开发记录](../docs/development.md#2026-12-09-项目自检续验)。
-- 本轮自检报告：[2026-12-09 项目自检](../docs/audits/2026-12-09-project-self-check.md)。未调用 Provider、未读取本地作品正文/译文/profile/凭据；安全门禁仍是未实现的代码控制及待决架构。
+- 本轮自检报告：[2026-12-09 项目自检](../docs/audits/2026-12-09-project-self-check.md)。未调用 Provider、未读取本地作品正文/译文/profile/凭据；安全架构 B 已选，详细设计待批准，门禁代码仍未实现。
 
 ## 未完成与待确认
 
-- L2：由未接触 reviewer-only 参考的日中评审确认日语自然度、双版本 ruby/旁点、标题和换行，并在目标阅读器检查实际呈现；AI 标出的措辞、回忆时间和“十分”双关疑点供其核对。
+- L2：负责人已选择隔离本地 AI 首审，检查日中质量、双版本 ruby/旁点、标题和换行；低置信、冲突及无法自动检查的阅读器呈现再升级人工。此前探索审阅曾接触 reviewer-only 参考，不能作为 L2 结果。
 - L4：runner 到本机 mock 的执行已通过。确认后 TTY 执行、真实网络/API 和真实翻译待验证。
 - L5/L6：由配置所有者确认实际接收方、外发类别授权和当前运行条件；核实 Gemini tokenizer 的近似匹配是否适用；JOJO profile 声明来源日期 2026-12-12 晚于当前日期，须核实。凭据、连通性、模型身份、额度、价格与真实服务能力未知。
 - 当前忽略区试点没有 `Knowledge/` 目录；runner 要求完整 bundle 绑定的已审核全书 summary，并启用 reviewed chapter knowledge/glossary 门禁。未提供时返回 `full_book_knowledge_required`，E2E 已覆盖拒绝路径。需按现有知识候选/审核流程准备并审批材料，不能把 TTY 合成 review 当作知识批准。
 - 当前非秘密 API pool 诊断：profile schema v14 有效但低于代码 v15；JYQF `gemini-3.6-flash` tokenizer compatibility 为 approximate，JOJO `gpt-6.1-terra` 为 unknown，exact-tokenizer selector 无匹配项。显式允许近似 tokenizer 时，知识职责可绑定登记并通过离线预检，但不构成精确能力或服务端验证。两个 active pool grants 都含 `source_text`、`translation_text`、`book_knowledge`，仅是本地授权声明；Decision/Embedding 绑定也存在，实际是否启用须按项目 config 核对。费用/usage 未知，金额上限按用户决定不设置。
 - 真实 Provider 翻译和独立双语质量验收未进行。金额上限按用户决定不设置，但其他按次、token、安全、来源及审核门禁仍有效。
 - 此前 JYQF 调用记录对账按用户明确要求排除在范围之外。
-- 会话记录和项目文档都支持用户已选择 L4 方案 B、金额预算上限暂不设置、尽量采用 AI 辅助可判定审阅的方向；AI 审阅仍不替代独立盲审或配置所有者授权确认。
-- 工作流安全阻塞：真实内容处理前的 fail-closed 架构尚待负责人选择。当前禁止发送真实内容是操作要求，代码没有强制执行的全入口语义拒绝门禁。L4 bundle 方案 B 与安全架构无关。负责人选择 A（冻结 bundle 人工预审并签发 hash-bound 许可）或 B（纯本地分类器，不确定时转人工）后，先批准设计，再实现导入/知识/翻译/评测/发布门禁，并验证重试和跨 Provider 不可绕过。完成前不发送真实作品内容给 Provider。见[安全记录](../docs/security-notes.md#内容安全门禁待决2026-12-09)。
+- 会话记录和项目文档都支持用户已选择 L4 方案 B、金额预算上限暂不设置、以 AI 辅助减少常规人工审阅。负责人已另选安全架构 B：纯本地 AI 分类、不确定时升级人工；L2 采用隔离的 AI 首审，设计待批。AI 审阅不替代配置所有者授权确认。
+- 工作流安全阻塞：本地 AI 安全门禁与 L2 reviewer 设计稿待批准，代码尚未强制执行全入口拒绝。批准前不处理或发送真实作品内容。批准后实施 bundle/payload 摘要绑定，覆盖导入、知识、翻译、评测、重试/fallback、批量恢复及发布，并验证 fail-closed。见[安全设计](../docs/superpowers/specs/2026-12-09-local-ai-content-safety-and-l2-review-design.md)。
 
 ## 下一步原子动作
 
-1. 恢复时先运行 `git status --short --branch` 并核对当前改动；再由负责人选择内容安全架构 A 或 B。选择后先提交设计供批准，不得把 L4 bundle 方案 B 当作该安全决策。
-2. 安全设计批准后，实现覆盖导入、知识抽取、翻译、评测和发布的 fail-closed 门禁；覆盖未知/不确定拒绝及重试、跨 Provider 不可绕过。门禁验收前不发送真实作品内容给 Provider。
-3. 按[试点验收输入](../docs/local-source-bundle-plan.md#试点验收输入)收集未接触 reviewer-only 参考的日中评审，以及配置所有者对接收方、类别授权、JOJO 日期异常和 tokenizer 适用性的确认。
+1. 恢复时先运行 `git status --short --branch`，再审阅并批准[本地 AI 安全与 L2 设计稿](../docs/superpowers/specs/2026-12-09-local-ai-content-safety-and-l2-review-design.md)。
+2. 设计获批后评估本地模型/运行时及离线、摘要固定和 Windows 兼容证据，再实现全入口 fail-closed 分类门禁；门禁验收前不处理或发送真实作品内容。
+3. 门禁完成后运行隔离的本地 AI L2 日中和格式评审；ReviewerOnly/答案材料不得进入 reviewer 上下文。只将低置信、结果冲突及无法自动验证的阅读器呈现问题升级人工；同时由配置所有者确认接收方、类别授权、JOJO 日期异常和 tokenizer 适用性。
 4. 内容安全门禁与上述配置确认完成后，按既有候选审核流程准备并审批 bundle-bound 全书 summary、chapter knowledge 和 glossary；当前离线预检使用 approximate tokenizer 且无价格数据。
 5. 前置齐备后，先复验当前 TTY 计划、review、receipt 与选话范围，再按 episode ID 受控执行；记录可得 usage、费用、失败与人工质量结果。
-6. 若后续修改代码或测试，复跑定向与全量验证，更新[开发与验证](../docs/development.md)和本交接；真实 Provider、人工验收和部署只按实际证据报告。
+6. 若后续修改代码或测试，复跑定向与全量验证，更新[开发与验证](../docs/development.md)和本交接；真实 Provider、AI L2、人工升级和部署只按实际证据报告。

@@ -7,6 +7,7 @@
 - 支持矩阵：仓库 CI 当前配置 Windows/Ubuntu 与 Python 3.14。
 - 当前本机验证环境：Windows、Python 3.14.7、项目 `.venv`。
 - 直接依赖：`requirements.txt`。项目没有 lock 文件；其中多项依赖未设版本上限，跨时间安装不保证得到相同解析结果。
+- Serena 恢复验证脚本通过 `scripts/serena_recovery_prepare_home.py` 直接使用 PyYAML；该包在 `requirements.txt` 中显式声明，不依赖其他包的传递安装。
 - Windows 的 Linux 条件依赖 `keyring` 不适用；它未安装不表示 Windows 环境不完整。
 
 新建环境：
@@ -85,7 +86,7 @@ git diff --check
 - `静态与文档检查` local runner/CLI/计划模块及相关测试 `py_compile` 通过，`git diff --check` 通过；本轮更新的 6 个 Markdown 文件中本地链接目标 0 个失效。
 - `初版 E2E` runner 使用合成 pipeline，直接调用 `TranslationPipeline` 的 loopback 翻译另行验证。当前回归已把两段接通，见[选话执行续验](#2026-12-09-local-bundle-选话执行续验)。
 - `Windows TTY smoke` `.venv\Scripts\python.exe run_translator.py --line-mode`：交互菜单进入 local bundle 执行入口，对 4 话计划选择 `ep01,ep02`，临时 synthetic review/receipt/config 通过本地预检，摘要显示 2/4 话；输入 `no` 后 CLI 明确报告取消且 Provider 未被调用，返回菜单并退出。此项验证范围选择、提示顺序、TTY 输入和取消门禁；临时 review 的 synthetic pass 值不代表实际内容审核或有效审批。
-- `当前缺口` 确认后 TTY 执行、真实 Provider 和真实译文待验证。L2 人工日中及 ruby、旁点、标题、换行和目标阅读器呈现仍须抽查。
+- `当前缺口` 确认后 TTY 执行和真实 Provider 待验证。L2 已选择本地 AI 首审，设计待批且尚未运行；日中质量、ruby、旁点、标题、换行及目标阅读器呈现均未验收，低置信或无法自动检查项再升级人工。
 - `TTY harness 边界` 仓库现有 `tests/run_windows_temporary_api_translation_tui_smoke.py` 仍只驱动通用 `/translation-run`，不覆盖 local bundle prompts。本次以行模式交互终端手工完成了 local 专用提示路径；所用计划位于忽略区，config 为空、review/receipt 是临时 synthetic fixture，且在 Provider 确认处取消。没有新增自动化 TTY harness。
 - `试点前置` 当前忽略区 `synthetic-lantern/Knowledge/` 不存在；runner 要求与完整 bundle 绑定的已审核全书 summary，并启用 reviewed chapter knowledge/glossary 门禁。缺失时返回 `full_book_knowledge_required`；mock E2E 有拒绝回归。当前 profile 只完成了本地非秘密诊断，provider/tokenizer/授权/价格仍未验证。
 - `当前 bundle 校验` `.venv\Scripts\python.exe scripts\validate_source_editions.py --source-root projects\synthetic-lantern\SourceArchive-v3 --catalog catalog.json --human-root projects\synthetic-lantern\HumanEdition-v3 --ai-root projects\synthetic-lantern\RAWs_AI-v3`：`verified`，4 话；catalog、human index、AI index 摘要见[AI 辅助审阅记录](local-source-bundle-plan.md#2026-12-09-ai-辅助材料审阅)。
@@ -132,4 +133,14 @@ git diff --check
 - `bundle 集成用例` 知识抽取/审核/发布路径用例使用 `AsyncMock` 客户端、synthetic route 与 `provider.invalid` 地址；API key 读取和外部 client 构造均被替换，本次没有真实 Provider 请求。
 - `当前双版本校验` `.venv\Scripts\python.exe scripts\validate_source_editions.py --source-root projects\synthetic-lantern\SourceArchive-v3 --catalog catalog.json --human-root projects\synthetic-lantern\HumanEdition-v3 --ai-root projects\synthetic-lantern\RAWs_AI-v3`：`verified`，4 话；catalog、human index、AI index 摘要与[本地来源方案记录](local-source-bundle-plan.md#2026-12-09-ai-辅助材料审阅)一致。
 - `当前来源 manifest` `.venv\Scripts\python.exe scripts\validate_source_manifest.py --root projects\synthetic-lantern\SourceArchive-v3 --manifest source_manifest.json`：13/13 文件摘要通过。
-- `边界` 这些测试和验证确认来源/派生产物身份及拒绝回归；不验证日语自然度、中文译文质量、目标阅读器呈现、内容安全许可或真实 Provider 能力。独立日中人工验收仍待完成。
+- `边界` 这些测试和验证确认来源/派生产物身份及拒绝回归；不验证日语自然度、中文译文质量、目标阅读器呈现、内容安全许可或真实 Provider 能力。AI 优先 L2 设计已选但尚未批准、实现或运行。
+
+## 2026-12-09 授权、依赖与 AI 评审设计续验
+
+- `Decision 授权` 复核发现 `tm_decision_trial.execute_trial` 原本只在环境中没有 Decision key 时调用 `require_provider_data_authorized`；直接带 key 的 binding 会跳过该检查。生产 binding 当前以 `include_credential=False` 加载，因此未证实正常 CLI 路径存在凭据来源绕过；仍将授权检查移到取凭据分支之前，令所有凭据来源共用门禁。回归把合成 key 与缺失 grant 组合，确认在写 intent、调用 rerank 或取 profile credential 前拒绝。
+- `依赖` `scripts/serena_recovery_prepare_home.py` 直接 `import yaml`，且由 Serena 恢复脚本实际调用；此前 PyYAML 仅通过传递依赖提供。现已在 `requirements.txt` 显式声明 `PyYAML>=6.0.2,<7`。以合成 Serena 配置执行该 helper，YAML 读取/写回通过；没有使用真实项目配置。
+- `定向测试` `.venv\Scripts\python.exe -m unittest tests.test_tm_decision_trial -q`：26 项通过；新增缺 grant + 直接 key 的拒绝覆盖。
+- `全量单测` `.venv\Scripts\python.exe scripts\run_unit_tests.py`：1,835 项运行，1,824 通过、11 跳过、0 失败，207.576 秒，退出码 0。
+- `静态检查` `.venv\Scripts\python.exe -m pip check`、变更 Python 文件 `py_compile` 与 `git diff --check` 通过。PyYAML 本机版本为 6.0.4。
+- `设计审查` 独立只读 builder check 提出阈值、最终 payload 摘要、操作系统隔离、人工状态转换和 L2 模型资格五项关键问题；设计稿已补充这些前置条件及对应拒绝测试。安全/质量设计仍待负责人批准。
+- `范围` 本续验没有重跑 loopback E2E；前序基线 8 项 E2E 不宣称覆盖本次 Decision 授权改动。没有读取作品正文、译文、ReviewerOnly、API profile 或凭据；没有调用真实 Provider、发布或部署。
