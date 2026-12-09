@@ -1863,9 +1863,12 @@ def get_openai_client(
             timeout=request_timeout,
             max_retries=max_retries,
         )
+    from outbound_content_safety import guarded_httpx2_async_event_hooks
+
     http_client = DefaultAsyncHttpxClient(
         timeout=request_timeout,
         follow_redirects=False,
+        event_hooks=guarded_httpx2_async_event_hooks(),
     )
     client_options = {}
     if max_retries is not None:
@@ -1925,22 +1928,6 @@ class UnifiedAgent:
                 False,
             ),
         )
-        api_key = get_api_key(route.api_key_env)
-        
-        client_options = {}
-        if max_retries is not None:
-            client_options["max_retries"] = max_retries
-        if getattr(route, "allow_insecure_http", False):
-            client_options["allow_insecure_http"] = True
-        client = get_openai_client(
-            route.base_url,
-            api_key,
-            provider_id=route.provider_id,
-            data_categories=self.data_categories,
-            model_id=request_model,
-            protocol=route.protocol,
-            **client_options,
-        )
         messages = [
             {"role": "system", "content": system_instr},
             {"role": "user", "content": prompt}
@@ -1963,14 +1950,38 @@ class UnifiedAgent:
             endpoint=resolved_base_url,
             protocol=route.protocol,
         ))
-        response = await client.chat.completions.create(
-            model=request_model,
-            messages=messages,
-            temperature=self.temperature,
-            top_p=self.top_p,
-            response_format=response_format,
-            max_tokens=4096,
+        from outbound_content_safety import require_outbound_content_safety
+
+        request_payload = {
+            "model": request_model,
+            "messages": messages,
+            "temperature": self.temperature,
+            "top_p": self.top_p,
+            "response_format": response_format,
+            "max_tokens": 4096,
             **response_options,
+        }
+        require_outbound_content_safety(
+            request_payload,
+            operation="translation_provider_request",
+        )
+        api_key = get_api_key(route.api_key_env)
+        client_options = {}
+        if max_retries is not None:
+            client_options["max_retries"] = max_retries
+        if getattr(route, "allow_insecure_http", False):
+            client_options["allow_insecure_http"] = True
+        client = get_openai_client(
+            route.base_url,
+            api_key,
+            provider_id=route.provider_id,
+            data_categories=self.data_categories,
+            model_id=request_model,
+            protocol=route.protocol,
+            **client_options,
+        )
+        response = await client.chat.completions.create(
+            **request_payload,
         )
         
         choice = response.choices[0]
@@ -2028,6 +2039,24 @@ class UnifiedAgent:
             model_id=GEMINI_FALLBACK_MODEL,
         )
 
+        request_payload = {
+            "model": GEMINI_FALLBACK_MODEL,
+            "messages": [
+                {"role": "system", "content": system_instr},
+                {"role": "user", "content": prompt},
+            ],
+            "temperature": 0.1,
+            "response_format": (
+                {"type": "json_object"} if self.response_schema else None
+            ),
+            "response_schema": self.response_schema,
+        }
+        from outbound_content_safety import require_outbound_content_safety
+
+        require_outbound_content_safety(
+            request_payload,
+            operation="translation_fallback_request",
+        )
         gemini_key = get_api_key("GEMINI_API_KEY")
         if not gemini_key:
             raise RuntimeError(
@@ -2045,16 +2074,7 @@ class UnifiedAgent:
         )
 
         response = await client.chat.completions.create(
-            model=GEMINI_FALLBACK_MODEL,
-            messages=[
-                {"role": "system", "content": system_instr},
-                {"role": "user", "content": prompt},
-            ],
-            temperature=0.1,
-            response_format=(
-                {"type": "json_object"} if self.response_schema else None
-            ),
-            response_schema=self.response_schema,
+            **request_payload,
         )
 
         choice = response.choices[0]

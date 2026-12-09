@@ -61,6 +61,8 @@ def main():
     test_targets = sys.argv[1:] or ["tests.test_e2e"]
     env = os.environ.copy()
     env["MOCK_SERVER_PORT"] = str(port)
+    env["TRANSLATORAI_TEST_ALLOW_SYNTHETIC_CONTENT"] = "1"
+    env["TRANSLATORAI_TEST_ALLOW_SYNTHETIC_LOOPBACK"] = "1"
     env["GEMINI_API_KEY"] = "mock-test-key"
     env["PROVIDER_DATA_POLICY"] = (
         '{"gemini":["source_text","translation_text","book_knowledge",'
@@ -69,7 +71,11 @@ def main():
     
     print("\nRunning E2E tests...")
     test_proc = subprocess.run(
-        [sys.executable, "-m", "unittest", *test_targets],
+        [
+            sys.executable,
+            os.path.join(project_root, "scripts", "_run_unittest_with_synthetic_mode.py"),
+            *test_targets,
+        ],
         env=env
     )
     

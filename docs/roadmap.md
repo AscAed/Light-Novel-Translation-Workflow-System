@@ -25,9 +25,9 @@ K5-5 的作品级状态本轮未从本地作品数据重新验证。不得把历
 
 ## 本地来源与原创试点
 
-`部分实现` 首轮原创四话已通过 local v2 导入、双版本只读校验、全书 bundle 导出和 loader 验证。来源变更、缺话和派生产物过期的拒绝回归已完成。L4 方案 B 接通了计划、review/approval 和执行入口。两话合成 E2E 经 runner 驱动真实流水线，在本机 mock 下产出所选一话的草稿和 TM，并验证缺全书摘要时拒绝、同范围恢复时复用。Windows 行模式 TTY 已实测到确认取消。local bundle CLI 对已有目标译文的续跑仍拒绝。真实内容执行还依赖已选的本地 AI 安全分类架构、待批设计及后续实现；“不得调用”目前是操作要求，并非代码已强制的全入口门禁。设计和验收证据见[本地来源接入正式 Bundle 方案](local-source-bundle-plan.md)、[安全设计](superpowers/specs/2026-12-09-local-ai-content-safety-and-l2-review-design.md)和[开发与验证](development.md)。
+`部分实现` 首轮原创四话已通过 local v2 导入、双版本只读校验、全书 bundle 导出和 loader 验证。来源变更、缺话和派生产物过期的拒绝回归已完成。L4 方案 B 接通了计划、review/approval 和执行入口。两话合成 E2E 经 runner 驱动真实流水线，在本机 mock 下产出所选一话的草稿和 TM，并验证缺全书摘要时拒绝、同范围恢复时复用。Windows 行模式 TTY 已实测到确认取消。local bundle CLI 对已有目标译文的续跑仍拒绝。负责人于 2026-12-09 批准本地 AI 安全与 L2 设计；Provider 和发布路径已接入拒绝式门禁，但分类模型、bundle-bound `allow` 回执和合格 L2 reviewer 均未实现。真实内容仍被代码拒绝。设计和验收证据见[本地来源接入正式 Bundle 方案](local-source-bundle-plan.md)、[安全设计](superpowers/specs/2026-12-09-local-ai-content-safety-and-l2-review-design.md)和[开发与验证](development.md)。
 
-阶段顺序与当前状态为：L0 基线 `已验证` → L1 本地目录契约 `已验证` → L2 双版本 `部分实现` → L3 bundle `已验证` → L4 下游闭环 `部分实现` → L5 真实模型试点 `计划` → L6 双语质量与交付验收 `计划`。既有 AI 探索性审阅曾接触参考答案，不是 L2 验收；隔离本地 AI L2 reviewer 的设计待批、尚未运行。AI 辅助审阅另完成部分配置检查；本地知识预算预检以 approximate tokenizer 估得 29,895 input tokens、1 批次、最低 1 次 Provider call，无价格输入且未调用/写文件。实际 JYQF endpoint/上游/计费层未确认，须由配置所有者核实。用户决定金额预算上限暂不设置；真实服务能力和授权效力未验证，其他调用、来源、授权、审核和预检门禁仍须核实。此前两次 JYQF 调用对账按用户要求不在范围内。本次未发送 Provider 请求。
+阶段顺序与当前状态为：L0 基线 `已验证` → L1 本地目录契约 `已验证` → L2 双版本 `部分实现` → L3 bundle `已验证` → L4 下游闭环 `部分实现` → L5 真实模型试点 `计划` → L6 双语质量与交付验收 `计划`。既有 AI 探索性审阅曾接触参考答案，不是 L2 验收；隔离本地 AI L2 reviewer 的设计已批准，但模型、隔离与质量资格尚未实现或验证。AI 辅助审阅另完成部分配置检查；本地知识预算预检以 approximate tokenizer 估得 29,895 input tokens、1 批次、最低 1 次 Provider call，无价格输入且未调用/写文件。实际 JYQF endpoint/上游/计费层未确认，须由配置所有者核实。用户决定金额预算上限暂不设置；真实服务能力和授权效力未验证，其他调用、来源、授权、审核和预检门禁仍须核实。此前两次 JYQF 调用对账按用户要求不在范围内。本轮未发送 Provider 请求。
 
 ## 统一 CLI/TUI
 
@@ -49,9 +49,9 @@ K5-5 的作品级状态本轮未从本地作品数据重新验证。不得把历
 
 ## 下一步：小批次推进
 
-1. **内容安全门禁**。架构 B 已选；负责人批准设计后，实施本地分类、bundle/payload 摘要绑定及全入口 fail-closed 检查，覆盖重试、fallback、批量恢复和发布。见[安全设计](superpowers/specs/2026-12-09-local-ai-content-safety-and-l2-review-design.md)。
-2. **local v2 运行验收**。Windows TTY 已验证预检、选话和确认取消。runner loopback 已验证全书摘要绑定、所选话目草稿、TM 和恢复。内容安全门禁完成后，再验收确认后的 TTY 执行。
-3. **材料、知识与配置审阅**。AI 已检查本地材料和非秘密 route/tokenizer/grant 元数据，离线预算使用近似 tokenizer。门禁实现后先运行隔离的本地 AI L2 日中与格式评审；只把低置信、冲突和无法自动验证的呈现问题升级人工。配置所有者仍须确认外发接收方、类别授权、上游、计费层和能力来源。详细输入见[本地来源方案](local-source-bundle-plan.md#试点验收输入)。
-4. **受控试点**：内容安全门禁、全书知识材料审核与审批、配置前置确认及 AI L2 必查项通过后，按 episode ID 小批执行；先复核所选话目，再决定剩余范围。金额上限按用户决定暂不设置；按次和 token 门禁仍遵循现有规则。验收：记录可得的 usage、费用、审核、失败和质量结果；不要求对账此前调用记录。
+1. **内容安全门禁**。方案 B 与详细设计已于 2026-12-09 批准。Provider 发送、底层 HTTP 传输和七类发布入口已有拒绝屏障；本地分类器、版本化策略、bundle/payload 摘要绑定许可回执、OS 隔离及资格评测仍待实现。生产内容当前会被拒绝。见[安全设计](superpowers/specs/2026-12-09-local-ai-content-safety-and-l2-review-design.md)。
+2. **local v2 运行验收**。Windows TTY 已验证预检、选话和确认取消。runner loopback 已验证全书摘要绑定、所选话目草稿、TM 和恢复。内容安全与 AI L2 完成资格验证后，再验收确认后的 TTY 执行。
+3. **材料、知识与配置审阅**。AI 已检查本地材料和非秘密 route/tokenizer/grant 元数据，离线预算使用近似 tokenizer。待本地分类许可、bundle/payload 摘要绑定、OS 隔离及 reviewer 资格完成后，先运行隔离的本地 AI L2 日中与格式评审；只把低置信、冲突和无法自动验证的呈现问题升级人工。配置所有者仍须确认外发接收方、类别授权、上游、计费层和能力来源。详细输入见[本地来源方案](local-source-bundle-plan.md#试点验收输入)。
+4. **受控试点**：内容安全许可器与隔离资格、全书知识材料审核与审批、配置前置确认及 AI L2 必查项通过后，按 episode ID 小批执行；先复核所选话目，再决定剩余范围。金额上限按用户决定暂不设置；按次和 token 门禁仍遵循现有规则。验收：记录可得的 usage、费用、审核、失败和质量结果；不要求对账此前调用记录。
 5. **质量与交付验收**：按[评测方案](translation-system-evaluation-plan.md)准备盲评、仲裁与冻结阈值，分别报告忠实、通顺和风格；检查 EPUB 阅读器与跨平台 CLI。验收：有适用样本及可复核的质量、费用和失败记录；样本不足仅报告探索结果。
 6. **产品化决策**：在实际分发需求出现后比较依赖锁定、安装包和支持矩阵；云服务、更多语言和扩展功能单独立项。验收：目标环境、配置/凭据、数据迁移与恢复责任明确并完成相应验证。

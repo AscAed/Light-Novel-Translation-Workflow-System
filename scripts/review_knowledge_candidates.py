@@ -1485,6 +1485,17 @@ async def _execute_review_locked(
                     "Knowledge review has an unresolved provider request; "
                     "automatic resend is refused."
                 )
+            from outbound_content_safety import require_outbound_content_safety
+
+            require_outbound_content_safety(
+                {
+                    "model": plan["model_id"],
+                    "system": KNOWLEDGE_REVIEW_SYSTEM_PROMPT,
+                    "user": batch["user_text"],
+                    "generation_options": generation_options,
+                },
+                operation="knowledge_review_request",
+            )
             _write_intent(
                 knowledge_root,
                 intent_filename,

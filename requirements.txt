@@ -1,7 +1,8 @@
 aiohttp
 google-genai>=3.6.1,<4
+httpx2>=2.18,<3
 numpy
-openai
+openai>=3.50,<4
 tokenizers
 prompt_toolkit>=3.0.53,<4
 PyYAML>=6.0.2,<7

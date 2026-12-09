@@ -86,7 +86,7 @@ git diff --check
 - `静态与文档检查` local runner/CLI/计划模块及相关测试 `py_compile` 通过，`git diff --check` 通过；本轮更新的 6 个 Markdown 文件中本地链接目标 0 个失效。
 - `初版 E2E` runner 使用合成 pipeline，直接调用 `TranslationPipeline` 的 loopback 翻译另行验证。当前回归已把两段接通，见[选话执行续验](#2026-12-09-local-bundle-选话执行续验)。
 - `Windows TTY smoke` `.venv\Scripts\python.exe run_translator.py --line-mode`：交互菜单进入 local bundle 执行入口，对 4 话计划选择 `ep01,ep02`，临时 synthetic review/receipt/config 通过本地预检，摘要显示 2/4 话；输入 `no` 后 CLI 明确报告取消且 Provider 未被调用，返回菜单并退出。此项验证范围选择、提示顺序、TTY 输入和取消门禁；临时 review 的 synthetic pass 值不代表实际内容审核或有效审批。
-- `当前缺口` 确认后 TTY 执行和真实 Provider 待验证。L2 已选择本地 AI 首审，设计待批且尚未运行；日中质量、ruby、旁点、标题、换行及目标阅读器呈现均未验收，低置信或无法自动检查项再升级人工。
+- `当时记录的缺口` 确认后 TTY 执行和真实 Provider 待验证；当时 L2 设计尚待批准。负责人随后于 2026-12-09 批准本地 AI 首审设计，并接入拒绝屏障；分类器、合格 L2 reviewer、日中质量、ruby、旁点、标题、换行及目标阅读器呈现仍未验收，低置信或无法自动检查项按设计升级人工。
 - `TTY harness 边界` 仓库现有 `tests/run_windows_temporary_api_translation_tui_smoke.py` 仍只驱动通用 `/translation-run`，不覆盖 local bundle prompts。本次以行模式交互终端手工完成了 local 专用提示路径；所用计划位于忽略区，config 为空、review/receipt 是临时 synthetic fixture，且在 Provider 确认处取消。没有新增自动化 TTY harness。
 - `试点前置` 当前忽略区 `synthetic-lantern/Knowledge/` 不存在；runner 要求与完整 bundle 绑定的已审核全书 summary，并启用 reviewed chapter knowledge/glossary 门禁。缺失时返回 `full_book_knowledge_required`；mock E2E 有拒绝回归。当前 profile 只完成了本地非秘密诊断，provider/tokenizer/授权/价格仍未验证。
 - `当前 bundle 校验` `.venv\Scripts\python.exe scripts\validate_source_editions.py --source-root projects\synthetic-lantern\SourceArchive-v3 --catalog catalog.json --human-root projects\synthetic-lantern\HumanEdition-v3 --ai-root projects\synthetic-lantern\RAWs_AI-v3`：`verified`，4 话；catalog、human index、AI index 摘要见[AI 辅助审阅记录](local-source-bundle-plan.md#2026-12-09-ai-辅助材料审阅)。
@@ -133,7 +133,7 @@ git diff --check
 - `bundle 集成用例` 知识抽取/审核/发布路径用例使用 `AsyncMock` 客户端、synthetic route 与 `provider.invalid` 地址；API key 读取和外部 client 构造均被替换，本次没有真实 Provider 请求。
 - `当前双版本校验` `.venv\Scripts\python.exe scripts\validate_source_editions.py --source-root projects\synthetic-lantern\SourceArchive-v3 --catalog catalog.json --human-root projects\synthetic-lantern\HumanEdition-v3 --ai-root projects\synthetic-lantern\RAWs_AI-v3`：`verified`，4 话；catalog、human index、AI index 摘要与[本地来源方案记录](local-source-bundle-plan.md#2026-12-09-ai-辅助材料审阅)一致。
 - `当前来源 manifest` `.venv\Scripts\python.exe scripts\validate_source_manifest.py --root projects\synthetic-lantern\SourceArchive-v3 --manifest source_manifest.json`：13/13 文件摘要通过。
-- `边界` 这些测试和验证确认来源/派生产物身份及拒绝回归；不验证日语自然度、中文译文质量、目标阅读器呈现、内容安全许可或真实 Provider 能力。AI 优先 L2 设计已选但尚未批准、实现或运行。
+- `边界` 这些测试和验证确认来源/派生产物身份及拒绝回归；不验证日语自然度、中文译文质量、目标阅读器呈现、内容安全许可或真实 Provider 能力。此处记录当时的 AI 优先 L2 状态；负责人之后于 2026-12-09 批准设计，拒绝屏障现已接入，但分类器、合格 L2 reviewer 和真实内容验收仍未完成。
 
 ## 2026-12-09 授权、依赖与 AI 评审设计续验
 
@@ -144,3 +144,13 @@ git diff --check
 - `静态检查` `.venv\Scripts\python.exe -m pip check`、变更 Python 文件 `py_compile` 与 `git diff --check` 通过。PyYAML 本机版本为 6.0.4。
 - `设计审查` 独立只读 builder check 提出阈值、最终 payload 摘要、操作系统隔离、人工状态转换和 L2 模型资格五项关键问题；设计稿已补充这些前置条件及对应拒绝测试。安全/质量设计仍待负责人批准。
 - `范围` 本续验没有重跑 loopback E2E；前序基线 8 项 E2E 不宣称覆盖本次 Decision 授权改动。没有读取作品正文、译文、ReviewerOnly、API profile 或凭据；没有调用真实 Provider、发布或部署。
+
+## 2026-12-09 内容安全拒绝屏障续验
+
+- `设计状态` 负责人已批准方案 B、本地 AI 分类与 AI-first 日中 L2 设计。现有改动建立拒绝屏障；本地分类器、bundle/payload-bound `allow` 回执、OS 隔离与合格 L2 reviewer 尚未实现，因此真实 Provider 请求、发布和 L2 pass 仍被拒绝。
+- `定向回归` 安全门禁、Gemini embedding transport、RAG embedding transport 与 API pool 相关用例 35 项通过；另有 1 项确认安全拒绝不会触发 Gemini fallback。
+- `全量单测` `.venv\Scripts\python.exe scripts\run_unit_tests.py`：1,845 项运行，1,834 项通过、11 项跳过、0 失败，238.067 秒，退出码 0。首次全量执行发现测试用例清空环境变量会移除 synthetic 标记，并发现两个旧 SDK mock 断言未覆盖新 transport 参数；测试启动器和断言已更新后复跑通过。
+- `loopback E2E` `.venv\Scripts\python.exe tests\run_tests.py`：8 项通过，248.802 秒，退出码 0。仓库 runner 创建本机 mock server；负向用例会打印预期的子进程失败堆栈，最终 unittest 汇总为 `OK`。不代表真实 Provider 可用或内容获准外发。
+- `依赖与入口` `.venv\Scripts\python.exe -m pip check` 返回 `No broken requirements found.`；经临时 `uvx` 工具环境运行 `pip-audit --path .venv\Lib\site-packages`，未发现已知漏洞，未改写项目依赖。本机 `httpx2 2.18.0`、`openai 3.50.0`、`google-genai 3.7.0` 符合当前直接依赖范围；`run_translator.py --help` 正常。
+- `静态与文档` 所有变更 Python 文件 `py_compile` 通过；本轮 15 份变更 Markdown 的本地相对链接目标均存在；`git diff --check` 通过。
+- `范围` 未读取作品正文、译文、profile、ReviewerOnly 或凭据；未调用真实 Provider、发布或部署。本机 mock 和安全拒绝回归不构成语义分类、OS 隔离、L2 资格或真实质量验收。

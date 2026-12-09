@@ -103,6 +103,7 @@ def _active_config():
 def _create_client(api_key, timeout):
     from google import genai
     from google.genai import types
+    from outbound_content_safety import guarded_httpx2_sync_client
 
     return genai.Client(
         api_key=api_key,
@@ -110,6 +111,7 @@ def _create_client(api_key, timeout):
             api_version="v1beta",
             timeout=int(timeout * 1000),
             retry_options=types.HttpRetryOptions(attempts=1),
+            httpx_client=guarded_httpx2_sync_client(timeout=timeout),
         ),
     )
 
@@ -261,6 +263,12 @@ def rerank_translation_memory(
                 ),
             }
 
+    from outbound_content_safety import require_outbound_content_safety
+
+    require_outbound_content_safety(
+        {"input": shared_input, "questions": questions},
+        operation="translation_memory_decision_request",
+    )
     request_sha256 = None
     intent_event = None
     if request_intent_callback is not None:
@@ -666,6 +674,12 @@ def audit_translation_candidate_risk(
         }
         for name, item in criteria.items()
     }
+    from outbound_content_safety import require_outbound_content_safety
+
+    require_outbound_content_safety(
+        {"input": shared_input, "questions": questions},
+        operation="translation_risk_decision_request",
+    )
     request_identity = json.dumps(
         {
             "provider": config["provider"],

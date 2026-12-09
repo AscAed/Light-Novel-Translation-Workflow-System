@@ -30,10 +30,13 @@ scripts/run_ai_translation_workflow.py
 scripts/align_chapters.py -> 双语章节 -> 对齐段落 -> Gemini embeddings -> translation_memory.json
 scripts/validate_tm_provenance.py -> translation_memory.json + 生肉/熟肉 -> 只读核验
 scripts/validate_knowledge_provenance.py -> KNOWLEDGE_PROVENANCE_draft.json + manifest/原文 -> 只读核验
+outbound_content_safety.py -> Provider request / HTTP transport / publication / AI L2 refusal gates
 tests/run_tests.py -> tests/mock_server.py -> tests/test_e2e.py
 ```
 
 `translator_cli.py` keeps an explicitly entered path context in process memory only. Commands may use those visible values as defaults and override them for one action; exiting the CLI discards the context without writing project settings.
+
+`outbound_content_safety.py` currently supplies a fail-closed barrier, not a semantic classifier. It hashes final request/publication bytes for non-content error reporting, rejects Provider sends and seven publication routes when no qualified local classifier exists, and blocks the AI L2 entry until a local reviewer is qualified. HTTPX2 hooks also reject non-loopback traffic; the repository test runners explicitly enable synthetic fixtures and loopback traffic. The module's route manifests are checked against tracked Python AST call sites. No production `allow` or `ai_l2_pass` result can be issued by this implementation.
 
 The local plan chain exposes separate preview, plan-save, review-template, full-content-review, and approval actions. Plan/template/receipt outputs are create-only and must remain outside the plan's bound source root (normally `SourceArchive/`); the content-review working file is a separate resumable artifact. The review template starts with every decision `pending`. Full-content review displays hash-verified raw, AI-cleaned, and human-cleaned text in the terminal and saves decisions incrementally without creating an approval receipt. Approval rechecks the plan, completed review, and human index, displays the mapping, and requires the exact plan SHA-256 before writing a receipt. The reviewer label is an unauthenticated caller claim. This chain does not call a Provider or start translation.
 
@@ -67,12 +70,13 @@ Kakuyomu 普通 episode URL 采集、作品主页目录发现和到现有翻译�
 | `scripts/configure_api_pool.py` | 交互式维护 API 池、职责、来源和数据授权；独立安全模式维护非秘密模型能力声明，并按用户确认同步固定第一方公开目录 | API 配置输入 -> profile v15；能力登记 -> profile 旁的 capability registry、官方目录缓存和公开模型 binding |
 | `api_pool_diagnostics.py` / `model_capability_store.py` | 不访问凭据的本机 profile 诊断、按 route/protocol 精确绑定能力、校验 Tokenizer 本地文件指纹和能力证据 | profile 非秘密路由字段 + 本地 tokenizer -> 脱敏诊断/独立能力登记 |
 | `api_pool_store.py` / `api_pool_runtime.py` | 校验、迁移和原子保存非秘密 profile；按需读取系统凭据；将已授权 route、数据类别和推理意图放入受控运行环境 | schema v1–v15 profile -> 运行时设置/非秘密备份；凭据只从 Windows Credential Manager 或 Linux Secret Service 读取 |
+| `outbound_content_safety.py` | 发送前和 HTTPX2 transport fail-closed 拒绝；本地发布与未合格 AI L2 阻断；维护 Provider/publication call-site manifest | 最终请求/产物 -> review_required 或 qualified model unavailable 拒绝；当前无分类器或生产许可回执 |
 | `official_model_catalog.py` / `public_model_binding_store.py` | 从代码固定的第一方 HTTPS host 读取有大小上限的公开资料，不附带 API Key；保存原始来源哈希，并将精确匹配的非秘密 binding 与能力覆盖状态留档 | 固定官方索引、详情和价格页 -> 本地目录缓存/公开模型 binding；未知字段保持 unknown |
 | `gemini_decision.py` | 调用 Google Decisions API，对已审核 TM 候选执行封闭式、非决定性排序；校验来源/类别授权和置信度，失败时不改 cosine 顺序 | 当前 source + 最多 8 组 TM source/translation -> 候选排序索引 |
 | `translation_decision_shadow.py` / `scripts/run_translation_decision_shadow.py` | 经双重确认，对当前终审 run 候选采集固定译文风险 Noul signals；hash-bound、独立留档、失败不影响既有审核/发布 | 当前 source/candidate/review policy -> `AIReviews/<episode>/DecisionShadow/` 内容无关记录 |
 | `credential_store.py` / `windows_credentials.py` | 将 Key 存取委派给 Windows Credential Manager 或 Linux 显式 Secret Service；服务不可用时失败关闭 | credential reference + Key -> 操作系统凭据服务 |
 | `pipeline.py` | 配置解析、项目模式 AI 默认选源/版本映射、章节循环、分职责阶段调用、输出保存与正式运行阶段轨迹 | `ANNOTATION_MODEL`、`INITIAL_MODEL`、`PROOFREAD_MODEL`、可选 `REFLECTION_MODEL`、`STYLE_MODEL`；缺少独立标注/反思配置时兼容回退；formal run 写入内容无关 `StageReports` 与有限 D1 运行指标 |
-| `ai_translation_review.py` / `scripts/review_translation_candidate.py` | 显式执行单轮双次 AI 终审；绑定来源、候选、策略和 reviewer route；逐次持久化通过校验的结构化结果；两次门禁通过后调用现有发布器 | 活动 run、策略 JSON、`FINAL_REVIEW_MODEL` -> 仅含 verdict/登记 code/段落索引/检查的 `AIReviews/` sidecar、报告与 schema v4 决策；单次命令失败时不发布；有限返工由下方工作流 CLI 编排 |
+| `ai_translation_review.py` / `scripts/review_translation_candidate.py` | legacy AI 终审逻辑保留来源、候选、策略和 reviewer route 绑定；当前 public reviewer entry 在读取 run 前要求合格本地 AI L2 reviewer，否则拒绝 | 活动 run、策略 JSON、`FINAL_REVIEW_MODEL` -> synthetic test only 可执行旧评审路径；生产无 reviewer 资格时 `review_required`，不请求 Provider、不签 `ai_l2_pass` |
 | `ai_translation_workflow.py` / `ai_translation_rework.py` / `scripts/run_ai_translation_workflow.py` | 显式续接单话的终审、有限定向返工、复审和通过后发布；返工只改 findings 指向的段落 | `REWORK_MODEL`（旧 profile 回退到 `PROOFREAD_MODEL`）、source/candidate、策略定义与 findings -> create-only `ReviewCandidates/` 和内容无关 `AIReworks/`；结构错误、授权/路由不符、预算耗尽或需人工状态不发布 |
 | `translation_review.py` / `translation_review_state.py` | 记录/核验候选版本决策链、人工仲裁、审核快照并执行 create-only 发布 | run/source/candidate/policy 摘要、阶段 verdict 与检查 -> `ReviewDecisions/`、`ReviewResolutions/`、正式译文/回执 |
 | `rag_engine.py` | TM 相似检索、最多 64 项的逐实例 query embedding LRU 与相同 route/query 并发 single-flight、已审核候选的可选 Decision 1 重排、词条/指导检索、TM 更新；缓存/flight 命中仍重验发送授权和当前 route/vector identity | `Knowledge` 文件；可选审核 TM 快照；写入完整 JSON TM 和可选来源索引 |

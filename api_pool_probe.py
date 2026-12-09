@@ -120,6 +120,13 @@ def _request_json(
             ensure_ascii=False,
             separators=(",", ":"),
         ).encode("utf-8")
+        from outbound_content_safety import require_outbound_network_safety
+
+        require_outbound_network_safety(
+            body,
+            endpoint=endpoint,
+            operation="api_pool_probe_request",
+        )
         headers["Content-Type"] = "application/json"
     request = Request(
         endpoint,
@@ -389,6 +396,7 @@ def _google_probe_client(api_key):
     try:
         from google import genai
         from google.genai import types
+        from outbound_content_safety import guarded_httpx2_sync_client
 
         return genai.Client(
             api_key=api_key,
@@ -396,6 +404,9 @@ def _google_probe_client(api_key):
                 api_version="v1beta",
                 timeout=_TIMEOUT_SECONDS * 1000,
                 retry_options=types.HttpRetryOptions(attempts=1),
+                httpx_client=guarded_httpx2_sync_client(
+                    timeout=_TIMEOUT_SECONDS,
+                ),
             ),
         )
     except ApiProbeError:

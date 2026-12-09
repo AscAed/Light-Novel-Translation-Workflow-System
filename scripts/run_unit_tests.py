@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -21,9 +22,18 @@ def main() -> int:
         print("No unit test modules were found.", file=sys.stderr)
         return 2
 
+    env = os.environ.copy()
+    env["TRANSLATORAI_TEST_ALLOW_SYNTHETIC_CONTENT"] = "1"
+    env["TRANSLATORAI_TEST_ALLOW_SYNTHETIC_LOOPBACK"] = "1"
     result = subprocess.run(
-        [sys.executable, "-m", "unittest", *modules, "-q"],
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "_run_unittest_with_synthetic_mode.py"),
+            *modules,
+            "-q",
+        ],
         cwd=ROOT,
+        env=env,
         check=False,
     )
     return result.returncode

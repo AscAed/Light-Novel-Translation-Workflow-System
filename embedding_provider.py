@@ -337,6 +337,17 @@ def generate_embeddings(
         require_api_key=require_api_key,
         resolve_api_key=False,
     )
+    from outbound_content_safety import require_outbound_content_safety
+
+    require_outbound_content_safety(
+        {
+            "model": config["model"],
+            "protocol": config["protocol"],
+            "input_role": input_role,
+            "texts": texts,
+        },
+        operation="embedding_provider_request",
+    )
     provider_id = config["provider"].lower()
     mock_port = os.environ.get("MOCK_SERVER_PORT")
     timeout = parse_api_timeout(api_timeout)
@@ -375,11 +386,16 @@ def generate_embeddings(
             from google import genai
             from google.genai import types
 
+            from outbound_content_safety import guarded_httpx2_sync_client
+
             client_options = {
                 "http_options": types.HttpOptions(
                     api_version="v1beta",
                     timeout=int(timeout * 1000),
                     retry_options=types.HttpRetryOptions(attempts=1),
+                    httpx_client=guarded_httpx2_sync_client(
+                        timeout=timeout,
+                    ),
                 ),
             }
             if api_key:
@@ -454,6 +470,7 @@ def generate_embeddings(
             )
         if not api_key:
             raise RuntimeError("Configured embedding API key is missing.")
+        from outbound_content_safety import guarded_httpx2_sync_client
         from openai import OpenAI
 
         client = OpenAI(
@@ -461,6 +478,7 @@ def generate_embeddings(
             base_url=config["base_url"],
             timeout=timeout,
             max_retries=0,
+            http_client=guarded_httpx2_sync_client(timeout=timeout),
         )
         vectors = []
         for start in range(0, len(texts), batch_size):

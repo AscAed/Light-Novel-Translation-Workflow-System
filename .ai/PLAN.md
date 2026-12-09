@@ -29,8 +29,8 @@
 - `计划` AI 优先验收材料和格式；TTY smoke 使用 synthetic review/receipt 通过值，仅检验交互门禁，不是内容审核或审批证据。
 - `计划` 配置所有者确认接收方、类别授权和 profile 日期异常；不读取密钥、不发送 Provider 请求。
 - `计划` 为试点准备 bundle 绑定且已审核的全书 summary、chapter knowledge 和 glossary；当前忽略区没有 `Knowledge/`，runner 的合成回归已确认缺知识会拒绝。
-- `计划` 已选择本地 AI 分类、不确定时升级人工；设计稿待负责人批准，代码尚无覆盖全入口的拒绝门禁。实现与验证前不得处理或发送真实作品内容。见[安全设计](../docs/superpowers/specs/2026-12-09-local-ai-content-safety-and-l2-review-design.md)。
-- `部分实现` local bundle CLI 只接受 `ready_for_review` 计划。已有译文目标会使重建计划变为 `blocked`，即使其他话目仍待处理也不能从该入口续跑；当前保留拒绝行为，待安全门禁设计完成后再评估。
+- `部分实现` 负责人已批准本地 AI 分类、不确定时升级人工及 AI-first L2 设计。Provider 与七类发布入口已有拒绝式 fail-closed 门禁；分类器、bundle-bound `allow` 回执及合格 L2 模型未实现，真实内容仍会被拒绝。见[安全设计](../docs/superpowers/specs/2026-12-09-local-ai-content-safety-and-l2-review-design.md)。
+- `部分实现` local bundle CLI 只接受 `ready_for_review` 计划。已有译文目标会使重建计划变为 `blocked`，即使其他话目仍待处理也不能从该入口续跑；当前保留拒绝行为，待本地分类器、许可签发、OS 隔离和 AI L2 reviewer 资格完成后再评估。
 
 ## 续办顺序
 

@@ -1938,6 +1938,12 @@ def publish_reviewed_summary(
         },
     }
     output_text = json.dumps(bundle, ensure_ascii=False, indent=2)
+    from outbound_content_safety import require_content_safety_for_publication
+
+    require_content_safety_for_publication(
+        output_text,
+        operation="story_summary_publication",
+    )
     write_new_child_text(knowledge_root, output_filename, output_text)
     output_path = resolve_child_path(knowledge_root, output_filename)
     with open_regular_file(output_path, binary=True) as stream:

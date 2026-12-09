@@ -301,6 +301,7 @@ def _request_sha256(texts, config):
 def _create_client(api_key, timeout):
     from google import genai
     from google.genai import types
+    from outbound_content_safety import guarded_httpx2_sync_client
 
     client = genai.Client(
         api_key=api_key,
@@ -308,6 +309,7 @@ def _create_client(api_key, timeout):
             api_version="v1beta",
             timeout=int(timeout * 1000),
             retry_options=types.HttpRetryOptions(attempts=1),
+            httpx_client=guarded_httpx2_sync_client(timeout=timeout),
         ),
     )
     batches = getattr(client, "batches", None)
@@ -525,6 +527,16 @@ def generate_embeddings_async_batch(
             "Async batch rebuild requires a paid Gemini Embedding 2 binding."
         )
     request_sha = _request_sha256(texts, config)
+    from outbound_content_safety import require_outbound_content_safety
+
+    require_outbound_content_safety(
+        {
+            "model": config["model"],
+            "texts": texts,
+            "request_sha256": request_sha,
+        },
+        operation="embedding_batch_request",
+    )
     timeout = parse_api_timeout(api_timeout)
 
     with GeminiEmbeddingBatchLock(path):

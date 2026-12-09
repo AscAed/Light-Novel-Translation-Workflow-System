@@ -29,6 +29,8 @@
 
 ## AI 终审与发布
 
+本节描述现存 legacy AI review/rework 实现的内部契约。自 2026-12-09 起，公开 `review_translation_candidate` 入口在读取 run/candidate 前先检查本地 AI L2 reviewer 资格；当前没有合格 reviewer，因此生产调用会 fail-closed 拒绝，下面的远端 reviewer 和发布路径不能用于真实内容。synthetic test runner 的临时许可只供合成回归。
+
 `scripts/review_translation_candidate.py` 对显式指定 run/话目/策略文件执行一次终审。初审绑定已验证 `Drafts/` 草稿；续审必须使用 run 内 `ReviewCandidates/<episode_id>/` 候选。终审器把完整原文、候选和本地 review-policy code 定义发送给 `FINAL_REVIEW_MODEL`，每个请求最多 64,000 合并字符且拒绝截断；策略定义按 `book_knowledge` 授权类别管理，但不发送 glossary、summary、TM 或其他作品知识。模型输出仅接受严格 JSON，finding 只保留策略 code 与原文/译文段落索引。
 
 通过需要两次评估对 fidelity、fluency、style 全部判 pass，优化潜力均为 `none` 或 `low`，且现有八项发布检查在两次评估中全部为 pass。每次结构化评估通过校验后会以原子 create-only sidecar 保存到 `AIReviews/<episode_id>/`；sidecar 绑定 run/source/candidate/policy/reviewer route 和评估序号，仅保存规范化 verdict、登记 code、段落索引和检查项，不包含原文、译文或模型自由文本。重试先校验并复用已有 sidecar，只请求尚缺的评估。此处“none/low”只是用户收敛方向的定性代理，评估结果不证明译文正确或 reviewer 语义独立。通过时程序生成绑定决策、候选路径/哈希和 run 的审核快照，再调用现有 create-only 发布器；该发布器继续复核来源、候选和检查回执。`rework`、`needs_human` 均不会发布。

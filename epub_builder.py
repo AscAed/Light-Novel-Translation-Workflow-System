@@ -926,6 +926,22 @@ def build_epub_candidate(
         if metadata_translation_provenance is not None:
             manifest["metadata_translation"] = metadata_translation_provenance
         _write_json_exclusive(staging_dir / "build.json", manifest)
+        from outbound_content_safety import require_content_safety_for_publication
+
+        require_content_safety_for_publication(
+            {
+                "metadata": manifest["metadata"],
+                "chapters": [
+                    {
+                        "episode_id": chapter["episode_id"],
+                        "text": chapter_texts[chapter["episode_id"]],
+                    }
+                    for chapter in chapters
+                ],
+                "epub_sha256": epub_sha256,
+            },
+            operation="epub_candidate_publication",
+        )
         os.rename(staging_dir, target_dir)
         staging_dir = None
         result = {

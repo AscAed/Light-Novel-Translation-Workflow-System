@@ -1,6 +1,6 @@
 # 本地来源接入正式 Bundle 方案
 
-> 状态 `部分实现`。L0/L1 已完成。L2 双版本通过结构检查；本地 AI 日中 reviewer 设计待批，尚未执行，低置信/冲突时升级人工。L3 bundle 完整性与 freshness 回归已补。L4 已用合成计划和已审核知识夹具，通过 runner 与真实流水线连接本机 mock，验证选话草稿和恢复。Windows TTY 实测到确认取消。真实 Provider 翻译仍待验证。
+> 状态 `部分实现`。L0/L1 已完成。L2 双版本通过结构检查；本地 AI 日中 reviewer 设计已批准，但模型、OS 隔离与质量资格尚未实现，低置信/冲突时升级人工。L3 bundle 完整性与 freshness 回归已补。L4 已用合成计划和已审核知识夹具，通过 runner 与真实流水线连接本机 mock，验证选话草稿和恢复。Windows TTY 实测到确认取消。真实 Provider 翻译仍被 fail-closed 屏障拒绝且未验证。
 
 ## 目标与现状
 
@@ -36,7 +36,7 @@
 | --- | --- | --- |
 | L0 基线 | `已验证` 核对 checkout、工作区、样本路径和摘要，检查 Python/依赖及已有测试入口。 | 2026-12-08 状态记录于 [handoff](../.ai/HANDOFF.md)；原始材料仅核对清单和 SHA-256。 |
 | L1 本地契约 | `已验证` 定义 local v2，统一目录视图验证元数据、唯一路径、有序位置、章节完整覆盖；保留 v1 导入和 Kakuyomu v3。 | `tests.test_source_catalog`、本地导入和双版本/bundle 定向测试通过；归档保留目录字节及 SHA-256，拒绝冲突覆盖。 |
-| L2 双版本 | `部分实现` 由统一目录视图生成 AI 与人读版，绑定索引和来源哈希。依赖 L1。 | 忽略区样本 2 章/4 话导出并经只读 validator 验证；隔离的本地 AI 日中/格式 reviewer 尚待设计批准、实现和运行，疑难项再升级人工。 |
+| L2 双版本 | `部分实现` 由统一目录视图生成 AI 与人读版，绑定索引和来源哈希。依赖 L1。 | 忽略区样本 2 章/4 话导出并经只读 validator 验证；隔离的本地 AI 日中/格式 reviewer 设计已批准，模型、隔离和资格评测未实现，疑难项按设计升级人工。 |
 | L3 bundle | `已验证` 导出 raw、AI、人读 bundle，并用同一 verified loader 复核 local 来源。依赖 L2。 | 本机样本 loader 返回 `verified`、4 话；local catalog、来源正文改变、缺话和 AI 派生产物过期的拒绝回归通过。 |
 | L4 下游闭环 | `部分实现` local v2 verified bundle 可派生计划，CLI 执行器复核 review、approval 与 bundle freshness，再沿现有 pipeline 契约运行。依赖 L3。 | 本地计划 4/4 来源通过结构验证，CLI 执行参数与确认门禁有回归。runner 用真实流水线和 loopback 验证全书知识绑定、单话草稿及同 run 恢复。Windows TTY 的计划预检及确认取消已实测。 |
 | L5 真实试点 | `计划` AI 辅助审阅材料/配置并准备知识候选；配置所有者核实其有权确认的外发及运行条件。执行前必须具备绑定当前 bundle 的已审核全书 summary、chapter knowledge 与 glossary，再按既有门禁决定是否调用。依赖 L4 和[评测方案](translation-system-evaluation-plan.md#2026-12-08-原创短篇试点准备)。 | 用户决定金额预算上限不设置；按次记录可获得的 usage/费用，未知保持未知。逐步执行所选话目，复核后再决定后续范围并完成独立质量验收；此前调用记录对账按用户要求不在范围内。 |
@@ -50,7 +50,7 @@ L0–L4 的结构和合成验证适用于当前本地 CLI 与仓库测试条件�
 - **选项 B：** 增加 local bundle-backed 的 plan-only/approval 适配入口，复用现有翻译计划、review、approval 和 pipeline 契约。优点是来源映射从 verified bundle 派生并由现有门禁复核；缺点是要定义新 CLI 的接口并补端到端测试。适合反复运行本地来源并要求每次计划都绑定当前 bundle 的工作流。
 - **已选 B：** 2026-12-09 用户选择从 verified local bundle 派生计划并复用 review/approval 门禁。实现保存在 `local_bundle_translation_plan.py`、`translator_cli.py` 和相关 approval 校验中；计划生成不调用 Provider。
 - 当前实现将 verified bundle 身份纳入计划摘要，review 创建和审批时重载 bundle/edition lineage。CLI 在 profile 加载前重验当前计划、review 和 receipt，并要求单独确认；runner 再次验证 catalog、bundle 身份和计划摘要。正式执行路径跳过 Kakuyomu 来源采集，恢复计划里的 local 映射并继续现有知识/run/freshness/pipeline 门禁。
-- `续跑限制` local bundle CLI 的计划预检目前只接受 `ready_for_review`。任一目标译文存在时，重建计划会包含 `translation_target_exists` 并转为 `blocked`，该入口因此拒绝执行，即使计划中的其他话目尚无目标译文。通用 Kakuyomu runner 和 approval verifier 有目标已存在时的受限恢复分支，但 local bundle CLI 没有接通；当前不允许借此绕开整体内容安全门槛。后续只有在安全架构获批并有对应测试后，才评估安全续跑设计。
+- `续跑限制` local bundle CLI 的计划预检目前只接受 `ready_for_review`。任一目标译文存在时，重建计划会包含 `translation_target_exists` 并转为 `blocked`，该入口因此拒绝执行，即使计划中的其他话目尚无目标译文。通用 Kakuyomu runner 和 approval verifier 有目标已存在时的受限恢复分支，但 local bundle CLI 没有接通；当前不允许借此绕开整体内容安全门槛。只有在内容安全拒绝屏障、分类许可、L2 资格和对应回归均完成后，才评估安全续跑设计。
 - mock CLI 覆盖预检、审批、stale 拒绝、episode 范围参数和取消确认。runner E2E 让获批的两话合成计划直接经过真实 `TranslationPipeline`，校验两话全书摘要，生成一话草稿及 TM provenance，并在恢复时复用原 run。Windows 行模式 TTY 选择 `ep01,ep02` 并显示 2/4 话，输入 `no` 后返回菜单。确认后 TTY 执行、真实 Provider、作品质量及评审者验收待验证。验证命令见[开发与验证](development.md#2026-12-09-local-bundle-选话执行续验)。
 
 ## 试点操作边界与待确认
@@ -68,7 +68,7 @@ L0–L4 的结构和合成验证适用于当前本地 CLI 与仓库测试条件�
 - `2026-12-09 离线知识预算预检` 使用当前已验证的 local v2 bundle 和本地 `KNOWLEDGE_MODEL` 登记，显式允许 `gemini-3.5-flash` tokenizer 近似估算 `gemini-3.6-flash`。报告为 4 话、169 段、7,175 输入字符、29,895 estimated input tokens、1 个 extraction batch、minimum 1 provider call；`provider_calls_made=0`、`files_written=0`、`source_text_included=false`。按用户决定未设金额 cap，也未配置价格，因此 `provider_cost_estimate=null`，不表示免费。估算参数为 100,000 字符上限、1,000,000 context、1,048,576 model input、65,536 output、65,536 safety margin、1,024 message overhead、最多 100 calls；字符、margin、overhead 和 call 上限是本次规划输入，不是服务端保证。能力登记 `source_kind=unknown`，profile schema v14；不证明模型身份、token 计数精度、请求容量、授权、接收方或可用性。此预检仅证明当前本地 bundle 与登记可生成一份 approximate、无价格信息的计划，不批准真实抽取。
 - 未发送 Provider 请求。此前两次 JYQF 调用对账按用户明确要求排除在本任务和试点前置项之外。
 - 本计划不启用可选 Embedding/Decision 实验作为默认前置，也不改变其各自授权和评测门禁。公开作品的后续试验另核对当前作品版本、接收方和适用许可；旧试点记录不等于新批准。
-- `内容安全前置` 已选本地 AI 分类、不确定时升级人工；安全设计待批准，尚无覆盖全入口的代码门禁。设计验收前不得处理或发送真实作品内容。该分类器不自动联网，不能替代 route/data grant。见[安全设计稿](superpowers/specs/2026-12-09-local-ai-content-safety-and-l2-review-design.md)。
+- `内容安全前置` 本地 AI 分类和 AI-first L2 设计已于 2026-12-09 批准。Provider 请求、HTTP 传输及本地发布入口现有 fail-closed 拒绝屏障；尚无本地分类器、bundle-bound `allow` 回执或已合格 L2 模型，真实内容仍会被拒绝。后续分类器不自动联网，且不能替代 route/data grant。见[安全设计稿](superpowers/specs/2026-12-09-local-ai-content-safety-and-l2-review-design.md)。
 
 ## 2026-12-09 AI 辅助材料审阅
 

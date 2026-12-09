@@ -66,3 +66,30 @@ GitHub API 于本次自检期间返回 PR #71 `merged=true`、`state=closed`，�
 - 实现和验证覆盖所有 Provider、重试/fallback、batch resume 及发布入口的 fail-closed 门禁；完成前不得处理或发送真实作品内容。
 - AI L2 仅在隔离合成评测达到批准标准后才可签发 `ai_l2_pass`。真实译文质量、target reader 显示、外发接收方和授权效力仍未验证。
 - 当前没有已验证的生产部署目标；续验没有部署或调用真实服务。
+
+## 2026-12-09 内容安全门禁续办
+
+本节续接本地提交 `aaebb941f713647874e96873429c671cc5811bf6`。本次开始时工作区干净，分支 `codex/translation-workflow-audit-20261117` 已领先远端 4 个提交；本节记录其后的安全门禁实现、文档修订和验证，不改写前述历史快照。
+
+| 发现或决定 | 影响 | 处理与状态 |
+| --- | --- | --- |
+| 负责人于 2026-12-09 批准方案 B：本地 AI 内容分类，低置信/冲突升级人工；日中 L2 采用 AI 首审以减少常规人工。 | 旧状态仍写设计待批；本地模型、系统隔离、分类器及 L2 资格没有就绪。 | 批准记录和设计状态已同步到安全设计、项目现状、路线图、工作流、架构、HANDOFF 与本审计。AI 分类和 L2 仍未实现或运行。 |
+| Provider 请求和本地发布之前缺少统一代码拒绝边界。 | 仅依靠操作要求不能阻止误发或未审内容发布。 | 新增 `outbound_content_safety.py`，在登记的发送调用、HTTPX2/OpenAI/Google/custom protocol 传输及七类发布入口前拒绝；AI L2 公共入口在读取 run/candidate 前拒绝。静态 AST manifest 与当前调用点核对。 |
+| 本地分类器、bundle/payload 绑定许可、OS 网络/文件隔离和合格模型缺失。 | 无法依据 AI 结论签发生产 `allow` 或 `ai_l2_pass`。 | 当前代码只实施拒绝屏障。真实内容 Provider 请求与发布继续 fail-closed；没有发起 Provider 请求、读取作品正文或执行发布。AI L2 与真实试点保持未启动。 |
+| 单测中的 `patch.dict(..., clear=True)` 会清掉 runner 注入的合成测试变量。 | 首轮全量测试在预期的拒绝门禁处提前失败，且一处 client mock 仍断言旧构造参数。 | 加入仅由仓库测试启动器设置的进程内 synthetic-test 标记；显式空环境值仍覆盖并强制拒绝。更新 transport 注入断言。定向 35 项已通过；全量复跑结果待补。 |
+| 先前 PowerShell 临时夹具误用了只读自动变量 `$HOME`，使目标指向用户目录。 | 需核实是否覆盖既有 Serena 配置。 | 本次仅查元数据：`C:\Users\AscAed\serena_config.yml` 当前不存在；仓库 `.codex\serena-home\serena_config.yml` 存在，大小 14,863 字节，未读取或写入。先前恢复记录确认该根目录目标是本次合成夹具且已移除；没有证据表明原先存在需恢复的用户配置。 |
+
+### 本节验证
+
+- 定向回归：安全门禁、Gemini embedding/RAG transport 和 API pool 相关 35 项通过；另有 1 项确认安全拒绝不会触发 Gemini fallback。
+- 全量单测：1,845 项运行，1,834 项通过、11 项跳过、0 失败，238.067 秒，退出码 0。首轮失败发现 env 清理使 synthetic 标记丢失，以及两个旧 Gemini mock 断言未覆盖新 transport 参数；修复 runner 和断言后通过。
+- Loopback E2E：8 项通过，248.802 秒，退出码 0。仓库 runner 启动本机 mock server；负向故障输出是预期断言，不是 E2E 失败。
+- 依赖一致性：`pip check` 为 `No broken requirements found.`；临时 `uvx` 环境运行 `pip-audit --path .venv\Lib\site-packages` 返回 `No known vulnerabilities found`，未改写项目依赖。本机 `httpx2 2.18.0`、`openai 3.50.0`、`google-genai 3.7.0` 符合声明范围。`run_translator.py --help` 正常，所有变更 Python 文件编译通过，15 份变更 Markdown 的相对链接目标均存在，`git diff --check` 通过。
+- 未调用真实 Provider、未发布、未部署；测试仅使用仓库合成数据和本机 mock。
+
+### 当前剩余事项
+
+- 实现本地 AI 分类器、固定版本策略、bundle 与最终 payload 摘要绑定许可，并提供离线评测及 Windows/Ubuntu 隔离资格证据。
+- 实现并资格验证隔离的本地 AI 日中 L2；低置信、冲突和无法自动检查项升级人工。
+- 在安全与 L2 前置条件完成后，才运行真实模型试点和质量验收。仍需分别核实 Provider 接收方、数据授权、模型映射、tokenizer、用量/价格和目标阅读器。
+- 该分支已有的 4 个领先提交未由本次创建或修改；本次只提交新增审计续办与安全门禁改动，不推送远端。PR #71 已在 2026-12-07 合并，不能事后补记正式审批；本次无需新建 PR。

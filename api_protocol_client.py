@@ -134,6 +134,22 @@ class ApiProtocolClient:
         raise ApiProtocolConnectionError()
 
     async def _request_json(self, endpoint, headers, payload):
+        from outbound_content_safety import require_outbound_network_safety
+
+        body = json.dumps(
+            payload,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+        require_outbound_network_safety(
+            body,
+            endpoint=endpoint,
+            operation="provider_protocol_request",
+        )
+        request_headers = dict(headers)
+        if not any(name.lower() == "content-type" for name in request_headers):
+            request_headers["Content-Type"] = "application/json"
         timeout = aiohttp.ClientTimeout(total=self.timeout)
         try:
             async with aiohttp.ClientSession(
@@ -142,8 +158,8 @@ class ApiProtocolClient:
             ) as session:
                 async with session.post(
                     endpoint,
-                    json=payload,
-                    headers=headers,
+                    data=body,
+                    headers=request_headers,
                     allow_redirects=False,
                 ) as response:
                     if 300 <= response.status < 400:

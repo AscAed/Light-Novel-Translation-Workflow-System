@@ -155,6 +155,12 @@ def publish_metadata_translation_artifact(
     ).encode("utf-8")
     if len(payload) > _MAX_OUTPUT_BYTES:
         raise ValueError("Metadata release artifact exceeds the maximum output size.")
+    from outbound_content_safety import require_content_safety_for_publication
+
+    require_content_safety_for_publication(
+        payload,
+        operation="metadata_translation_publication",
+    )
     output_path = resolve_child_path(
         str(metadata_root),
         artifact_name,

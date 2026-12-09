@@ -15,6 +15,7 @@ from openai import APIConnectionError, APIStatusError
 
 from chapter_transaction import commit_chapter_translation
 from embedding_provider import embedding_identity_for_vector
+from outbound_content_safety import ContentSafetyReviewRequired
 from pipeline import (
     ChapterSpec,
     Config,
@@ -2370,6 +2371,23 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
         with patch.object(Config, "GEMINI_FALLBACK_ENABLED", True):
             with self.assertRaisesRegex(ContentBlockedError, "blocked"):
                 await agent.call("source text")
+        agent._call_gemini.assert_not_awaited()
+
+    async def test_content_safety_rejection_does_not_trigger_provider_failover(self):
+        agent = UnifiedAgent("deepseek-test", "instruction")
+        agent._call_primary = AsyncMock(
+            side_effect=ContentSafetyReviewRequired(
+                "0" * 64,
+                "translation_provider_request",
+                "qualified_local_classifier_unavailable",
+            )
+        )
+        agent._call_gemini = AsyncMock(return_value="unexpected fallback")
+
+        with patch.object(Config, "GEMINI_FALLBACK_ENABLED", True):
+            with self.assertRaises(ContentSafetyReviewRequired):
+                await agent.call("synthetic source")
+
         agent._call_gemini.assert_not_awaited()
 
     @patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}, clear=True)

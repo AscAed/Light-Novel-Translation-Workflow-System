@@ -58,7 +58,8 @@
 
 - 结构校验、SHA-256 绑定、来源 lineage 和合成测试能验证本地数据契约，不能证明语义正确、审阅者身份或外部服务行为。
 - Provider 可用性与数据类别授权分别检查；具体 route、endpoint、来源和数据类别必须按[模型与 API 配置](model-provider-configuration-plan.md)核对。
-- `未实现` 仓库检索未发现覆盖导入、知识、翻译、评测和发布的本地语义预检。负责人已选择纯本地 AI 分类、不确定时升级人工；设计待批准。门禁实现和拒绝路径验证完成前，不得启动真实内容处理。Provider 返回后的拒绝行为不替代发送前检查，详见[安全设计](superpowers/specs/2026-12-09-local-ai-content-safety-and-l2-review-design.md)。
+- `部分实现` 负责人于 2026-12-09 批准纯本地 AI 分类和 AI-first L2 设计。`outbound_content_safety.py` 已接入登记的 Provider 请求、底层 HTTP 传输和七类本地发布入口；缺少合格分类器时生产请求与发布均 fail-closed。当前没有模型、语义分类或 bundle-bound `allow` 回执，因此这只是拒绝屏障，不是已完成的本地 AI 分类器。
+- `未验证` 隔离本地 AI L2 reviewer、模型与策略资格、操作系统出站网络/文件隔离尚未实现或验证；AI reviewer 入口在非合成测试运行中拒绝启动，不签发 `ai_l2_pass`。拒绝路径验证完成前不得启动真实内容处理。Provider 返回后的拒绝行为不替代发送前检查，详见[安全设计](superpowers/specs/2026-12-09-local-ai-content-safety-and-l2-review-design.md)。
 - 依赖版本未锁定。Windows 本地通过不代表 Ubuntu Secret Service、终端差异或所有依赖解析组合均通过。
 
 ## 权威信息源

@@ -38,13 +38,15 @@
 - 自检保留“内容拦截即停止”的实现边界，删除明确放宽安全阈值的 Gemini 参数，并移除提示模型忽略敏感题材限制的全局指令。普通调用错误仍须由操作者显式开启 Gemini 回退，回退会把同一请求发送给另一 Provider。
 - CLI 目前在首个失败章节抛出错误并结束运行；失败章节跳过、继续后续章节和可恢复任务状态尚未实现。相关用户体验见[决策 D-06](decisions/README.md)。
 
-## 内容安全方案已选、设计待批（2026-12-09）
+## 内容安全设计已批准、拒绝屏障已接入（2026-12-09）
 
 - 可访问的历史 chat `翻译工作流开发实施（旧2）` 记录了一条要求将涉及未成年人的性内容纳入翻译和出版链的消息。该历史消息不是本项目安全策略、内容处理授权或合规依据；本记录不保存相关作品材料。
-- 对仓库 Python 源码和当前 Markdown 文档检索了未成年人/性内容相关术语，未找到覆盖翻译、知识抽取、评测与发布入口的明确本地语义预检规则。`pipeline.py` 的 `UnifiedAgent.call` 对 Provider 返回的 `ContentBlockedError` 直接停止；`tests/test_pipeline_contracts.py::test_content_filter_does_not_trigger_provider_failover` 与 `test_jojo_auth_contract_and_content_errors_do_not_fall_back` 验证拦截响应不会触发跨 Provider fallback。这些只覆盖 Provider 已返回拦截信号，不证明发送前分类或所有工作流入口都能识别该类内容。
+- `门禁实施前的缺口检查` 对当时的仓库 Python 源码和 Markdown 文档检索了相关术语，未找到覆盖翻译、知识抽取、评测与发布入口的明确本地语义预检规则。`pipeline.py` 的 `UnifiedAgent.call` 对 Provider 返回的 `ContentBlockedError` 直接停止；`tests/test_pipeline_contracts.py::test_content_filter_does_not_trigger_provider_failover` 与 `test_jojo_auth_contract_and_content_errors_do_not_fall_back` 验证拦截响应不会触发跨 Provider fallback。这些只覆盖 Provider 已返回拦截信号，不证明发送前分类或所有工作流入口都能识别该类内容；当前拒绝屏障状态见下文。
 - `已决定` 负责人选择方案 B：纯本地 AI 分类；分类不确定时停止并升级人工。L2 采用 AI 首审以减少常规人工投入，优先本地运行；不得因模型不可用而自动回退到远端 reviewer。
-- `需要人类批准` 详细设计见[本地 AI 安全与 L2 设计稿](superpowers/specs/2026-12-09-local-ai-content-safety-and-l2-review-design.md)，目前尚待批准。批准后实施并验证覆盖导入、知识抽取、翻译、评测、重试/fallback、批量恢复和发布的全入口 fail-closed 门禁。验证完成前不得启动真实内容的 Provider 处理或发布。
-- 上述“不得启动”是当前项目的操作约束，不是已经落地的软件强制门禁。检查到的 local bundle CLI 会在来源计划、review、approval 和单独确认后启动 Provider runner；其他入口也尚未由统一事前语义门禁保护。不得把文档要求误读为代码已阻止外发。
+- `已验证` 负责人于 2026-12-09 批准详细设计，见[本地 AI 安全与 L2 设计稿](superpowers/specs/2026-12-09-local-ai-content-safety-and-l2-review-design.md)。
+- `部分实现` `outbound_content_safety.py` 提供请求内容拒绝、底层 HTTP 发送检查、本地发布检查和未合格 L2 reviewer 拒绝。登记的 Provider send call sites 和七类发布入口都有静态清单，合成测试只允许仓库 runner 的显式 loopback 测试模式。
+- `未实现` 当前没有本地语义分类器、版本化策略、合格模型、bundle/payload-bound `allow` 回执或 OS 网络/文件隔离。缺少分类器时真实 Provider 请求与发布均 fail-closed；该代码是拒绝屏障，不是 AI 分类许可系统。AI L2 reviewer 同样未合格，不能签发 `ai_l2_pass`。
+- local bundle CLI 在现有 plan/review/approval/确认之后会进入 runner；Provider 传输钩子和发送前门禁在请求发出前拒绝。合成测试、静态清单和拒绝屏障不构成本地分类器、OS 隔离或真实 Provider 验收。
 - 已知本地来源、来源哈希、一般外发授权和 Provider 返回后的内容拒绝，均不能替代上述事前门禁。loopback、synthetic fixture 与结构验证也不构成门禁实现或真实内容批准。
 - AI L2 是质量审查，不是内容安全许可、人工认证或 Provider 授权。未来 reviewer 必须隔离 `ReviewerOnly/` 与答案材料；本地模型、策略和回执摘要均须固定并版本化。
 
@@ -60,5 +62,5 @@
 | 审核与发布 | [translation_review.py](../translation_review.py) 要求包括 `sensitive_content` 在内的全部人工审核项通过后才发布译文；[story_summary_review.py](../story_summary_review.py) 使用独立审核回执和来源摘要发布概要。 | 现有回执能阻止未完成审核的发布，但没有绑定统一的 bundle 内容许可；发布前仍须核验许可与当前来源/派生产物身份。 |
 
 - `utils.require_provider_data_authorized` 校验 Provider、模型和声明的数据类别；函数不接收待发送正文、来源版本或 bundle SHA-256，因此本身不构成语义分类器或哈希许可校验器。
-- 代码不存在一个涵盖上述全部路径的共同请求传输层。后续设计需列出每个入口的许可校验位置，并覆盖 route fallback、checkpoint retry、batch submit/resume 和本地发布。
+- `PROVIDER_SEND_ROUTE_MANIFEST` 与 `PUBLICATION_ROUTE_MANIFEST` 位于 `outbound_content_safety.py`，`tests/test_outbound_content_safety.py` 将清单和当前 AST 发送/发布调用点逐一比对。Google GenAI、OpenAI-compatible HTTPX2 和 `ApiProtocolClient` 均接入拒绝检查；Gemini batch create/get 受同一底层 transport hook 保护。此静态核对与拒绝测试不构成本地分类器、OS 隔离或真实 Provider 验收。
 - 历史消息仅用于说明风险来源，不推导任何内容类别授权。本节不保存作品正文或译文。

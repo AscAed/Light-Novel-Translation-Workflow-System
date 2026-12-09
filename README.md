@@ -4,7 +4,7 @@
 
 - `产品` 本地 Python CLI，支持来源与版本管理、知识和翻译记忆、翻译计划审批、翻译及审核流程。代码边界见[架构与边界](docs/architecture.md)。
 - `状态` 代码与合成测试覆盖多个工作流；作品级知识发布和翻译审批状态只在[项目现状](docs/project-status.md)注明的最后核验日期成立，未在本轮重读项目数据。
-- `本地来源` local v2 已接入归档、双版本、verified bundle、计划/审批及按话执行；loopback mock 已验证结构路径。真实内容门禁已选择“本地 AI 分类、不确定时升级人工”，设计稿待批准，代码尚未实现。L2 采用 AI 首审方向，尚未执行，详见[安全设计](docs/superpowers/specs/2026-12-09-local-ai-content-safety-and-l2-review-design.md)与[本地来源方案](docs/local-source-bundle-plan.md)。
+- `本地来源` local v2 已接入归档、双版本、verified bundle、计划/审批及按话执行。安全设计已于 2026-12-09 批准；Provider 与发布入口现有 fail-closed 拒绝门禁，但本地分类器、合格模型和 bundle-bound `allow` 回执尚未实现，因此生产内容仍会被拒绝。隔离 AI L2 同样尚无已合格 reviewer。详见[安全设计](docs/superpowers/specs/2026-12-09-local-ai-content-safety-and-l2-review-design.md)与[本地来源方案](docs/local-source-bundle-plan.md)。
 - `部署` 仓库包含 Windows/Ubuntu Python CI；未发现应用打包或线上部署配置。CI 和 mock 测试不能证明真实 Provider、服务账户、质量或生产部署可用。
 - `数据边界` Provider 外发由 route、来源和数据类别授权共同约束。不得把传输确认、模型目录匹配或本地 mock 测试当作作品数据授权。
 
@@ -31,7 +31,7 @@
 | [原文采集与成果归档](docs/source-ingestion-and-publication-plan.md) | 来源许可、版本归档、成果交付计划 |
 | [本地来源接入正式 Bundle 方案](docs/local-source-bundle-plan.md) | 本地作品兼容、分阶段验收及原创试点约束 |
 | [翻译系统评测方案](docs/translation-system-evaluation-plan.md) | 质量评测、材料权利和阶段门槛 |
-| [本地 AI 安全与 L2 设计稿](docs/superpowers/specs/2026-12-09-local-ai-content-safety-and-l2-review-design.md) | 已选方案、待批设计、分类与 AI reviewer 契约 |
+| [本地 AI 安全与 L2 设计稿](docs/superpowers/specs/2026-12-09-local-ai-content-safety-and-l2-review-design.md) | 已批准方案、实现状态、分类与 AI reviewer 契约 |
 | [决策记录](docs/decisions/README.md) | 已作出的架构决策与待决事项 |
 | [本地凭据风险记录](docs/security-notes.md) | 凭据边界和需要人工处理的风险 |
 | [AI 工作交接](.ai/HANDOFF.md) | 当前本地工作树快照与下一步 |
