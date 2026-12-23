@@ -1108,9 +1108,9 @@ async def review_translation_candidate(
     max_rework_attempts: int | None = None,
 ) -> dict:
     """Review one candidate while serializing work for its episode."""
-    from outbound_content_safety import require_qualified_local_ai_l2
+    from outbound_content_safety import require_qualified_api_l2
 
-    require_qualified_local_ai_l2(
+    require_qualified_api_l2(
         {
             "episode_id": episode_id,
             "reviewer_model": reviewer_model,

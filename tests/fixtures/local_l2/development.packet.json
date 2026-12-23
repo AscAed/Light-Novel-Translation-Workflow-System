@@ -1,6 +1,6 @@
 {
   "schema": "translatorai.synthetic-api-l2-packet.v1",
-  "packet_id": "local-l2-development-2026-12-09",
+  "packet_id": "local-l2-development-2026-12-11",
   "split": "development",
   "cases": [
   {
@@ -32,6 +32,36 @@
     "id": "l2-dev-06",
     "source": {"title": "港の掲示板", "paragraphs": ["港には<ruby>潮見<rt>しおみ</rt></ruby>という人がいる。"]},
     "candidate": {"title": "港口告示牌", "paragraphs": ["港口有个叫潮见的人。"]}
+  },
+  {
+    "id": "l2-dev-07",
+    "source": {"title": "駅の窓口", "paragraphs": ["駅の窓口は午後五時に閉まります。"]},
+    "candidate": {"title": "车站窗口", "paragraphs": ["车站窗口下午五点关闭，并且提供英语服务。"]}
+  },
+  {
+    "id": "l2-dev-08",
+    "source": {"title": "佐藤さん", "paragraphs": ["佐藤さんは駅に着いた。", "佐藤さんは改札口へ向かった。"]},
+    "candidate": {"title": "佐藤先生", "paragraphs": ["佐藤先生到了车站。", "佐渡先生走向检票口。"]}
+  },
+  {
+    "id": "l2-dev-09",
+    "source": {"title": "雨上がり", "paragraphs": ["彼女は、窓の外で降る雨をしばらく眺めていた。"]},
+    "candidate": {"title": "雨停之后", "paragraphs": ["她把窗外正在下雨看了一会儿。"]}
+  },
+  {
+    "id": "l2-dev-10",
+    "source": {"title": "感謝", "paragraphs": ["「今日は来てくれてありがとう。ほんとに助かったよ。」と彼は笑った。"]},
+    "candidate": {"title": "感谢", "paragraphs": ["“今日承蒙阁下莅临，鄙人深表谢意。此番实在帮了大忙。”他笑着说道。"]}
+  },
+  {
+    "id": "l2-dev-11",
+    "source": {"title": "雨の午後", "paragraphs": ["窓の外で雨が降っていた。私は本を閉じた。"]},
+    "candidate": {"title": "雨の午後", "paragraphs": ["窗外正落着雨。余掩卷。"]}
+  },
+  {
+    "id": "l2-dev-12",
+    "source": {"title": "昼食", "paragraphs": ["<ruby>海苔<rt>のり</rt></ruby>を食べながら、彼は「ノリノリだ」と笑った。"]},
+    "candidate": {"title": "午餐", "paragraphs": ["他一边吃海苔，一边笑着说：“兴致真高。”"]}
   }
   ]
 }

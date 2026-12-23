@@ -1,0 +1,70 @@
+{
+  "schema": "translatorai.api-l2-held-out-packet.v2",
+  "packet_id": "api-l2-contract-smoke-not-for-qualification-v2",
+  "split": "held_out",
+  "unit_definition": "independent_story_premise_cluster_v1",
+  "cases": [
+    {
+      "id": "held-b-01",
+      "unit_id": "story-contract-smoke-01",
+      "source": {
+        "title": "",
+        "paragraphs": [
+          "島の記録室には、外へ持ち出してはいけない赤い帳面が一冊あった。\n\n鍵箱に帳面をしまったのは、妹のミオではなく、兄のトウマだった。フミは戸口から、その様子を見ていた。\n\n箱の鍵はミオが首から下げていた。トウマは鍵に触れていない。"
+        ]
+      },
+      "candidate": {
+        "title": "",
+        "paragraphs": [
+          "岛上的档案室里有一本红色账册，不能带到外面。\n\n把账册放进锁箱的不是妹妹美绪，而是哥哥斗真。文从门口看着这一幕。\n\n箱子的钥匙挂在美绪的脖子上。斗真没有碰过钥匙。"
+        ]
+      }
+    },
+    {
+      "id": "held-b-02",
+      "unit_id": "story-contract-smoke-01",
+      "source": {
+        "title": "",
+        "paragraphs": [
+          "翌朝、ミオは鍵を首から外して、フミに預けた。トウマには渡さなかった。\n\n「箱を開けたの？」とフミが尋ねた。\n\n「いいえ。鍵はフミに預けたまま。帳面も読んでいない」とミオは答えた。\n\nその日の夕方、ミオから届いた紙片には「箱はまだ閉じたまま」とだけ書かれていた。"
+        ]
+      },
+      "candidate": {
+        "title": "",
+        "paragraphs": [
+          "第二天早上，美绪把钥匙从脖子上取下来，交给了斗真。她没有交给文。\n\n文问：“你打开箱子了吗？”\n\n美绪回答：“是的。我把钥匙交给了文，也读过账册。”\n\n那天傍晚，美绪寄来的纸条上只写着：“箱子仍然关着。”"
+        ]
+      }
+    }
+  ],
+  "generation_manifest": {
+    "schema": "translatorai.api-l2-held-out-generation-manifest.v1",
+    "generator_route": {
+      "provider_id": "provider-generator-smoke",
+      "endpoint": "https://generator.invalid/v1",
+      "protocol": "openai-compatible-chat",
+      "model": "synthetic-generator",
+      "profile_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "grant_categories": [
+        "book_knowledge",
+        "source_text",
+        "translation_text"
+      ]
+    },
+    "generator_route_sha256": "78035e93fb10d5b684c1bcd36b41a8b2d8519cd444f036206eae44217cbc2eaa",
+    "generator_prompt_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "generator_config_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "units": [
+      {
+        "unit_id": "story-contract-smoke-01",
+        "premise": "Single synthetic story for packet contract smoke only.",
+        "generation_request_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "case_ids": [
+          "held-b-01",
+          "held-b-02"
+        ],
+        "generated_content_sha256": "66d1a5eb1e0e19d1619fc2a8a2017a11306bfd3c3910ad96751bf1c91cf08968"
+      }
+    ]
+  }
+}

@@ -1,6 +1,6 @@
 # 翻译流程与 Agent 职责
 
-> 目标仍是翻译前核对 AI 大合集并建立经审核的全书与局部知识，逐话独立终审后才发布。2026-11-20 起提供显式单话 AI 工作流 CLI：绑定策略/候选摘要，执行双次终审、有限定向返工、复审和通过后发布；失败及人工暂停均不发布。该闭环只经合成验证，语义质量/客观收益阈值、真实 Provider 与试点验收仍未完成。目标契约见[全书到单话翻译目标方案](end-to-end-workflow-target.md)。
+> 目标是翻译前核对 AI 大合集并建立经审核的全书与局部知识，按已批准的 API-only AI reviewer gate 完成逐话终审后才发布。2026-11-20 起提供显式单话 AI 工作流 CLI：绑定策略/候选摘要，执行双次终审、有限定向返工、复审和通过后发布；失败及人工暂停均不发布。该闭环只经合成验证，API reviewer qualification、真实 Provider 与试点验收仍未完成。目标契约见[全书到单话翻译目标方案](end-to-end-workflow-target.md)。
 
 > `计划` “信、达、雅”各自的翻译和审核职责、逐级通过、返工及正式发布的依赖和验收见[知识库与翻译闭环实施计划](end-to-end-workflow-target.md#知识库与翻译闭环实施计划)。当前初译、校对和润色的顺序不等于上述逐级语义门禁已实现。
 
@@ -29,7 +29,7 @@
 
 ## AI 终审与发布
 
-本节描述现存 legacy AI review/rework 实现的内部契约。当前公开 `review_translation_candidate` 入口在读取 run/candidate 前仍检查本地 AI L2 reviewer 资格；该实现与负责人已选的 API-only 路线不相容。API reviewer gate 尚未迁移，当前没有合格 API reviewer，因此生产调用继续 fail-closed 拒绝，下面的远端 reviewer 和发布路径不能用于真实内容。synthetic test runner 的临时许可只供合成回归。
+本节描述现存 AI review/rework 实现的内部契约。当前公开 `review_translation_candidate` 入口在读取 run/candidate 前检查 API L2 reviewer qualification；无 route-bound qualification 时 fail-closed 拒绝，不能进入实际 reviewer 调用和发布。用户已批准 API-only gate 方向与现有 API Pool grants 的授权范围；permit core 和 prerequisite-checking production issuer 已实现，但真实 route qualification 尚未完成，且生产翻译 workflow 尚未调用 issuer 或把 permit 贯通到 review/publish。synthetic test runner 的临时许可只供合成回归。
 
 `scripts/review_translation_candidate.py` 对显式指定 run/话目/策略文件执行一次终审。初审绑定已验证 `Drafts/` 草稿；续审必须使用 run 内 `ReviewCandidates/<episode_id>/` 候选。终审器把完整原文、候选和本地 review-policy code 定义发送给 `FINAL_REVIEW_MODEL`，每个请求最多 64,000 合并字符且拒绝截断；策略定义按 `book_knowledge` 授权类别管理，但不发送 glossary、summary、TM 或其他作品知识。模型输出仅接受严格 JSON，finding 只保留策略 code 与原文/译文段落索引。
 

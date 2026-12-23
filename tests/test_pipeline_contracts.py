@@ -11,11 +11,18 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pipeline as pipeline_module
 from api_pool import FALLBACK_ENV
+from api_outbound_permit import (
+    active_logical_api_call_intent_id,
+    logical_api_call_intent_id,
+)
 from openai import APIConnectionError, APIStatusError
 
 from chapter_transaction import commit_chapter_translation
 from embedding_provider import embedding_identity_for_vector
-from outbound_content_safety import ContentSafetyReviewRequired
+from outbound_content_safety import (
+    ContentSafetyReviewRequired,
+    require_outbound_network_safety,
+)
 from pipeline import (
     ChapterSpec,
     Config,
@@ -1545,15 +1552,129 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
 
     @patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}, clear=True)
     async def test_explicit_fallback_setting_allows_gemini_retry(self):
-        agent = UnifiedAgent("deepseek-test", "instruction")
-        agent._call_primary = AsyncMock(
-            side_effect=APIConnectionError(request=SimpleNamespace(headers={}))
+        intent_id = logical_api_call_intent_id(
+            run_id="a" * 32,
+            scope_type="episode",
+            scope_id="episode-1",
+            stage="translation",
+            attempt=1,
         )
-        agent._call_gemini = AsyncMock(return_value="fallback")
+        observed_intents = []
+
+        async def primary(*_args, **_kwargs):
+            observed_intents.append(active_logical_api_call_intent_id())
+            raise APIConnectionError(request=SimpleNamespace(headers={}))
+
+        async def fallback(*_args, **_kwargs):
+            observed_intents.append(active_logical_api_call_intent_id())
+            return "fallback"
+
+        agent = UnifiedAgent(
+            "deepseek-test",
+            "instruction",
+            logical_call_intent_id=intent_id,
+        )
+        agent._call_primary = AsyncMock(side_effect=primary)
+        agent._call_gemini = AsyncMock(side_effect=fallback)
 
         with patch.object(Config, "GEMINI_FALLBACK_ENABLED", True):
             self.assertEqual(await agent.call("source text"), "fallback")
         agent._call_gemini.assert_awaited_once()
+        self.assertEqual(observed_intents, [intent_id, intent_id])
+
+    @patch.dict(
+        os.environ,
+        {
+            "TRANSLATORAI_TEST_ALLOW_SYNTHETIC_CONTENT": "",
+            "TRANSLATORAI_TEST_ALLOW_SYNTHETIC_LOOPBACK": "",
+        },
+    )
+    async def test_fallback_cannot_resend_after_primary_consumes_permit(self):
+        import hashlib
+        from datetime import datetime, timedelta, timezone
+
+        from api_outbound_permit import (
+            OutboundPermitBinding,
+            bind_api_outbound_permit,
+            bind_logical_api_call_intent,
+            issue_api_outbound_permit,
+        )
+
+        body = b'{"text":"synthetic-only"}'
+        run_id = "b" * 32
+        intent_id = logical_api_call_intent_id(
+            run_id=run_id,
+            scope_type="episode",
+            scope_id="episode-1",
+            stage="translation",
+            attempt=1,
+        )
+        binding = OutboundPermitBinding(
+            intent_id=intent_id,
+            run_id=run_id,
+            bundle_sha256="1" * 64,
+            approval_sha256="2" * 64,
+            policy_sha256="3" * 64,
+            profile_sha256="4" * 64,
+            provider_id="provider-test",
+            endpoint="https://provider.invalid/v1/responses",
+            protocol="openai-responses",
+            model="model-test",
+            grant_categories=("source_text", "translation_text"),
+            operation="translation_provider_request",
+            payload_sha256=hashlib.sha256(body).hexdigest(),
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+        observed_intents = []
+
+        async def primary(*_args, **_kwargs):
+            observed_intents.append(active_logical_api_call_intent_id())
+            require_outbound_network_safety(
+                body,
+                endpoint=binding.endpoint,
+                operation=binding.operation,
+            )
+            raise APIConnectionError(request=SimpleNamespace(headers={}))
+
+        async def fallback(*_args, **_kwargs):
+            observed_intents.append(active_logical_api_call_intent_id())
+            return require_outbound_network_safety(
+                body,
+                endpoint="https://fallback.invalid/v1/responses",
+                operation=binding.operation,
+            )
+
+        agent = UnifiedAgent(
+            "deepseek-test",
+            "instruction",
+            logical_call_intent_id=intent_id,
+        )
+        agent._call_primary = AsyncMock(side_effect=primary)
+        agent._call_gemini = AsyncMock(side_effect=fallback)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            permit = issue_api_outbound_permit(
+                binding,
+                intent_ledger=Path(temporary),
+            )
+            with (
+                patch.object(Config, "GEMINI_FALLBACK_ENABLED", True),
+                patch(
+                    "pipeline.get_primary_provider_route",
+                    return_value=SimpleNamespace(provider_id="provider-test"),
+                ),
+                bind_api_outbound_permit(permit, binding),
+            ):
+                with self.assertRaises(ContentSafetyReviewRequired) as raised:
+                    await agent.call("synthetic prompt")
+
+        self.assertEqual(
+            raised.exception.reason_code,
+            "api_outbound_intent_replay",
+        )
+        agent._call_primary.assert_awaited_once()
+        agent._call_gemini.assert_awaited_once()
+        self.assertEqual(observed_intents, [intent_id, intent_id])
 
     @patch.dict(os.environ, {}, clear=True)
     async def test_gemini_fallback_checks_grant_before_reading_api_key(self):
@@ -2379,7 +2500,7 @@ class TestProviderRouting(unittest.IsolatedAsyncioTestCase):
             side_effect=ContentSafetyReviewRequired(
                 "0" * 64,
                 "translation_provider_request",
-                "qualified_local_classifier_unavailable",
+                "api_content_safety_permit_unavailable",
             )
         )
         agent._call_gemini = AsyncMock(return_value="unexpected fallback")
@@ -5184,7 +5305,8 @@ class TestParagraphContracts(unittest.IsolatedAsyncioTestCase):
                     with patch.object(
                         Config, "SOURCE_MANIFEST_PATH", "source_manifest.json"
                     ):
-                        await pipeline.run_chapter(spec)
+                        with patch.object(Config, "TRANSLATION_RUN_ID", "a" * 32):
+                            await pipeline.run_chapter(spec)
 
             output_path = output_dir / "Ntera" / "chapter10.md"
             self.assertEqual(
@@ -5194,6 +5316,38 @@ class TestParagraphContracts(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 pipeline._build_run_context.await_args.args,
                 ("Volume 2/chapter10.md", "synthetic source", 2),
+            )
+            pipeline._run_context_annotation.assert_awaited_once_with(
+                "synthetic source",
+                "",
+                logical_call_intent_id=logical_api_call_intent_id(
+                    run_id="a" * 32,
+                    scope_type="episode",
+                    scope_id=spec.tm_key,
+                    stage="annotation",
+                    attempt=1,
+                ),
+            )
+            pipeline._run_translation_phase.assert_awaited_once_with(
+                "synthetic source",
+                "",
+                [],
+                [],
+                logical_call_intent_id=logical_api_call_intent_id(
+                    run_id="a" * 32,
+                    scope_type="episode",
+                    scope_id=spec.tm_key,
+                    stage="translation",
+                    attempt=1,
+                ),
+            )
+            pipeline._run_refinement_loop.assert_awaited_once_with(
+                "synthetic source",
+                ["synthetic translation"],
+                "",
+                [],
+                [],
+                logical_call_scope_id=spec.tm_key,
             )
             pipeline.rag.update_translation_memory.assert_called_once()
             self.assertEqual(
@@ -5214,6 +5368,13 @@ class TestParagraphContracts(unittest.IsolatedAsyncioTestCase):
                     "route": "normal",
                     "complexity": "normal",
                     "data_exposure": "high",
+                    "logical_call_intent_id": logical_api_call_intent_id(
+                        run_id="a" * 32,
+                        scope_type="episode",
+                        scope_id=spec.tm_key,
+                        stage="annotation",
+                        attempt=1,
+                    ),
                 },
             )
             self.assertEqual(
@@ -5222,8 +5383,90 @@ class TestParagraphContracts(unittest.IsolatedAsyncioTestCase):
                     "route": "normal",
                     "complexity": "normal",
                     "data_exposure": "high",
+                    "logical_call_intent_id": logical_api_call_intent_id(
+                        run_id="a" * 32,
+                        scope_type="episode",
+                        scope_id=spec.tm_key,
+                        stage="translation",
+                        attempt=1,
+                    ),
                 },
             )
+
+    async def test_refinement_call_ids_bind_each_stage_attempt(self):
+        pipeline = TranslationPipeline.__new__(TranslationPipeline)
+        pipeline._stage_trace = {}
+        pipeline._get_agent_instruction = Mock(return_value="synthetic instruction")
+
+        def fake_agent(result):
+            return SimpleNamespace(call=AsyncMock(return_value=result))
+
+        agents = [
+            fake_agent(
+                {
+                    "severity": "severe",
+                    "critique": "first synthetic critique",
+                    "corrected_text": ["candidate-1"],
+                }
+            ),
+            fake_agent(
+                {
+                    "severity": "severe",
+                    "critique": "second synthetic critique",
+                    "corrected_text": ["candidate-2"],
+                }
+            ),
+            fake_agent({"translated_paragraphs": ["candidate-3"]}),
+            fake_agent(
+                {
+                    "severity": "none",
+                    "critique": "",
+                    "corrected_text": ["candidate-4"],
+                }
+            ),
+            fake_agent({"polished_paragraphs": ["candidate-5"]}),
+        ]
+        run_id = "c" * 32
+        with (
+            patch.object(Config, "TRANSLATION_RUN_ID", run_id),
+            patch.object(Config, "REQUIRE_REVIEWED_PUBLICATION", False),
+            patch.object(Config, "PROOFREAD_MODEL", "proofread-test"),
+            patch.object(Config, "COMPLEX_PROOFREAD_MODEL", "complex-test"),
+            patch.object(Config, "REFLECTION_MODEL", "reflection-test"),
+            patch.object(Config, "STYLE_MODEL", "style-test"),
+            patch.object(Config, "STRICT_REFLECTION_MODE", True),
+            patch("pipeline.UnifiedAgent", side_effect=agents) as factory,
+        ):
+            result = await pipeline._run_refinement_loop(
+                "source",
+                ["candidate-0"],
+                "context",
+                [],
+                [{"paragraph": "source"}],
+                logical_call_scope_id="episode-1",
+            )
+
+        self.assertEqual(result, ["candidate-5"])
+        expected = [
+            ("proofreading", 1),
+            ("proofreading", 2),
+            ("reflection", 1),
+            ("proofreading", 3),
+            ("polishing", 1),
+        ]
+        self.assertEqual(factory.call_count, len(expected))
+        for call, (stage, attempt) in zip(factory.call_args_list, expected):
+            with self.subTest(stage=stage, attempt=attempt):
+                self.assertEqual(
+                    call.kwargs["logical_call_intent_id"],
+                    logical_api_call_intent_id(
+                        run_id=run_id,
+                        scope_type="episode",
+                        scope_id="episode-1",
+                        stage=stage,
+                        attempt=attempt,
+                    ),
+                )
 
     def test_formal_stage_report_excludes_text_and_attempts_are_append_only(self):
         with tempfile.TemporaryDirectory() as temp_dir:

@@ -1,23 +1,30 @@
 from __future__ import annotations
 
+import asyncio
 import ast
 import hashlib
 import os
 import subprocess
+import sys
+import tempfile
 import unittest
 from collections import Counter
 from pathlib import Path
 from unittest.mock import patch
+
+import httpx2
 
 from outbound_content_safety import (
     ContentSafetyReviewRequired,
     PROVIDER_SEND_ROUTE_MANIFEST,
     PUBLICATION_ROUTE_MANIFEST,
     check_httpx2_sync_request,
+    guarded_httpx2_async_event_hooks,
+    guarded_httpx2_sync_client,
     require_content_safety_for_publication,
     require_outbound_content_safety,
     require_outbound_network_safety,
-    require_qualified_local_ai_l2,
+    require_qualified_api_l2,
 )
 
 
@@ -85,7 +92,59 @@ def _load_tracked_python_sources() -> dict[str, str]:
     }
 
 class OutboundContentSafetyTests(unittest.TestCase):
-    def test_provider_preflight_fails_closed_without_qualified_classifier(self):
+    def test_synthetic_mode_runner_propagates_markers_without_overriding_denials(
+        self,
+    ):
+        probe_source = (
+            "import os\n"
+            "import unittest\n"
+            "class SyntheticModeProbe(unittest.TestCase):\n"
+            "    def test_markers(self):\n"
+            f"        self.assertEqual(os.environ.get({TEST_CONTENT_ENV!r}), "
+            "os.environ['EXPECTED_CONTENT'])\n"
+            f"        self.assertEqual(os.environ.get({TEST_LOOPBACK_ENV!r}), "
+            "os.environ['EXPECTED_LOOPBACK'])\n"
+        )
+        runner = ROOT / "scripts" / "_run_unittest_with_synthetic_mode.py"
+        with tempfile.TemporaryDirectory() as temporary:
+            probe_path = Path(temporary) / "synthetic_mode_probe.py"
+            probe_path.write_text(probe_source, encoding="utf-8")
+            for overrides, expected_content, expected_loopback in (
+                ({}, "1", "1"),
+                ({TEST_CONTENT_ENV: "0", TEST_LOOPBACK_ENV: ""}, "0", ""),
+            ):
+                with self.subTest(
+                    content=expected_content,
+                    loopback=expected_loopback,
+                ):
+                    environment = os.environ.copy()
+                    environment.pop(TEST_CONTENT_ENV, None)
+                    environment.pop(TEST_LOOPBACK_ENV, None)
+                    environment.update(overrides)
+                    environment["EXPECTED_CONTENT"] = expected_content
+                    environment["EXPECTED_LOOPBACK"] = expected_loopback
+                    existing_pythonpath = environment.get("PYTHONPATH", "")
+                    environment["PYTHONPATH"] = os.pathsep.join(
+                        part
+                        for part in (temporary, existing_pythonpath)
+                        if part
+                    )
+                    result = subprocess.run(
+                        [
+                            sys.executable,
+                            str(runner),
+                            "synthetic_mode_probe",
+                            "-q",
+                        ],
+                        cwd=ROOT,
+                        env=environment,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_provider_preflight_fails_closed_without_api_content_permit(self):
         payload = "synthetic-private-marker-4821"
         with patch.dict(
             os.environ,
@@ -102,7 +161,7 @@ class OutboundContentSafetyTests(unittest.TestCase):
             error.payload_sha256,
             hashlib.sha256(payload.encode("utf-8")).hexdigest(),
         )
-        self.assertEqual(error.reason_code, "qualified_local_classifier_unavailable")
+        self.assertEqual(error.reason_code, "api_content_safety_permit_unavailable")
         self.assertNotIn(payload, str(error))
 
     def test_external_http_request_is_stopped_before_transport_send(self):
@@ -122,6 +181,86 @@ class OutboundContentSafetyTests(unittest.TestCase):
                 sent.append(True)
 
         self.assertEqual(sent, [])
+
+    def test_synthetic_content_marker_does_not_authorize_external_send(self):
+        payload = b'{"text":"synthetic-only"}'
+        transport_calls = []
+
+        def transport_handler(request):
+            transport_calls.append(request)
+            return httpx2.Response(200, json={"ok": True})
+
+        transport = httpx2.MockTransport(transport_handler)
+        real_client = httpx2.Client
+
+        def client_with_mock_transport(**kwargs):
+            return real_client(transport=transport, **kwargs)
+
+        with patch.object(
+            httpx2,
+            "Client",
+            side_effect=client_with_mock_transport,
+        ):
+            client = guarded_httpx2_sync_client(timeout=1.0)
+
+        with patch.dict(
+            os.environ,
+            {TEST_CONTENT_ENV: "1", TEST_LOOPBACK_ENV: ""},
+        ):
+            digest = require_outbound_content_safety(
+                payload,
+                operation="synthetic_provider_request",
+            )
+            with client:
+                with self.assertRaises(ContentSafetyReviewRequired) as raised:
+                    client.post(
+                        "https://provider.invalid/v1/responses",
+                        content=payload,
+                    )
+
+        self.assertEqual(digest, hashlib.sha256(payload).hexdigest())
+        self.assertEqual(transport_calls, [])
+        self.assertEqual(
+            raised.exception.reason_code,
+            "api_content_safety_permit_unavailable",
+        )
+
+    def test_synthetic_content_marker_does_not_authorize_async_external_send(self):
+        payload = b'{"text":"synthetic-only"}'
+        transport_calls = []
+
+        def transport_handler(request):
+            transport_calls.append(request)
+            return httpx2.Response(200, json={"ok": True})
+
+        async def exercise_request():
+            async with httpx2.AsyncClient(
+                transport=httpx2.MockTransport(transport_handler),
+                event_hooks=guarded_httpx2_async_event_hooks(),
+            ) as client:
+                digest = require_outbound_content_safety(
+                    payload,
+                    operation="synthetic_provider_request",
+                )
+                with self.assertRaises(ContentSafetyReviewRequired) as raised:
+                    await client.post(
+                        "https://provider.invalid/v1/responses",
+                        content=payload,
+                    )
+            return digest, raised.exception.reason_code
+
+        with patch.dict(
+            os.environ,
+            {TEST_CONTENT_ENV: "1", TEST_LOOPBACK_ENV: ""},
+        ):
+            digest, reason_code = asyncio.run(exercise_request())
+
+        self.assertEqual(digest, hashlib.sha256(payload).hexdigest())
+        self.assertEqual(transport_calls, [])
+        self.assertEqual(
+            reason_code,
+            "api_content_safety_permit_unavailable",
+        )
 
     def test_loopback_is_the_only_network_exception_in_test_mode(self):
         payload = b'{"text":"synthetic-only"}'
@@ -151,14 +290,14 @@ class OutboundContentSafetyTests(unittest.TestCase):
                     operation="synthetic_publication",
                 )
             with self.assertRaises(ContentSafetyReviewRequired) as raised:
-                require_qualified_local_ai_l2(
+                require_qualified_api_l2(
                     "synthetic candidate identity",
                     operation="synthetic_l2_review",
                 )
 
         self.assertEqual(
             raised.exception.reason_code,
-            "qualified_local_l2_reviewer_unavailable",
+            "qualified_api_l2_reviewer_unavailable",
         )
 
     def test_explicit_environment_denial_overrides_runner_test_mode(self):
@@ -360,7 +499,7 @@ class OutboundContentSafetyTests(unittest.TestCase):
             for node in ast.walk(function)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
-            and node.func.id == "require_qualified_local_ai_l2"
+                and node.func.id == "require_qualified_api_l2"
         )
         load_line = next(
             node.lineno

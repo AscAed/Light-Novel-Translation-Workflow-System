@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 from types import SimpleNamespace
 
 import aiohttp
@@ -19,6 +20,7 @@ _MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 _RESPONSE_READ_CHUNK_BYTES = 64 * 1024
 # Generation POSTs do not share a cross-provider idempotency contract.
 _DEFAULT_RETRIES = 0
+_OPERATION = re.compile(r"[a-z][a-z0-9_.-]{0,63}\Z")
 
 
 class ApiProtocolConnectionError(RuntimeError):
@@ -59,14 +61,21 @@ class ApiProtocolClient:
         protocol,
         timeout,
         max_retries=None,
+        allow_chat_protocol=False,
+        operation="provider_protocol_request",
     ):
         if protocol not in SUPPORTED_GENERATION_PROTOCOLS:
             raise ValueError("Unsupported generation protocol.")
-        if protocol == "openai-compatible-chat":
+        if not isinstance(allow_chat_protocol, bool):
+            raise ValueError("allow_chat_protocol must be a boolean.")
+        if protocol == "openai-compatible-chat" and not allow_chat_protocol:
             raise ValueError("Chat Completions uses the OpenAI SDK client.")
+        if not isinstance(operation, str) or not _OPERATION.fullmatch(operation):
+            raise ValueError("operation is invalid.")
         self.base_url = base_url
         self.api_key = api_key
         self.protocol = protocol
+        self.operation = operation
         self.timeout = timeout
         self.max_retries = (
             _DEFAULT_RETRIES if max_retries is None else max_retries
@@ -145,7 +154,7 @@ class ApiProtocolClient:
         require_outbound_network_safety(
             body,
             endpoint=endpoint,
-            operation="provider_protocol_request",
+            operation=self.operation,
         )
         request_headers = dict(headers)
         if not any(name.lower() == "content-type" for name in request_headers):

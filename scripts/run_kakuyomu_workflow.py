@@ -2,6 +2,8 @@
 
 import argparse
 import asyncio
+import contextlib
+import errno
 import functools
 import hashlib
 import io
@@ -9,7 +11,9 @@ import json
 import math
 import os
 import re
+import stat
 import sys
+import time
 import uuid
 from pathlib import Path
 
@@ -194,6 +198,129 @@ def _resolve_roots(source_root: str, translation_root: str) -> tuple[Path, Path]
     return source_path, translation_path
 
 
+def _is_path_link(path: Path) -> bool:
+    is_junction = getattr(path, "is_junction", None)
+    return path.is_symlink() or (callable(is_junction) and is_junction())
+
+
+def _reject_new_local_run_with_incomplete_scope(
+    runs_path: Path,
+    plan: dict,
+    episode_ids: list[str],
+    resume_run_id: str | None,
+) -> None:
+    requested_episodes = set(episode_ids)
+    for existing_path in runs_path.iterdir():
+        if _is_path_link(existing_path):
+            raise ValueError("Translation run directories cannot be links.")
+        if not existing_path.is_dir():
+            continue
+
+        state_path = existing_path / "run_state.json"
+        if _is_path_link(state_path):
+            raise ValueError("Translation run state cannot be a link.")
+        if not state_path.exists():
+            continue
+        state = _load_json_regular(str(state_path), "translation run state")
+        if not isinstance(state, dict):
+            raise ValueError("Translation run state is invalid.")
+        if (
+            state.get("schema_version") != 1
+            or state.get("run_id") != existing_path.name
+        ):
+            raise ValueError("Translation run state does not match its directory.")
+        if (
+            state.get("status") != "running"
+            or state.get("work_id") != plan["work_id"]
+            or state.get("plan_sha256") != plan["plan_sha256"]
+        ):
+            continue
+
+        scope_path = existing_path / "run_scope.json"
+        if _is_path_link(scope_path):
+            raise ValueError("Translation run scope cannot be a link.")
+        if not scope_path.exists():
+            raise ValueError(
+                "An incomplete run has no saved episode scope; inspect it "
+                "before starting another local run."
+            )
+        scope = _load_json_regular(str(scope_path), "translation run scope")
+        existing_episodes = (
+            scope.get("episode_ids") if isinstance(scope, dict) else None
+        )
+        if (
+            not isinstance(scope, dict)
+            or scope.get("schema_version") != 1
+            or scope.get("work_id") != plan["work_id"]
+            or scope.get("plan_sha256") != plan["plan_sha256"]
+            or not isinstance(existing_episodes, list)
+            or not existing_episodes
+            or any(
+                not isinstance(episode_id, str) or not episode_id
+                for episode_id in existing_episodes
+            )
+            or len(existing_episodes) != len(set(existing_episodes))
+        ):
+            raise ValueError(
+                "An incomplete run has an invalid episode scope; inspect it "
+                "before starting another local run."
+            )
+        if (
+            existing_path.name != resume_run_id
+            and requested_episodes.intersection(existing_episodes)
+        ):
+            raise ValueError(
+                "An incomplete run already covers selected episodes; resume "
+                "it with its existing run ID instead of creating a new run."
+            )
+
+
+@contextlib.contextmanager
+def _lock_local_run_reservations(runs_path: Path):
+    lock_path = runs_path / ".local-run-reservation.lock"
+    if _is_path_link(lock_path):
+        raise ValueError("Local run reservation lock cannot be a link.")
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(lock_path, flags, 0o600)
+    locked = False
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise ValueError("Local run reservation lock must be a regular file.")
+        if os.name == "nt":
+            import msvcrt
+
+            while not locked:
+                os.lseek(descriptor, 0, os.SEEK_SET)
+                try:
+                    msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+                    locked = True
+                except OSError as exc:
+                    if (
+                        exc.errno != errno.EACCES
+                        and getattr(exc, "winerror", None) != 33
+                    ):
+                        raise
+                    time.sleep(0.05)
+        else:
+            import fcntl
+
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            locked = True
+        yield
+    finally:
+        if locked:
+            if os.name == "nt":
+                import msvcrt
+
+                os.lseek(descriptor, 0, os.SEEK_SET)
+                msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+        os.close(descriptor)
+
+
 def _prepare_translation_run_directory(
     workspace_dir: str,
     run_id: str | None,
@@ -201,21 +328,64 @@ def _prepare_translation_run_directory(
     *,
     episode_ids: list[str] | None = None,
 ) -> tuple[str, Path, Path, bool]:
-    if run_id is None:
-        run_id = uuid.uuid4().hex
-    if not isinstance(run_id, str) or not re.fullmatch(r"[0-9a-f]{32}", run_id):
+    if run_id is not None and (
+        not isinstance(run_id, str)
+        or not re.fullmatch(r"[0-9a-f]{32}", run_id)
+    ):
         raise ValueError("Run ID must be 32 lowercase hexadecimal characters.")
 
     workspace_path = Path(workspace_dir).resolve(strict=True)
     workflow_path = workspace_path / "Workflow"
     runs_path = workflow_path / "Runs"
-    run_path = runs_path / run_id
-    for directory in (workflow_path, runs_path, run_path):
-        if directory.is_symlink():
-            raise ValueError("Translation run directories cannot be symbolic links.")
+    for directory in (workflow_path, runs_path):
+        if _is_path_link(directory):
+            raise ValueError("Translation run directories cannot be links.")
         directory.mkdir(exist_ok=True)
         if not directory.is_dir():
             raise ValueError("Translation run path is not a directory.")
+
+    if episode_ids is not None:
+        with _lock_local_run_reservations(runs_path):
+            _reject_new_local_run_with_incomplete_scope(
+                runs_path,
+                plan,
+                episode_ids,
+                run_id,
+            )
+            if run_id is None:
+                run_id = uuid.uuid4().hex
+            return _prepare_translation_run_directory_contents(
+                workspace_path,
+                runs_path,
+                run_id,
+                plan,
+                episode_ids,
+            )
+
+    if run_id is None:
+        run_id = uuid.uuid4().hex
+    return _prepare_translation_run_directory_contents(
+        workspace_path,
+        runs_path,
+        run_id,
+        plan,
+        episode_ids,
+    )
+
+
+def _prepare_translation_run_directory_contents(
+    workspace_path: Path,
+    runs_path: Path,
+    run_id: str,
+    plan: dict,
+    episode_ids: list[str] | None,
+) -> tuple[str, Path, Path, bool]:
+    run_path = runs_path / run_id
+    if _is_path_link(run_path):
+        raise ValueError("Translation run directories cannot be links.")
+    run_path.mkdir(exist_ok=True)
+    if not run_path.is_dir():
+        raise ValueError("Translation run path is not a directory.")
     try:
         run_path.resolve(strict=True).relative_to(workspace_path)
     except ValueError as exc:
@@ -1843,7 +2013,7 @@ def main(argv: list[str] | None = None) -> int:
             )
         if not args.review or not args.human_index:
             parser.error(
-                "Local AI edition translation requires --review and --human-index."
+                "AI edition translation requires --review and --human-index."
             )
     elif not args.config:
         parser.error("--config is required unless --plan-only is set.")

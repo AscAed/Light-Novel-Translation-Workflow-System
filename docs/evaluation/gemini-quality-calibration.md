@@ -3,7 +3,7 @@
 ## 状态与边界
 
 - `已实现` 当前有一套原创日译中合成材料，分为 development 与 held-out 两个故事组；每组各含连续两话的日文源文、中文候选译文和必要的上一话上下文。
-- `已实现` 独立答案键标记严重/主要错误及未植入错误的控制项；空白 CSV 可记录匿名评审者的错误定位、严重度、信心及“信、达、雅”相关分项。
+- `部分实现` split-only development 答案键标记错误及控制项；通用 `answer-key.json` 还混有 held-out 标签，不是独立、split-aligned 的 held-out key。空白 CSV 可记录匿名评审者的错误定位、严重度、信心及“信、达、雅”相关分项。
 - `已实现` development 有独立 split-only 答案键 `tests/fixtures/gemini_quality_calibration/development.answer-key.json` 和离线评审分析器；分析工具不读取 held-out packet 或答案键。
 - `未验证` 没有独立双语评审者完成盲评，未验证其能否检出植入的严重错误，也没有分歧仲裁或校准阈值。因此这只是可复跑的 E1 材料，不是人工金标、Gemini 模型质量结果或翻译质量证据。
 - `边界` development/held-out 是**评审者校准**分组，不是 Gemini 模型训练、调参或泛化 split；两组都完全合成。它不验证真实轻小说分布，不调用 Google，不证明 D1/Embedding 2 效果。
@@ -12,9 +12,11 @@
 ## 材料位置
 
 - `tests/fixtures/gemini_quality_calibration/development.packet.json`：development 两话，适合先校准 rubric。
-- `tests/fixtures/gemini_quality_calibration/held-out.packet.json`：独立合成故事两话；development 完成、评分规则冻结前不要发给参与校准的评审者。
-- `tests/fixtures/gemini_quality_calibration/answer-key.json`：植入错误与正确控制项；仅由评测负责人保管，在独立评分提交后用于核对。
+- `tests/fixtures/gemini_quality_calibration/held-out.packet.json`：旧版 synthetic translation-review packet，含 2 个 case；它不是 API L2 packet，且缺少 `unit_id`。
+- `tests/fixtures/gemini_quality_calibration/answer-key.json`：通用 key 的 items 包含 `dev-a-01`、`dev-a-02`、`held-b-02`，controls 包含 development 与 held-out case；它未声明 split，不能与 held-out packet 配对用于确认性评分。
 - `tests/fixtures/gemini_quality_calibration/reviewer-form.csv`：空白评分表模板。每个错误发现一行；每个 case 至少有一行 `no_error` 或明确弃权记录。请在仓库外分别复制并填写。
+
+`api_l2_held_out.validate_held_out_packet()` 要求不同的版本化 API L2 schema、held-out split、unit definition 和逐 case `unit_id`。2026-12-12 离线核验确认上述 Gemini held-out packet 与 `local_l2/development.packet.json` 均不符合 API L2 held-out contract；当前仓库没有可用于该 route 的合规 held-out packet/key。不要将旧 Gemini fixtures 改名或复制后称为 API L2 gold。
 
 材料只使用本项目原创合成内容，没有从试点、公开作品、出版译文或模型输出复制文本。JSON 不含 API 配置、路由、模型身份、真实 endpoint、个人身份或作品数据。
 

@@ -1,6 +1,10 @@
-# API L2 Finding Taxonomy v1 Draft
+# API L2 Finding Taxonomy v1 Draft (Superseded)
 
-Status: `计划` — proposal only; quality-owner review required.
+Status: `已废弃` — this proposal was superseded on 2026-12-10 by the
+[AI-adjudicated API L2 finding taxonomy v1](api-l2-finding-taxonomy-v1.md).
+The remaining text is a historical record of the pre-adjudication proposal;
+its statements about the evaluator, schemas, labels, and pending decisions do
+not describe the current implementation.
 
 This draft follows the selected versioned-taxonomy direction. It does not define
 approved labels, qualify a reviewer, authorize a Provider request, or change the

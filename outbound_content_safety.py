@@ -1,4 +1,4 @@
-"""Fail-closed content barriers for Provider requests and local publication."""
+"""Fail-closed API content barriers and local publication checks."""
 
 from __future__ import annotations
 
@@ -123,7 +123,7 @@ def require_outbound_content_safety(
     *,
     operation: str,
 ) -> str:
-    """Refuse content requests until a qualified local classifier is available."""
+    """Refuse content requests until an authorized API content permit is available."""
     if not isinstance(operation, str) or not _OPERATION.fullmatch(operation):
         raise ValueError("Content safety operation identifier is invalid.")
     payload_sha256 = _payload_sha256(payload)
@@ -132,7 +132,7 @@ def require_outbound_content_safety(
     raise ContentSafetyReviewRequired(
         payload_sha256,
         operation,
-        "qualified_local_classifier_unavailable",
+        "api_content_safety_permit_unavailable",
     )
 
 
@@ -142,7 +142,7 @@ def require_outbound_network_safety(
     endpoint: str,
     operation: str,
 ) -> str:
-    """Deny network sends unless they are synthetic unit-test loopback traffic."""
+    """Consume one request-bound API permit or allow synthetic loopback traffic."""
     if not isinstance(operation, str) or not _OPERATION.fullmatch(operation):
         raise ValueError("Content safety operation identifier is invalid.")
     payload_sha256 = _payload_sha256(body)
@@ -152,10 +152,29 @@ def require_outbound_network_safety(
         and _is_literal_loopback_endpoint(endpoint)
     ):
         return payload_sha256
+    from api_outbound_permit import (
+        OutboundPermitError,
+        consume_context_bound_api_outbound_permit,
+    )
+
+    try:
+        permit_digest = consume_context_bound_api_outbound_permit(
+            body,
+            endpoint=endpoint,
+            operation=operation,
+        )
+    except OutboundPermitError as exc:
+        raise ContentSafetyReviewRequired(
+            payload_sha256,
+            operation,
+            exc.reason_code,
+        ) from None
+    if permit_digest is not None:
+        return permit_digest
     raise ContentSafetyReviewRequired(
         payload_sha256,
         operation,
-        "qualified_local_classifier_unavailable",
+        "api_content_safety_permit_unavailable",
     )
 
 
@@ -173,16 +192,16 @@ def require_content_safety_for_publication(
     raise ContentSafetyReviewRequired(
         payload_sha256,
         operation,
-        "qualified_local_classifier_unavailable",
+        "api_content_safety_permit_unavailable",
     )
 
 
-def require_qualified_local_ai_l2(
+def require_qualified_api_l2(
     payload,
     *,
     operation: str,
 ) -> str:
-    """Prevent AI L2 pass receipts until a local reviewer is qualified."""
+    """Prevent AI L2 pass receipts until the API reviewer is qualified."""
     if not isinstance(operation, str) or not _OPERATION.fullmatch(operation):
         raise ValueError("Content safety operation identifier is invalid.")
     payload_sha256 = _payload_sha256(payload)
@@ -191,7 +210,7 @@ def require_qualified_local_ai_l2(
     raise ContentSafetyReviewRequired(
         payload_sha256,
         operation,
-        "qualified_local_l2_reviewer_unavailable",
+        "qualified_api_l2_reviewer_unavailable",
     )
 
 

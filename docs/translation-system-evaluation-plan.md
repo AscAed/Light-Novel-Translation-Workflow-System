@@ -1,5 +1,15 @@
 # 轻小说翻译系统评测方案
 
+## 2026-12-10 API-only 质量裁定决策
+
+- `已确认` 本项目只使用 API，不使用本地 AI。用户指定 API Pool 现有 grants 作为数据类别授权范围；不增加类别，也不重复征求该范围的授权。
+- `已确认` taxonomy、development/held-out labels、资格阈值、译文质量裁定和交付验收由 AI 完成。Held-out adjudicator 对被测 API reviewer 输出保持盲态；AI 无法确定的项目停止并保留人工介入点。
+- `已实现（仅 development）` API L2 taxonomy v1 与 12 例 synthetic answer key 已由 Codex AI adjudicate；API L2 development scorer 固定 `qualification_claim_allowed=false`。这些标签不是独立双语金标。见[API L2 taxonomy](evaluation/api-l2-finding-taxonomy-v1.md)。
+- `部分实现` route report v3 可离线接收版本化 held-out aggregate，重算 exact-binomial bounds 并严格校验 route/config 与 whole-packet audit digest binding；`api_l2_held_out.py` scorer 可从 locked reviewer results 与 one-shot adjudicated key 生成 aggregate。Development scorer 仍只处理 development split。
+- `部分实现` API Pool route-bound generator、reviewer、adjudicator executor、packet v3 provenance/context contract 和 whole-packet independence audit 已实现并经 loopback 验证。2026-12-23 获批 synthetic calibration 完成 generation/audit/key；reviewer 3/4 sidecars 有效，第 4 个响应被拒，字段未知，9 个 intents 已消耗且不得重放。完整 reviewer aggregate、资格材料/结果、OS-level isolation、S2 permit 的 production workflow caller 和 production gate migration 尚未完成。通用 Gemini calibration 工具仅为历史人工评审校准材料，不是当前 API L2 qualification contract。
+
+本页其余双语人工评审与仲裁流程是较早的方法提案，不能覆盖以上用户决策，也不是当前试点的验收前置。实际执行顺序以[路线图](roadmap.md#下一步小批次推进)为准；真实内容请求在 route、permit 和 reviewer qualification 前置满足前保持 fail-closed。
+
 ## 2026-12-08 原创短篇试点准备
 
 - `部分实现` 已在本机忽略目录 `projects/synthetic-lantern/` 准备原创两章四话日文测试材料及独立的 `ReviewerOnly/` 参考；这些文件不随仓库提交，其他工作区不保证存在。篇幅、草稿摘要、归档结果和限制见该目录的 `README.md`。
@@ -12,9 +22,9 @@
 
 `计划` 本轮选择一部 AI 生成的原创日语短篇，不新增公开作品。以整部四话建立经审核的全书知识；正式流程接通后先翻译、审核首话，再翻译第二话并观察已审核知识和可用 TM 的作用，复盘后决定余下两话。公开平台采集另用现有 mock 验证，不把本地来源结果表述为实时平台验收。隔离副本可注入错误验证漏译、有限返工、审批失效及恢复，不污染正式成果；已通过审核的话目再检查发布产物和 EPUB candidate。
 
-用户已指定使用现有 API 池，暂不设金额预算上限。用户提供的 2026-12-08 本地诊断显示 JYQF `gemini-3.6-flash` 承担生成/知识职责，JOJO `gpt-6.1-terra` 承担知识审核和终审；这是配置声明，不是远端可用性、身份或质量证明。Gemini tokenizer 为近似匹配；JOJO 来源声明日期 2026-12-12 晚于本次日期。实际调用前须按[接入方案](local-source-bundle-plan.md#试点操作边界与待确认)核实 tokenizer、来源日期、路由、grant、费用和工作流预检。现有调用次数和审核门禁继续生效；入口强制估算上限时不能以虚构价格绕过。
+用户已指定使用现有 API 池，暂不设金额预算上限，并批准沿用当前 grants 中的类别范围。用户提供的 2026-12-08 本地诊断显示 JYQF `gemini-3.6-flash` 承担生成/知识职责，JOJO `gpt-6.1-terra` 承担知识审核和终审；这是配置声明，不是远端可用性、身份或质量证明。Gemini tokenizer 为近似匹配；JOJO 来源声明日期 2026-12-12 晚于本次日期。实际调用前须按[接入方案](local-source-bundle-plan.md#试点操作边界与待确认)核实 tokenizer、来源日期、route 技术状态、可得费用和工作流预检；运行时继续验证当前 API Pool grant，不另行扩张类别。现有调用次数和审核门禁继续生效；入口强制估算上限时不能以虚构价格绕过。
 
-原计划要求独立日中评审先检查来源自然度和 `ReviewerOnly/` 事实清单。2026-12-09 曾选择本地 AI 优先 L2；该设计随后被负责人明确改为 API-only 路线取代，仅作为[历史设计记录](superpowers/specs/2026-12-09-local-ai-content-safety-and-l2-review-design.md)保留。当前目标是评估 API L2 reviewer；S3a 仅有 development-only 合成结果评分器，不构成 reviewer 资格。正式评测前须核实 route、最终接收方、数据类别授权与合成评测许可，并完成 rubric、held-out 隔离及门槛审核。不得向 reviewer 提供 `ReviewerOnly/`、答案键或既有 reviewer 意见；低置信、结论冲突或视觉检查不可自动化时升级人工。真实运行记录请求、usage、已知费用和失败；未知超时先对账。质量报告单列严重忠实错误、漏译和无依据增译，不以流畅度抵消。API reviewer 结果不等于人工盲审或出版级认证。下方 2026-11-28 的双模型比较保留为历史和另行立项方案。
+原计划中的独立人工日中评审和 2026-12-09 本地 AI 优先 L2 均为历史方法；本地 AI 设计已由负责人改为 API-only 路线取代，仅作为[历史设计记录](superpowers/specs/2026-12-09-local-ai-content-safety-and-l2-review-design.md)保留。当前目标是评估 API L2 reviewer；S3a 已有 development-only taxonomy、AI-adjudicated 12-case synthetic labels 和结果评分器，但不构成 reviewer 资格。Packet v3 generator、whole-packet independence audit、API reviewer/adjudicator caller 和 S2 permit core 已实现；获批 calibration 的 reviewer 仅 3/4 sidecars 有效，完整 route-specific qualification 仍未完成，production workflow issuer 仍无调用点。被测 reviewer 不得收到 `ReviewerOnly/`、答案键或 held-out adjudication；AI adjudicator 对被测 reviewer 输出保持盲态。低置信或冲突由 AI adjudicator 复核，仍无法判定或视觉检查无法完成时停止并保留人工介入点。真实运行记录请求、usage、已知费用和失败；未知超时不重放。质量报告单列严重忠实错误、漏译和无依据增译，不以流畅度抵消。API reviewer 结果是 AI-adjudicated evidence，不是独立人工盲审或出版级认证。下方 2026-11-28 的双模型比较保留为历史和另行立项方案。
 
 ## 状态、范围与证据
 
