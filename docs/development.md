@@ -6,6 +6,8 @@
 - `文档修正` README、project-status、roadmap、PLAN 与 HANDOFF 中仍将 `9a6f4f3` mixed worktree 描述为当前状态；现已对齐到 `ae9cd9c` 代码基线。既有历史审计不改写。
 - `PR` GitHub 当前显示 PR #71 为 `MERGED`，合并时间 `2026-12-07T16:29:20Z`；`reviewDecision` 为空。正式审批不能在合并后补记为合并前审查。本轮未创建 PR 或推送本地 ahead commits。
 - `配置事故边界` `C:\Users\AscAed\serena_config.yml` 不存在；`C:\Users\AscAed\.serena\serena_config.yml` 存在，但只检查其长度、属性及最后写入时间元数据，未读取、复制、修改或恢复。没有可信备份可用于还原误指路径的原内容。
+- `依赖复核` `requirements.txt` 仍无锁文件；当前 Windows venv 中 8 个适用的直接依赖均有源码或测试导入点，Linux-only `keyring` 不适用于该环境，未发现可确认删除项。`pip check` 通过。当前在线漏洞扫描未完成：经配置代理运行 `uvx --from pip-audit pip-audit --path .venv\Lib\site-packages` 时，临时工具依赖 `urllib3==2.8.1` 下载超时，exit 1；这不是“无漏洞”结果。旧审计记录不作为当前环境结果。
+- `许可证边界` 只读检查安装 distribution metadata：`tokenizers` 未提供 SPDX `License-Expression`，但有 `Apache Software License` classifier；metadata 字段缺失不证明其无许可证或不合规。本轮未核验每个 distribution 的完整许可证文本、传递依赖或项目分发义务，因此许可证审查仍未完成。
 
 ## 2026-12-24 calibration 拒绝/恢复离线续核
 
