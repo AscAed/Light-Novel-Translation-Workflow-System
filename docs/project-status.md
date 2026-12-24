@@ -2,6 +2,13 @@
 
 本页只记录当前代码、仓库配置和明确标注日期的数据状态。历史验证明细见[历史文档索引](history/README.md)。
 
+## 2026-12-24 当前工作树：合成安全 runner 修复
+
+- `已修复` 内容安全测试的环境变量不能单独开启 synthetic content、publication 或 loopback 许可；这些开关仍要求当前进程设置仓库测试 runner 标记。E2E 子进程及其 CLI 派生脚本现在通过专用测试 bootstrap 继承该标记，生产 CLI 的授权逻辑未放宽。
+- `已验证（本地）` `.venv\Scripts\python.exe scripts\_run_unittest_with_synthetic_mode.py tests.test_outbound_content_safety tests.test_translation_review -q`：97 项通过、1 项 Windows 能力跳过；`.venv\Scripts\python.exe scripts\run_unit_tests.py`：2,018 项运行、11 项跳过、0 失败；`.venv\Scripts\python.exe tests\run_tests.py`：8 项通过。请求只到本机 loopback mock。
+- `Git 边界` 以上修复仍在当前工作树未提交修改中；PR #72 远端 CI 仍绑定已推送的 `da771630ef5dcdf923f2e985c3aec10ed3087eec`，新提交推送后必须重新等待 Ubuntu/Windows CI。正式 GitHub reviewDecision 仍为空。
+- `未改变的限制` API L2 qualification、production issuer、bundle-bound reviewed full-book Knowledge、真实翻译和 AI/reader/EPUB 验收仍未完成，生产门禁继续 fail-closed。AI 复核和本地 mock 结果不能替代正式审批或真实质量验收。
+
 ## 2026-12-24 API synthetic calibration 更新
 
 - `已执行（一次性授权）` 用户批准读取现有 API Pool credentials，并经本机代理运行一次小型 synthetic calibration。调用使用新 packet ID `api-l2-calibration-codex-approved-once-01`、2 个虚构 story units/4 cases；未发送真实作品内容或使用本地 AI。

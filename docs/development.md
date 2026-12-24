@@ -7,6 +7,13 @@
 - `许可证元数据盘点` 使用 `importlib.metadata` 读取本机已安装 distribution metadata：共 50 个；28 个有 SPDX `License-Expression`，18 个有传统 `License` 字段，21 个有 `License ::` classifier（集合重叠）；没有 distribution 同时缺少这三类字段。字段和 classifier 不是许可证全文或合规结论。
 - `未完成` 仓库仍无 dependency lockfile；未逐项核对 50 个 distribution 的许可证全文、传递依赖来源、NOTICE 要求及项目分发义务。因此本地漏洞扫描通过不代表依赖或项目分发已完成法律审查。
 
+## 2026-12-24 合成测试标记不能单独放行内容
+
+- `发现与影响` 独立 AI 复核确认，只设置 `TRANSLATORAI_TEST_ALLOW_SYNTHETIC_CONTENT=1` 就能让本地发布门禁返回通过摘要；该环境值不要求 runner 身份或 loopback 标记。真实 Provider 网络请求仍由独立网络门禁拒绝，但本地发布入口可被环境变量单独绕过。
+- `修复` `_test_content_enabled()` 与 `_test_loopback_enabled()` 现在都要求当前 Python 进程存在仓库 synthetic test runner 设置的 `builtins` 标记。环境变量可在 runner 模式中拒绝测试放行，但单独设置环境变量不能开启内容、发布或 loopback 许可。CLI 子进程测试通过测试 bootstrap 显式进入 runner 模式。
+- `回归` 新用例先在仅设置两个环境标记、清除进程内 runner 标记时失败，再在修复后通过；`tests.test_outbound_content_safety` 14 项通过，`tests.test_translation_review` 83 项运行、1 项 Windows 能力跳过、0 失败。E2E 子进程现在通过专用测试 bootstrap 设置进程内 runner 标记；全量单测、loopback E2E 与双平台 CI 结果待本节后续补记。
+- `当前 checkout 验证` 定向安全/翻译审核 runner 共 97 项通过、1 项 Windows 能力跳过；整仓 `.venv\Scripts\python.exe scripts\run_unit_tests.py` 为 2,018 项运行、11 项跳过、0 失败；`.venv\Scripts\python.exe tests\run_tests.py` 为 8 项 loopback E2E 通过。相关 Python `py_compile` 与 `git diff --check` 通过。该结果来自当前未提交工作树，尚未由远端 CI 验证。
+
 ## 2026-12-24 `a95de8d` 最终路径修复与双平台 CI
 
 - `代码基线` `a95de8dafc05de11da93564e085e7322480e09f6`，分支 `codex/translation-workflow-audit-20261117`；该代码提交推送后与 origin tracking ref 对齐，后续提交仅更新文档。
@@ -17,22 +24,24 @@
 - `依赖审计边界` 本机 venv 漏洞扫描与许可证元数据复核见本文件顶部最新记录；全量许可证文本和分发义务审查仍未完成。
 - `项目边界` 未访问凭据、未发送真实 Provider 请求、未运行本地 AI。API L2 qualification、production issuer、bundle-bound reviewed full-book Knowledge、真实翻译及 AI/reader/EPUB 验收仍未完成；生产门禁 fail-closed。既有 9 与 7 个已消费 intents 不恢复、不重放；任何新 API batch 仍需单独明确授权。
 
-## 2026-12-24 `a6c36b7` 当前 HEAD 完整回归
+## 2026-12-24 `a6c36b7` 时点完整回归（历史快照）
 
-- `基线` 当前 HEAD `a6c36b791d067dbf7dc5ad327e452510af585fba`；代码无改动，最近两笔提交仅为文档状态与依赖审计记录。route inventory 和 calibration CLI preflight 的最近代码提交为 `ae9cd9cb7392cb2cdd409b950842368d6ceca35a`。
+- `基线` 该次记录时的 HEAD 为 `a6c36b791d067dbf7dc5ad327e452510af585fba`；代码无改动，最近两笔提交仅为文档状态与依赖审计记录。route inventory 和 calibration CLI preflight 的最近代码提交为 `ae9cd9cb7392cb2cdd409b950842368d6ceca35a`。后续 `a95de8d` 路径修复与双平台验证见上方记录；此处测试结果不是后续 HEAD 的验证。
 - `全量单测` `.venv\Scripts\python.exe scripts\run_unit_tests.py`：2,016 项运行、11 项跳过、0 失败，246.647 秒，exit 0。
 - `Loopback E2E` `.venv\Scripts\python.exe tests\run_tests.py`：8 项通过，272.700 秒，exit 0。请求只到本机临时 mock server；runner 输出的 content-filter 和段落错位异常来自预期拒绝夹具。
-- `依赖/静态` `.venv\Scripts\python.exe -m pip check` 返回 `No broken requirements found.`；活动范围 61 份跟踪 Markdown 的 588 个本地链接/锚点检查为 0 缺失；`git diff --check` 通过。另修正一处活动 handoff 指向历史开发记录的失效锚点。当前 HEAD 未改 Python 代码，未重跑 `py_compile`。
+- `依赖/静态` `.venv\Scripts\python.exe -m pip check` 返回 `No broken requirements found.`；活动范围 61 份跟踪 Markdown 的 588 个本地链接/锚点检查为 0 缺失；`git diff --check` 通过。另修正一处活动 handoff 指向历史开发记录的失效锚点。该次记录时未改 Python 代码，未重跑 `py_compile`。
 - `边界` 未读取 credentials/profile、未调用真实 Provider 或本地 AI。该回归只验证本机 synthetic/loopback 代码路径，不证明 API L2 route qualification、真实翻译质量或部署就绪。
 
 ## 2026-12-24 提交与文档基线复核
+
+### `a6c36b7` 时点依赖快照（已由顶部当前复核更新）
 
 - `Git` 当前代码基线 `ae9cd9cb7392cb2cdd409b950842368d6ceca35a` 已包含 calibration CLI 发送前置和 Provider route inventory 修正；该提交时工作树干净、相对本地 tracking ref ahead 8（未 fetch）。本记录所述代码验证针对该提交；后续活动文档同步不改变代码验证范围。
 - `文档修正` README、project-status、roadmap、PLAN 与 HANDOFF 中仍将 `9a6f4f3` mixed worktree 描述为当前状态；现已对齐到 `ae9cd9c` 代码基线。既有历史审计不改写。
 - `PR` GitHub 当前显示 PR #71 为 `MERGED`，合并时间 `2026-12-07T16:29:20Z`；`reviewDecision` 为空。正式审批不能在合并后补记为合并前审查。本轮未创建 PR 或推送本地 ahead commits。
 - `配置事故边界` `C:\Users\AscAed\serena_config.yml` 不存在；`C:\Users\AscAed\.serena\serena_config.yml` 存在，但只检查其长度、属性及最后写入时间元数据，未读取、复制、修改或恢复。没有可信备份可用于还原误指路径的原内容。
-- `依赖复核` `requirements.txt` 仍无锁文件；当前 Windows venv 中 8 个适用的直接依赖均有源码或测试导入点，Linux-only `keyring` 不适用于该环境，未发现可确认删除项。`pip check` 通过。当前在线漏洞扫描未完成：经配置代理运行 `uvx --from pip-audit pip-audit --path .venv\Lib\site-packages` 时，临时工具依赖 `urllib3==2.8.1` 下载超时，exit 1；这不是“无漏洞”结果。旧审计记录不作为当前环境结果。
-- `许可证边界` 只读检查安装 distribution metadata：`tokenizers` 未提供 SPDX `License-Expression`，但有 `Apache Software License` classifier；metadata 字段缺失不证明其无许可证或不合规。本轮未核验每个 distribution 的完整许可证文本、传递依赖或项目分发义务，因此许可证审查仍未完成。
+- `当时的依赖复核` `requirements.txt` 无锁文件；Windows venv 中 8 个适用的直接依赖均有源码或测试导入点，Linux-only `keyring` 不适用于该环境，未发现可确认删除项。`pip check` 通过。该时点在线漏洞扫描因临时工具依赖下载超时而未完成；这不是“无漏洞”结果。该扫描状态已被本文件顶部 2026-12-24 当前 venv 复核更新。
+- `当时的许可证边界` 只读检查 `tokenizers` metadata 时未发现 SPDX `License-Expression`，但发现 `Apache Software License` classifier；该观察不代表其无许可证或不合规。顶部当前复核盘点了 50 个 distribution 的三类元数据，但仍未核验许可证全文、传递依赖来源、NOTICE 要求或项目分发义务。
 
 ## 2026-12-24 calibration 拒绝/恢复离线续核
 

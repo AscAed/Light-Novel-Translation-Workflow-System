@@ -93,17 +93,21 @@ def _payload_sha256(payload) -> str:
 
 
 def _test_content_enabled() -> bool:
-    # Explicit environment values override the runner marker, including an empty denial.
+    if not bool(getattr(builtins, "_TRANSLATORAI_SYNTHETIC_TEST_MODE", False)):
+        return False
+    # Explicit environment values may restrict, but never create, runner authorization.
     if _TEST_CONTENT_ENV in os.environ:
         return os.environ[_TEST_CONTENT_ENV] == "1"
-    return bool(getattr(builtins, "_TRANSLATORAI_SYNTHETIC_TEST_MODE", False))
+    return True
 
 
 def _test_loopback_enabled() -> bool:
-    # Tests that clear os.environ retain loopback access only inside the test runner.
+    if not bool(getattr(builtins, "_TRANSLATORAI_SYNTHETIC_TEST_MODE", False)):
+        return False
+    # Explicit environment values may restrict, but never create, runner authorization.
     if _TEST_LOOPBACK_ENV in os.environ:
         return os.environ[_TEST_LOOPBACK_ENV] == "1"
-    return bool(getattr(builtins, "_TRANSLATORAI_SYNTHETIC_TEST_MODE", False))
+    return True
 
 
 def _is_literal_loopback_endpoint(endpoint: str) -> bool:

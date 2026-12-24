@@ -1,5 +1,14 @@
 # 工作交接
 
+## 2026-12-24 当前断点：合成安全 runner 修复与本地回归
+
+- `Git` 分支 `codex/translation-workflow-audit-20261117`，HEAD `da771630ef5dcdf923f2e985c3aec10ed3087eec`，工作树包含本轮修复和文档同步的未提交修改。已保留此前工作，不读取或修改凭据和 ignored 作品数据。
+- `修复` `outbound_content_safety.py` 要求 synthetic 环境开关同时具备进程内测试 runner 标记；`tests/_run_script_with_synthetic_mode.py` 为 E2E 子进程和 CLI 派生脚本设置该标记；`tests/test_e2e.py` 使用该 bootstrap；安全测试和翻译审核测试覆盖 env-only 拒绝。
+- `验证` 定向安全/翻译审核 97 项通过、1 项 Windows 能力跳过；整仓单测 2,018 项运行、11 项跳过、0 失败；loopback E2E 8 项通过；相关 Python `py_compile` 与 `git diff --check` 通过。E2E 日志中的拒绝和对齐错误为预期失败注入，runner 最终 exit 0。
+- `文档` README、项目现状和开发记录已同步当前本地验证与远端 CI 边界。远端 CI 仍只验证旧的已推送 HEAD，不能替代本地未提交改动的 CI。
+- `PR` PR #72 仍为 draft/open，`mergeable=CLEAN`，但 GitHub `reviewDecision` 为空。下一步先复查完整 diff、提交并通过 Clash 代理推送，等待新 HEAD 的 CI，再按 GitHub 权限处理 ready/review/merge。不要把 AI 复核当作正式 GitHub 审批。
+- `继续命令` `git status --short --branch; git diff --check; .venv\Scripts\python.exe scripts\run_unit_tests.py; .venv\Scripts\python.exe tests\run_tests.py`
+
 ## 2026-12-24 最新状态：跨平台路径修复与 PR CI
 
 - `Git` 最近验证的代码提交为 `a95de8dafc05de11da93564e085e7322480e09f6`；本轮后续只同步文档状态。分支为 `codex/translation-workflow-audit-20261117`。

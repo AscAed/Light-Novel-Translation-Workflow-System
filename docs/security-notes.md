@@ -47,7 +47,7 @@
 - `门禁实施前的缺口检查` 对当时的仓库 Python 源码和 Markdown 文档检索了相关术语，未找到覆盖翻译、知识抽取、评测与发布入口的明确本地语义预检规则。`pipeline.py` 的 `UnifiedAgent.call` 对 Provider 返回的 `ContentBlockedError` 直接停止；`tests/test_pipeline_contracts.py::test_content_filter_does_not_trigger_provider_failover` 与 `test_jojo_auth_contract_and_content_errors_do_not_fall_back` 验证拦截响应不会触发跨 Provider fallback。这些只覆盖 Provider 已返回拦截信号，不证明发送前分类或所有工作流入口都能识别该类内容；当前拒绝屏障状态见下文。
 - `已废弃` 2026-12-09 曾批准纯本地 AI 分类及本地 AI 首审 L2 设计。负责人随后明确改用 API；该[本地 AI 设计稿](superpowers/specs/2026-12-09-local-ai-content-safety-and-l2-review-design.md)仅保留为历史决策记录，不是当前实施目标或外发授权。
 - `已决定` 当前路线为 API-only，并沿用现有 API Pool grants。用户已批准类别范围，不新增类别；生产发送仍须完成 payload-bound permit、reviewer 与 route-specific API L2 资格门禁。2026-12-12 用户明确当前只核验本机配置的中转 endpoint 及连接，不把其内部上游或最终转发商身份列为前置。
-- `部分实现` `outbound_content_safety.py` 提供请求内容拒绝、底层 HTTP 发送检查、本地发布检查和未合格 L2 reviewer 拒绝。登记的 Provider send call sites 和七类发布入口都有静态清单，合成测试只允许仓库 runner 的显式 loopback 测试模式。
+- `部分实现` `outbound_content_safety.py` 提供请求内容拒绝、底层 HTTP 发送检查、本地发布检查和未合格 L2 reviewer 拒绝。登记的 Provider send call sites 和七类发布入口都有静态清单。合成放行要求仓库测试 runner 设置进程内标记；`TRANSLATORAI_TEST_ALLOW_SYNTHETIC_*` 环境值单独不能授权内容、发布或 loopback 请求。
 - `部分实现` 当前拒绝屏障仍拒绝未获许可的真实 Provider 请求与发布；API-only permit core、pre-send intent、route qualification receipt v3 strict loader、prerequisite-checking issuer，以及隔离的 API L2 reviewer/adjudicator caller 已实现。生产翻译 workflow 尚无 permit issuer 调用点，且没有已 qualification 的 API L2 reviewer，不能签发 `ai_l2_pass`；因此生产内容和发布门禁继续 fail-closed。此处“尚无 production caller”不等于 permit 系统完全未实现。
 - local bundle CLI 在现有 plan/review/approval/确认之后会进入 runner；Provider 传输钩子和发送前门禁在请求发出前拒绝。合成测试、静态清单和拒绝屏障不构成本地分类器、OS 隔离或真实 Provider 验收。
 - 已知本地来源、来源哈希、一般外发授权和 Provider 返回后的内容拒绝，均不能替代上述事前门禁。loopback、synthetic fixture 与结构验证也不构成门禁实现或真实内容批准。

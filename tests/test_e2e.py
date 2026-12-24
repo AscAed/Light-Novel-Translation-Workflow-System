@@ -194,7 +194,15 @@ class E2ETestSuite(unittest.TestCase):
             env.update(extra_env)
 
         proc = subprocess.run(
-            [sys.executable, self.run_pipeline_script],
+            [
+                sys.executable,
+                os.path.join(
+                    self.project_root,
+                    "tests",
+                    "_run_script_with_synthetic_mode.py",
+                ),
+                self.run_pipeline_script,
+            ],
             env=env,
             capture_output=True,
             encoding="utf-8"
@@ -215,7 +223,15 @@ class E2ETestSuite(unittest.TestCase):
             env.update(extra_env)
 
         proc = subprocess.run(
-            [sys.executable, self.align_script],
+            [
+                sys.executable,
+                os.path.join(
+                    self.project_root,
+                    "tests",
+                    "_run_script_with_synthetic_mode.py",
+                ),
+                self.align_script,
+            ],
             env=env,
             capture_output=True,
             encoding="utf-8"
@@ -753,7 +769,12 @@ class E2ETestSuite(unittest.TestCase):
             print("\nEnter these synthetic smoke inputs at the CLI prompts:", flush=True)
             print("\n".join(cli_inputs), flush=True)
         result = subprocess.run(
-            [sys.executable, str(repo_root / "run_translator.py"), "--line-mode"],
+            [
+                sys.executable,
+                str(repo_root / "tests" / "_run_script_with_synthetic_mode.py"),
+                str(repo_root / "run_translator.py"),
+                "--line-mode",
+            ],
             cwd=repo_root,
             env=cli_env,
             input=None if interactive else "\n".join(cli_inputs) + "\n",

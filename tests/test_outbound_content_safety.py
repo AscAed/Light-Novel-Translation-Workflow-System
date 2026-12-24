@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import ast
+import builtins
 import hashlib
 import os
 import subprocess
@@ -92,6 +93,41 @@ def _load_tracked_python_sources() -> dict[str, str]:
     }
 
 class OutboundContentSafetyTests(unittest.TestCase):
+    def test_environment_markers_alone_do_not_authorize_content_or_publication(
+        self,
+    ):
+        with (
+            patch.object(
+                builtins,
+                "_TRANSLATORAI_SYNTHETIC_TEST_MODE",
+                False,
+                create=True,
+            ),
+            patch.dict(
+                os.environ,
+                {
+                    TEST_CONTENT_ENV: "1",
+                    TEST_LOOPBACK_ENV: "1",
+                },
+            ),
+        ):
+            with self.assertRaises(ContentSafetyReviewRequired):
+                require_outbound_content_safety(
+                    "synthetic-only",
+                    operation="translation_request",
+                )
+            with self.assertRaises(ContentSafetyReviewRequired):
+                require_content_safety_for_publication(
+                    "synthetic-only",
+                    operation="translation_publication",
+                )
+            with self.assertRaises(ContentSafetyReviewRequired):
+                require_outbound_network_safety(
+                    "synthetic-only",
+                    endpoint="http://127.0.0.1:8765/mock",
+                    operation="synthetic_loopback_request",
+                )
+
     def test_synthetic_mode_runner_propagates_markers_without_overriding_denials(
         self,
     ):
