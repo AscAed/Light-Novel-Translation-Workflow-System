@@ -1,6 +1,43 @@
 # 工作交接
 
-## 2026-12-24 最新续审
+## 2026-12-24 最新续办：一次性 API synthetic calibration
+
+- `授权与范围` 用户批准一次性读取现有 API Pool credentials，并通过本机代理发送 synthetic calibration；实际调用复用已保存的 generation/adjudicator 与 reviewer routes/grants。全程只用 CLI 内两条虚构 premise、2 个 story units、4 个 cases；未加载本地 AI、未读或发送真实作品内容。
+- `执行` 使用 frozen config `scratch/api-l2/api-l2-qualification-config-v1-20261224.json`（no-send digest `399ec9a6c5588588bee2886bf0c611aac0a18140f7d197340971967fe6190cff`）、新 packet ID `api-l2-calibration-codex-approved-once-01`、全新目录 `scratch/api-l2/calibration-codex-approved-once-01`。进程内配置 Clash HTTP/HTTPS/ALL proxy 为 `127.0.0.1:7897`，移除 synthetic test bypass markers；本机代理 TCP 连接此前检查可用。
+- `结果` 命令以 exit 1 结束：`status=failed`、`error_type=HeldOutRunnerError`、`error_stage=Held-out API reviewer result does not match its request.`。落盘 packet、2 个 generation unit、whole-packet independence audit、2 个 adjudication unit 与 key；reviewer 只保存 1/4 个有效 case sidecar，第二个 reviewer 响应严格拒绝，后两 case 未发送。未生成 aggregate reviewer results 或 calibration summary。没有读取失败响应来判断具体不匹配字段。
+- `防重放` 当前 run intent ledger 有 7 个 `sent_unknown`：generation 2、independence audit 1、adjudication 2、reviewer 2。全部视为已消耗；不得用 `--resume-existing`、新 output、相同/新 packet ID 重发本批已尝试请求。无 usage/账单证据；不调查中转内部上游。
+- `资格/生产边界` 这是小规模 synthetic calibration，不是足量 held-out qualification；不产生 qualification score/route receipt，不开放 production issuer。生产 content/reviewer/qualification/publication gates 继续 fail-closed。该一次性授权已使用；任何新 API batch 需新的明确授权及 fresh artifacts。
+- `离线复核（2026-12-24 续办）` 重新检查 `run_held_out_api_reviewer()`：saved sidecar 按完整 packet/config 严格重验，新 response 在 `_validated_results()` 拒绝后、写新 sidecar 前抛错。held-out/runner 两模块 79 项通过（20.086 秒），calibration CLI 8 项通过（0.036 秒）；覆盖拒绝、不落盘、不重放、并发 at-most-once、有效 sidecar 恢复与 fresh/resume preflight。失败 response 未保存，具体字段仍未知；无依据修改 validator。
+- `文档续办` 已同步 README、`.ai/PLAN.md`、project-status、roadmap 和 qualification roadmap audit；sample plan/config bindings 与当前摘要未发现冲突。
+- `完成的离线审计` calibration CLI 发送前置、route inventory AST contract 与 API 工具配置说明已复核；13 项 safety tests 通过。MCP section 元数据与工具文档一致；本轮未调用 Serena、未改工具配置。最终检查 10 份改动/新增 Markdown 的 222 个本地链接和锚点均存在，`git diff --check` 通过，仅有 HANDOFF/PLAN 既存 CRLF 提示。
+- `下一步原子动作` 如继续 S3 qualification，先取得针对新 held-out qualification batch 的明确 API 授权；样本计划为 118–156 个独立 story units，当前 runner 调用粒度约 355–469 个逻辑请求，不等同 token/费用估算。获批后必须使用全新 packet ID、output directory 和 intents；旧批次失败响应不查看，run2 的 9 个和最新 run 的 7 个 sent_unknown intents 均不恢复、不重放。未获新授权前只做本地工作；生产路线仍依赖完整 reviewer results、one-shot qualification、production issuer 与 bundle-bound reviewed full-book Knowledge。
+
+## 2026-12-24 最新续办：HEAD 回归与 route manifest 修正
+
+- `基线` HEAD `9a6f4f3a65a47a0bd666ae3d1381a6163e18f805`，分支 `codex/translation-workflow-audit-20261117`，本地 tracking ref ahead 7；未 fetch。当前尚有此前文档差异、route manifest 修正及 calibration CLI preflight 代码/测试，未提交。
+- `修正` 新 HEAD 首次全量单测发现 route inventory test 漏登记 `api_l2_held_out_runner.py` 的 `chat.completions.create`。确认调用在 S2 one-shot permit 和 shared network-safety gate 保护内；仅补全静态 manifest，不改变发送授权或生产门禁。
+- `验证` 漏项修复后 `test_outbound_content_safety` 13 项通过；全量单测 2,012 项、11 skip、0 fail（247.581 秒）；loopback E2E 8 项通过（282.572 秒）；两受影响 Python 文件 `py_compile` 通过。详见[开发记录](../docs/development.md#2026-12-24-提交后复验与-route-manifest-修正)。
+- `文档检查` 62 个 Markdown 的 1,655 个本地 target 全存在；新增 active anchors 已核验。59 个旧 fragment mismatch 全部位于未修改 `docs/history/`；active docs 无 mismatch。`git diff --check` exit 0，仅 CRLF 提示。
+- `P1 config/route` credential-free builder 已创建并冻结 ignored/create-only config v3 `scratch/api-l2/api-l2-qualification-config-v1-20261224.json`，canonical config digest `399ec9a6c5588588bee2886bf0c611aac0a18140f7d197340971967fe6190cff`；无 `--send` strict preflight 为 `validated_only`。本机代理到两配置 HTTPS origins 的 TCP CONNECT/TLS 1.2 成功。profile schema v14，JYQF tokenizer approximate、JOJO unknown，实际 API behavior/quality 未验证；config freeze 不等于 qualification 或新批次发送批准。
+- `本轮离线续核` 确认 builder 返回值和 runner 输出均为 canonical JSON config digest，不是 raw file SHA-256；preflight 重算为 `399ec9a6c5588588bee2886bf0c611aac0a18140f7d197340971967fe6190cff`。`tests.test_api_l2_held_out` 与 `tests.test_api_l2_held_out_runner` 共 79 项通过。未加载凭据、未发送 API、未改 scratch artifact。
+- `2026-12-24 再续核` 同一 config 的 no-send preflight 再次输出上述 digest、`status=validated_only`、`send_required=true`；CLI help 确认 `--send` 执行四阶段 calibration。两测试模块重跑 79 项通过（19.969 秒）；`git diff --check` 退出 0，仅有既存 CRLF 提示。没有加载 profile/credentials、发送请求或运行本地 AI。
+- `生产门禁续核` `issue_production_api_outbound_permit()` 在生产 workflow 之外仅有定义及测试；路线图将 caller 接线置于真实 route qualification 之后。`.venv\Scripts\python.exe scripts\_run_unittest_with_synthetic_mode.py tests.test_route_qualification_receipt tests.test_api_outbound_permit tests.test_outbound_content_safety -q`：37 项通过（6.732 秒）；日志中的 `provider.invalid` 是 synthetic 测试目标。未触及外网或凭据。缺真实资格回执时不提前接 caller。
+- `P2 离线准备` frozen config strict validation 确认 `59/29/9/59` severity/clean minima、10 个 code 各 1 个正例及 118-156 unique-unit planning range。当前 runner 的单 case/unit 逻辑请求下界/上界为 355/469（`2U+C+1`）；不是 token 或费用估算，也不授权 API 请求。样本计划与开发记录已同步该验证。
+- `校准 CLI 防误用` 新 `--send` 要求显式 `--packet-id`、`--output-dir`；fresh 目录必须不存在，已有目录恢复要带 `--resume-existing`。CLI 8 项通过，含明确恢复路径；全量单测 2,016 项、11 skip、0 fail（244.856 秒）；loopback E2E 8 项通过（268.408 秒）。所有请求使用合成/mock；无真实 API、凭据或本地 AI。
+- `约束与状态` 仅 API，不用本地 AI；复用已批准 API Pool categories；AI adjudicates taxonomy/labels/thresholds/quality。新 API batch 需单独明确授权及 fresh packet/output/intents；9 个 run2 intents 消耗且不重放。资格材料与生产 issuer 未完成，生产门禁 fail-closed。本轮修改仅为 calibration CLI 发送前置保护及其测试/文档；仅执行本地 no-send/test/mock checks，未加载凭据或发真实 API。
+- `下一步原子动作` 此前一次性 synthetic calibration 批准已用于 run2，9 个 intents 已消耗；不可作为新批次批准或重放。P1 route/config snapshot 已冻结并记录限制；进入 P2 前取得新 held-out batch 的明确授权，然后使用新的 packet ID 和不存在的 output directory。仅恢复同一批次时显式传 `--resume-existing`。授权未给出前不加载 credentials、不发 API；随后复核文档 links/diff/status。
+
+## 2026-12-24 复验前续接点（历史状态）
+
+- `历史基线` 本节原记录文档编辑开始时的分支/HEAD/干净工作树；随后出现的 API L2 差距文档及提交后复验以本文件顶部最新续办点为准。
+- `任务范围` 本节记录提交后回归之前的文档/路线审计状态；后续 route manifest 修复和验证见本文件顶部最新续办点。
+- `路线位置` local v2 S4 有 synthetic/loopback 验证；S2/S3 机制已实现但 API L2 route qualification 未完成。S5 真实试点与 S6 质量交付尚未开始。
+- `资格断点` v4 calibration reviewer 3/4 sidecars 有效，`calibration_tide_major` response 被拒且未保存，具体不匹配字段未知；9 个 run2 intents 均已消耗、不得重放。没有 aggregate、qualification score 或 route receipt。
+- `最近回归限制（当时）` 该记录形成时，2,012 项单测/11 skipped 和 8 项 E2E 属于 `d418ec7` 混合工作树；随后已在 route manifest 修复后的当前工作树复验，结果见顶部最新续办点。
+- `下一步（已更新）` P1 config v3 route/profile snapshot 已冻结；后续依赖 P2 新批次单独授权及 fresh held-out packet，然后才可运行完整 reviewer 与 one-shot qualification；production issuer 和真实内容试点继续等待资格门槛。
+- `边界` 不重放旧 intents；不把“暂不设预算上限”解释为费用已知。任何新 API batch 须单独明确授权、全新 packet/output/intents，并记录实际 usage/账单未知项。
+
+## 2026-12-24 mixed-diff 审计快照（历史基线 d418ec7）
 
 - `分支/基线` `codex/translation-workflow-audit-20261117`，HEAD `d418ec745130e46c523dcc2f94b546b071ba5c3e`，相对本地跟踪引用 ahead 6；恢复时 32 modified tracked + 18 untracked，均保留。详细记录见[自检续审](../docs/audits/2026-12-24-project-self-check-continuation.md)。
 - `已验证` 全量单测 2,012 项、11 skipped、0 failed（284.804s）；loopback E2E 8 passed（281.860s）；25 个变更 Python 文件 `py_compile`、`pip check`、23 份 Markdown 的本地链接目标及 `git diff --check` 通过。

@@ -2,6 +2,12 @@
 
 本页记录仓库内的工具入口与本机已观察状态。MCP 名称、Skill 清单或本地安装不等于每个会话都已连接；重新配置后应在新会话中核验实际工具调用。
 
+## 2026-12-24 当前续办工具核对
+
+- `已验证（项目配置元数据）` 使用 Python `tomllib` 只读取 `.codex/config.toml` 的 MCP section 名称与 `enabled` 字段：`serena=false`；`serena_project` 与 `claude_mem_project` 未设置 `enabled` 字段。未读取命令参数、环境变量、凭据或私有 Serena home；配置存在不证明进程已启动或当前会话可调用。
+- `已验证（本次会话范围）` Claude-Mem `work_state_read`/`work_state_write` 可调用并用于续接项目进度。读取项目 `serena-project-recovery` Skill；本轮没有调用 Serena、没有使用本地模型，也没有调用 Provider API。
+- `边界` 本轮只做配置元数据读取、项目源码/文档审查和本地测试；没有修改 MCP、插件或用户级配置。API L2 config preflight 是本地 no-send 校验，不是 route qualification 或新批次授权。
+
 ## 2026-12-23 当前 Codex 工具盘点
 
 - `已验证（Codex CLI 注册清单）` `codex mcp list --json` 返回 46 个 MCP 注册项；其中 `serena` 与 `codex_app` 为 disabled，其余 44 项为 enabled。清单仅筛选名称、enabled 与 transport；未读取或输出认证状态、token、环境变量值或启动参数。CLI 的全局注册状态不等于当前会话已连接。

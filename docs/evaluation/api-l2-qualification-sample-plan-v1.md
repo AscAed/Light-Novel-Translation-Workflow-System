@@ -2,7 +2,7 @@
 
 Date: 2026-12-23
 
-Status: `AI 规划；材料生成与 route qualification 未完成`
+Status: `AI 规划；本地 qualification config v3 已严格校验并冻结；新批次 held-out 材料与 route qualification 未完成`
 
 ## Purpose and Boundaries
 
@@ -180,20 +180,57 @@ version-bound evidence relevant to the target.
 
 ## Verification and Remaining Gates
 
-- Offline config validation must confirm the exact 59/29/9/59 minima and
-  minimum one positive unit for every taxonomy v1 code.
-- Reconcile the request-count formula against the runner before preparing a
-  batch; do not turn request counts into a price estimate without observed
-  request sizes and an applicable route/account tariff.
+- `2026-12-24 frozen config` The create-only, ignored local artifact
+  `scratch/api-l2/api-l2-qualification-config-v1-20261224.json` declares
+  `translatorai.api-l2-evaluation-config.v3`, binds all four API stages,
+  the current profile digest, taxonomy/policy digests, 59/29/9/59 unit
+  minima, and one positive unit for each of ten finding codes. Its canonical
+  SHA-256 is
+  `399ec9a6c5588588bee2886bf0c611aac0a18140f7d197340971967fe6190cff`.
+  The builder used the credential-free profile loader; no key was loaded.
+  The configuration is frozen to this local profile digest and route
+  assignment; changing the profile, route, prompt, policy, taxonomy,
+  parameters, or sample plan requires a new config and new evaluation batch.
+  `scripts/run_api_l2_calibration.py --config ...` returned
+  `status=validated_only` and `send_required=true`. No API request was made.
+- Local proxy TCP CONNECT and TLS 1.2 handshakes to the two configured HTTPS
+  origins succeeded on 2026-12-24. These checks sent no HTTP/API request and
+  establish only local proxy/transport connectivity.
+- The saved profile is schema v14 while current code supports v15. JYQF
+  tokenizer metadata is approximate; JOJO tokenizer metadata is unknown.
+  Actual model identity, account capability, API protocol behavior, and
+  quality remain unverified. The local route/config binding is frozen, but
+  these unknowns must be reported as qualification limitations; no claim of
+  route qualification or production eligibility follows.
+- `已验证（2026-12-24 offline）` Strict `_validate_config()` on the frozen
+  config confirms severity minima `severe=59`, `major=29`, `minor=9`,
+  `clean=59`, plus all ten taxonomy v1 codes at one positive unit each.
+  The positive strata may overlap, so the unique-unit planning range remains
+  118-156; code coverage adds no units when those codes are adjudicated within
+  already eligible positive units. This validates configuration only, not
+  generated materials or actual gold coverage.
+- `已验证（2026-12-24 runner call granularity）` The source runner performs
+  one generation call per unit, one whole-packet independence audit, one blind
+  adjudication call per unit, and one reviewer call per case. The single-pass
+  logical request count is `2U + C + 1`, where `C >= U`; with exactly one case
+  per unit, the planning bounds are 355 requests at 118 units and 469 at 156.
+  This is not token usage or a price estimate; prompt/output sizes, tokenizer
+  accuracy, retries, and applicable relay/account tariff remain unknown. The
+  arithmetic authorizes no API call.
 - Scorer tests must prove that missing strata or code coverage fail closed,
   multiple findings in one unit count once, and a missed finding prevents that
   unit from counting as detected.
 - Report/receipt tests must preserve the existing exact-binomial thresholds,
   validate all ten descriptive code counts/recalls, and reject digest or count
   drift.
-- A current-profile config snapshot is only a route-bound plan artifact. It
-  does not prove API quality, independent material, reviewer completeness,
-  qualification, or production eligibility.
+- The current-profile snapshot is strict-schema validated and frozen as the
+  input config for the next qualification batch. It does not prove API
+  quality, independent material, reviewer completeness, qualification, or
+  production eligibility.
+- The frozen artifact records the configured routes, prompts, parameters,
+  grant categories, policy/taxonomy digests, sample minima, and qualification
+  rules. Profile schema/capability metadata and tokenizer applicability remain
+  limited or unknown; the config digest does not certify provider behavior.
 - Still incomplete: generation of at least 118 independent story clusters
   (up to 156 under disjoint positive strata), whole-set
   independence audit, blind adjudicated key, complete reviewer results,

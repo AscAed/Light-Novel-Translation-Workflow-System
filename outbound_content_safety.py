@@ -30,6 +30,9 @@ PROVIDER_SEND_ROUTE_MANIFEST = {
         "batches.create_embeddings": 1,
         "batches.get": 1,
     },
+    "api_l2_held_out_runner.py": {
+        "chat.completions.create": 1,
+    },
     "metadata_translation_executor.py": {
         "chat.completions.create": 1,
     },

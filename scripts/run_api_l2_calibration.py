@@ -192,22 +192,26 @@ def main(argv: list[str] | None = None) -> int:
         default=Path("scratch/api-l2/api-l2-evaluation-config-20261223.json"),
     )
     parser.add_argument("--profile", type=Path, default=default_profile_path())
-    parser.add_argument(
-        "--output-dir",
-        type=Path,
-        default=Path("scratch/api-l2/calibration-20261223"),
-    )
-    parser.add_argument(
-        "--packet-id",
-        default="api-l2-calibration-20261223",
-    )
+    parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--packet-id")
     parser.add_argument("--timeout", type=float, default=45)
+    parser.add_argument(
+        "--resume-existing",
+        action="store_true",
+        help="resume an existing output directory after a prior explicit send",
+    )
     parser.add_argument(
         "--send",
         action="store_true",
         help="allow the four-stage calibration to call the configured API routes",
     )
     args = parser.parse_args(argv)
+
+    if args.resume_existing and not args.send:
+        print("status=failed")
+        print("error_type=HeldOutRunnerError")
+        print("error_stage=send_preflight")
+        return 2
 
     config, config_sha256 = _load_config(args.config.resolve())
     if not args.send:
@@ -217,9 +221,28 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     try:
+        if args.output_dir is None or not args.packet_id:
+            raise HeldOutRunnerError(
+                "Sending requires an explicit packet ID and output directory."
+            )
         _validate_generation_specs(args.packet_id, DEFAULT_PLAN)
         _validate_timeout(args.timeout)
-    except HeldOutRunnerError:
+        output_dir = args.output_dir.resolve()
+        if args.resume_existing:
+            if not output_dir.is_dir():
+                raise HeldOutRunnerError(
+                    "Resume requires an existing output directory."
+                )
+        else:
+            try:
+                output_dir.mkdir(parents=True, exist_ok=False)
+            except FileExistsError:
+                raise HeldOutRunnerError(
+                    "A new send requires a fresh output directory; "
+                    "use --resume-existing only to recover that batch."
+                ) from None
+        args.output_dir = output_dir
+    except (HeldOutRunnerError, OSError):
         print("status=failed")
         print("error_type=HeldOutRunnerError")
         print("error_stage=send_preflight")

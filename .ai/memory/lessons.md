@@ -21,3 +21,9 @@
 - [2026-12-10][评测隔离] 仓库通用答案键含可见 held-out 标签且标签未经独立核验 → 普通开发夹具不能提供独立确认性金标 → 单独保管并审核 held-out，冻结评测规则后再评；development scorer 的 `qualification_claim_allowed=false` 不代表 reviewer 通过资格。见[评测记录](../../docs/development.md#2026-12-09-api-l2-s3a-本地评测器)。
 - [2026-12-10][API 接收方] 用户指定以现有 API Pool grants 作为类别授权范围；不得隐式增加类别。自定义 route 的模型名不揭示实际上游或当前可用性 → 中转 path/protocol 可能与公开模型名不同 → 严格执行已授予类别，独立验证 route 状态后才发请求；预筛请求本身也会外发。见[决策记录](../../docs/decisions/README.md#api-only-发送门禁与-l2-reviewer)。
 - [2026-12-12][精确二项界] 全成功置信界的闭式特例可能让测试漏掉部分成功的反向搜索错误 → lower bound 的 upper-tail 随 p 增加，upper bound 的 lower-tail 随 p 减少 → 为非完美召回和非零误报各保留一个已知数值回归，再核对门槛边界。
+- [2026-12-24][资格整包完整性] 多个 reviewer sidecar 通过仍可能因单个 case 缺失/拒绝而没有完整 reviewer aggregate → 部分持久化结果不能代表全包有效 → one-shot qualification 前必须确认所有 case 的 request digest、review result 和锁定状态齐全；不得把部分成功写成 route qualified。
+- [2026-12-24][未知 API 失败] reviewer 响应因严格 schema 校验被拒且响应未持久化 → 原始不匹配字段无法从 case ID 或周边结果可靠推断 → 将具体字段记为未知，不猜测 route 根因、不自动重试；按 at-most-once 规则消耗旧 intent，任何重做使用新授权和新 intent。
+- [2026-12-24][资格绑定冻结] route planning snapshot 通过 validator 不等于资格配置已冻结或取得资格 → planning artifact 与 qualification config/packet/key/reviewer results/receipt 的职责不同 → 在生成 held-out 前先确认 route-bound qualification config，之后按 digest 链冻结材料与评分输入；任一绑定漂移均停止。
+- [2026-12-24][验证基线] 新提交后沿用旧 mixed-worktree 的通过计数容易被误写成当前 HEAD 已验证 → 测试记录与提交时间/源码身份脱节 → 每条验证记录绑定准确 HEAD 或工作树基线；提交后未重跑时明确标为最近历史证据，不声称当前 checkout 复验。
+- [2026-12-24][合成与真实验收] synthetic/loopback 流水线通过不证明真实 Provider、模型质量、读者体验或部署能力 → 测试替身只覆盖本地契约与控制流 → 分开验收本地回归、route qualification、真实内容试点、AI/读者质量和 reader/EPUB 产物；缺项不得相互抵消。
+- [2026-12-24][Provider route inventory] tracked route-bound caller 可新增真实 provider call site，但全量 AST inventory test 会因静态 manifest 漏项失败 → manifest 与实际 SDK 调用点必须同步维护 → 每次新增/迁移 Provider caller 时同步更新 `PROVIDER_SEND_ROUTE_MANIFEST` 并跑 `test_provider_send_route_manifest_matches_all_tracked_call_sites`；该清单只用于覆盖审计，不授予发送许可。
