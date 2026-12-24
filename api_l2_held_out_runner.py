@@ -257,9 +257,13 @@ def resolve_runtime_api_route(role: str) -> dict:
     endpoint = generation_endpoint(route["base_url"], route["protocol"])
     try:
         parsed = urlsplit(endpoint)
+        hostname = parsed.hostname
         is_loopback = (
-            parsed.hostname is not None
-            and ipaddress.ip_address(parsed.hostname).is_loopback
+            hostname is not None
+            and (
+                hostname.casefold().rstrip(".") == "localhost"
+                or ipaddress.ip_address(hostname).is_loopback
+            )
         )
     except ValueError:
         is_loopback = False

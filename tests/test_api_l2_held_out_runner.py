@@ -1612,6 +1612,16 @@ class ApiL2HeldOutRunnerTests(unittest.TestCase):
 
         self.assertEqual(server.requests, [])
 
+    def test_runtime_route_accepts_localhost_as_loopback_without_http_flag(self):
+        environment = _route_environment("http://localhost:8765/v1")
+        with patch.dict(os.environ, environment):
+            route = resolve_runtime_api_route("FINAL_REVIEW_MODEL")
+
+        self.assertEqual(
+            route["record"]["endpoint"],
+            "http://localhost:8765/v1/responses",
+        )
+
     def test_reviewer_binds_route_and_request_and_recovers_without_resending(self):
         with _api_server() as server:
             with self._run_context(server), self._patch_runtime_key():
