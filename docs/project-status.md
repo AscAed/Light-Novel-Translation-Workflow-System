@@ -6,7 +6,7 @@
 
 - `已修复` 内容安全测试的环境变量不能单独开启 synthetic content、publication 或 loopback 许可；这些开关仍要求当前进程设置仓库测试 runner 标记。E2E 子进程及其 CLI 派生脚本现在通过专用测试 bootstrap 继承该标记，生产 CLI 的授权逻辑未放宽。
 - `已验证（本地）` `.venv\Scripts\python.exe scripts\_run_unittest_with_synthetic_mode.py tests.test_outbound_content_safety tests.test_translation_review -q`：97 项通过、1 项 Windows 能力跳过；`.venv\Scripts\python.exe scripts\run_unit_tests.py`：2,020 项运行、11 项跳过、0 失败；`.venv\Scripts\python.exe tests\run_tests.py`：8 项通过。请求只到本机 loopback mock。
-- `Git 边界` 以上修复已提交并推送，当前代码基线为 `ed4417f`；PR #72 的最新 run `51636278482` 已通过 Ubuntu/Windows CI。正式 GitHub reviewDecision 仍为空，当前 PAT 的批准和合并请求均被权限拒绝。
+- `Git 边界` 以上修复已提交并推送，当前代码基线为 `ed4417f`；PR #72 已于 `2026-12-24T18:18:49Z` 合并到 `main`，合并提交为 `b70d0af717e15fb0c6f3fda2a957844af0d48a91`。最新 run `51641186803` 已通过 Ubuntu/Windows CI。`reviewDecision` 仍为空，因为作者自批被 GitHub 拒绝，不影响该 PR 已合并的事实。
 - `未改变的限制` API L2 qualification、production issuer、bundle-bound reviewed full-book Knowledge、真实翻译和 AI/reader/EPUB 验收仍未完成，生产门禁继续 fail-closed。AI 复核和本地 mock 结果不能替代正式审批或真实质量验收。
 
 ## 2026-12-24 API synthetic calibration 更新

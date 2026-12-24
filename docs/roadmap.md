@@ -4,8 +4,8 @@
 
 ## 2026-12-25 当前路线图判断
 
-- `当前 checkout` 代码基线为 `ed4417f4642f1cce60692606ff7f822d87bbbc44`，文档提交前工作树干净并与 origin tracking ref 对齐。当前本地整仓单测为 2,020 项运行、11 项跳过、0 失败，loopback E2E 为 8 项通过；PR #72 的 CI run `51636278482` 在 Ubuntu/Windows Python 3.14 均成功。
-- `PR 状态` PR #72 为 ready/open，`mergeable=CLEAN`，GitHub `reviewDecision` 为空。当前 PAT 无法完成正式审批、Copilot review 请求或合并，返回 `403 Resource not accessible by personal access token`。AI adjudication 不替代正式 GitHub 审批、读者验收或发布验收。
+- `当前 checkout` 代码基线为 `ed4417f4642f1cce60692606ff7f822d87bbbc44`，文档提交前工作树干净并与 origin tracking ref 对齐。当前本地整仓单测为 2,020 项运行、11 项跳过、0 失败，loopback E2E 为 8 项通过；PR #72 的最新 CI run `51641186803` 在 Ubuntu/Windows Python 3.14 均成功。
+- `PR 状态` PR #72 已于 `2026-12-24T18:18:49Z` 合并到 `main`，合并提交为 `b70d0af717e15fb0c6f3fda2a957844af0d48a91`。作者自批被拒，GitHub `reviewDecision` 为空。AI adjudication 不替代正式读者验收或发布验收。
 - `当前阶段` local v2 S4 的受限续跑已有合成/loopback 验证；API-only 质量路线尚未通过 S3 route qualification。项目级下一门槛是 **S3 资格证据闭环**，不是扩大真实作品试点。
 
 - `S0` 本页状态同步前的代码基线为 HEAD `ae9cd9cb7392cb2cdd409b950842368d6ceca35a`，相对未 fetch 的本地 tracking ref ahead 8。route-manifest 修正及 calibration CLI preflight 均已提交；全量单测 2,016 项、11 skip、0 fail，loopback E2E 8 项通过，结果针对该代码基线。此后仅同步活动文档状态；此前 `d418ec7` 结果仍是独立历史快照。
