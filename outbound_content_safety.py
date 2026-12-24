@@ -14,6 +14,12 @@ from urllib.parse import urlsplit
 _TEST_CONTENT_ENV = "TRANSLATORAI_TEST_ALLOW_SYNTHETIC_CONTENT"
 _TEST_LOOPBACK_ENV = "TRANSLATORAI_TEST_ALLOW_SYNTHETIC_LOOPBACK"
 _OPERATION = re.compile(r"[a-z][a-z0-9_.-]{0,63}\Z")
+_GEMINI_DECISION_PROBE_INPUT = (
+    "TranslatorAI synthetic API probe. Statement: 2 + 2 = 4."
+)
+_GEMINI_EMBEDDING_PROBE_TEXT = (
+    "title: none | text: TranslatorAI synthetic embedding probe."
+)
 
 PROVIDER_SEND_ROUTE_MANIFEST = {
     "api_pool_probe.py": {
@@ -230,6 +236,114 @@ def check_httpx2_sync_request(request) -> None:
     )
 
 
+def _is_confirmed_gemini_probe_request(endpoint, body) -> bool:
+    if not isinstance(endpoint, str):
+        return False
+    parsed = urlsplit(endpoint)
+    if parsed.scheme != "https" and not _is_literal_loopback_endpoint(endpoint):
+        return False
+    try:
+        payload = json.loads(body)
+    except (TypeError, ValueError):
+        return False
+
+    if parsed.path == "/v1beta/decisions":
+        return payload == {
+            "input": _GEMINI_DECISION_PROBE_INPUT,
+            "model": "gemini-decision-1",
+            "questions": {
+                "synthetic_noul": {
+                    "instructions": (
+                        "Evaluate only whether the fixed arithmetic "
+                        "statement is correct."
+                    ),
+                    "criteria": {
+                        "false_description": (
+                            "The arithmetic statement is incorrect."
+                        ),
+                        "true_description": (
+                            "The arithmetic statement is correct."
+                        ),
+                    },
+                    "type": "noul",
+                },
+                "synthetic_choice": {
+                    "criteria": {
+                        "correct": "The arithmetic statement is correct.",
+                        "incorrect": "The arithmetic statement is incorrect.",
+                    },
+                    "instructions": (
+                        "Choose the description that best matches the fixed "
+                        "arithmetic statement."
+                    ),
+                    "type": "choice",
+                },
+                "synthetic_score": {
+                    "criteria": [
+                        "The arithmetic statement is incorrect.",
+                        "The arithmetic statement is uncertain.",
+                        "The arithmetic statement is correct.",
+                    ],
+                    "instructions": (
+                        "Score only the correctness of the fixed arithmetic "
+                        "statement using the ordered criteria."
+                    ),
+                    "type": "score",
+                },
+            },
+        }
+
+    content = {
+        "parts": [{"text": _GEMINI_EMBEDDING_PROBE_TEXT}],
+        "role": "user",
+    }
+    if parsed.path == "/v1beta/models/gemini-embedding-2:countTokens":
+        return payload == {"contents": [content]}
+    if parsed.path != "/v1beta/models/gemini-embedding-2:batchEmbedContents":
+        return False
+    if not isinstance(payload, dict):
+        return False
+    requests = payload.get("requests")
+    if (
+        set(payload) != {"requests"}
+        or not isinstance(requests, list)
+        or len(requests) != 1
+        or not isinstance(requests[0], dict)
+    ):
+        return False
+    request = requests[0]
+    if set(request) not in (
+        {"content", "model"},
+        {"content", "model", "outputDimensionality"},
+    ):
+        return False
+    if (
+        request.get("content") != content
+        or request.get("model") != "models/gemini-embedding-2"
+    ):
+        return False
+    dimensions = request.get("outputDimensionality")
+    return (
+        dimensions is None
+        or (
+            isinstance(dimensions, int)
+            and not isinstance(dimensions, bool)
+            and 128 <= dimensions <= 3072
+        )
+    )
+
+
+def _check_httpx2_sync_request_with_confirmed_probe(request) -> None:
+    body = request.read()
+    if _is_confirmed_gemini_probe_request(str(request.url), body):
+        return
+    require_outbound_network_safety(
+        body,
+        endpoint=str(request.url),
+        operation="provider_http_request",
+    )
+
+
 async def check_httpx2_async_request(request) -> None:
     body = await request.aread()
     require_outbound_network_safety(
@@ -239,13 +353,22 @@ async def check_httpx2_async_request(request) -> None:
     )
 
 
-def guarded_httpx2_sync_client(*, timeout):
+def guarded_httpx2_sync_client(
+    *,
+    timeout,
+    allow_confirmed_synthetic_probe=False,
+):
     import httpx2
 
+    request_hook = (
+        _check_httpx2_sync_request_with_confirmed_probe
+        if allow_confirmed_synthetic_probe is True
+        else check_httpx2_sync_request
+    )
     return httpx2.Client(
         timeout=timeout,
         trust_env=True,
-        event_hooks={"request": [check_httpx2_sync_request]},
+        event_hooks={"request": [request_hook]},
     )
 
 

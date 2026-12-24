@@ -4,6 +4,7 @@ import asyncio
 import ast
 import builtins
 import hashlib
+import json
 import os
 import subprocess
 import sys
@@ -217,6 +218,128 @@ class OutboundContentSafetyTests(unittest.TestCase):
                 sent.append(True)
 
         self.assertEqual(sent, [])
+
+    def test_confirmed_gemini_probe_allowance_is_opt_in_and_exact(self):
+        decision_url = "https://generativelanguage.googleapis.com/v1beta/decisions"
+        decision_payload = {
+            "input": (
+                "TranslatorAI synthetic API probe. Statement: 2 + 2 = 4."
+            ),
+            "model": "gemini-decision-1",
+            "questions": {
+                "synthetic_noul": {
+                    "instructions": (
+                        "Evaluate only whether the fixed arithmetic "
+                        "statement is correct."
+                    ),
+                    "criteria": {
+                        "false_description": (
+                            "The arithmetic statement is incorrect."
+                        ),
+                        "true_description": (
+                            "The arithmetic statement is correct."
+                        ),
+                    },
+                    "type": "noul",
+                },
+                "synthetic_choice": {
+                    "criteria": {
+                        "correct": "The arithmetic statement is correct.",
+                        "incorrect": "The arithmetic statement is incorrect.",
+                    },
+                    "instructions": (
+                        "Choose the description that best matches the fixed "
+                        "arithmetic statement."
+                    ),
+                    "type": "choice",
+                },
+                "synthetic_score": {
+                    "criteria": [
+                        "The arithmetic statement is incorrect.",
+                        "The arithmetic statement is uncertain.",
+                        "The arithmetic statement is correct.",
+                    ],
+                    "instructions": (
+                        "Score only the correctness of the fixed arithmetic "
+                        "statement using the ordered criteria."
+                    ),
+                    "type": "score",
+                },
+            },
+        }
+        embedding_url = (
+            "https://generativelanguage.googleapis.com/v1beta/"
+            "models/gemini-embedding-2:batchEmbedContents"
+        )
+        embedding_payload = {
+            "requests": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "text": (
+                                    "title: none | text: "
+                                    "TranslatorAI synthetic embedding probe."
+                                )
+                            }
+                        ],
+                        "role": "user",
+                    },
+                    "model": "models/gemini-embedding-2",
+                    "outputDimensionality": 1024,
+                }
+            ]
+        }
+        transport_calls = []
+
+        def transport_handler(request):
+            transport_calls.append(request)
+            return httpx2.Response(200, json={"ok": True})
+
+        real_client = httpx2.Client
+
+        def client_with_mock_transport(**kwargs):
+            return real_client(
+                transport=httpx2.MockTransport(transport_handler),
+                **kwargs,
+            )
+
+        with patch.object(
+            httpx2,
+            "Client",
+            side_effect=client_with_mock_transport,
+        ):
+            confirmed_client = guarded_httpx2_sync_client(
+                timeout=1.0,
+                allow_confirmed_synthetic_probe=True,
+            )
+            default_client = guarded_httpx2_sync_client(timeout=1.0)
+
+        with confirmed_client:
+            confirmed_client.post(
+                decision_url,
+                content=json.dumps(decision_payload).encode("utf-8"),
+            )
+            confirmed_client.post(
+                embedding_url,
+                content=json.dumps(embedding_payload).encode("utf-8"),
+            )
+            modified_payload = dict(decision_payload)
+            modified_payload["input"] = "modified"
+            with self.assertRaises(ContentSafetyReviewRequired):
+                confirmed_client.post(
+                    decision_url,
+                    content=json.dumps(modified_payload).encode("utf-8"),
+                )
+
+        with default_client:
+            with self.assertRaises(ContentSafetyReviewRequired):
+                default_client.post(
+                    decision_url,
+                    content=json.dumps(decision_payload).encode("utf-8"),
+                )
+
+        self.assertEqual(len(transport_calls), 2)
 
     def test_synthetic_content_marker_does_not_authorize_external_send(self):
         payload = b'{"text":"synthetic-only"}'

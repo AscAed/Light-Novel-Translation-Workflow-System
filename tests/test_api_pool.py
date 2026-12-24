@@ -4764,6 +4764,7 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
             probe.assert_called_once_with(
                 "synthetic-decision-key",
                 model_id="gemini-decision-1",
+                confirmed_fixed_probe=True,
             )
             self.assertEqual(path.read_bytes(), original)
             self.assertNotIn("synthetic-decision-key", output.getvalue())
@@ -5134,6 +5135,7 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
                 "synthetic-embedding-key",
                 model_id="gemini-embedding-2",
                 output_dimensionality=768,
+                confirmed_fixed_probe=True,
             )
             self.assertEqual(path.read_bytes(), original)
             self.assertNotIn("synthetic-embedding-key", output.getvalue())
@@ -5209,7 +5211,10 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
                 "probe_args": (
                     "synthetic-decision-key",
                 ),
-                "probe_kwargs": {"model_id": "gemini-decision-1"},
+                "probe_kwargs": {
+                    "model_id": "gemini-decision-1",
+                    "confirmed_fixed_probe": True,
+                },
                 "secret": "synthetic-decision-key",
             },
             {
@@ -5256,6 +5261,7 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
                 "probe_kwargs": {
                     "model_id": "gemini-embedding-2",
                     "output_dimensionality": 768,
+                    "confirmed_fixed_probe": True,
                 },
                 "secret": "synthetic-embedding-key",
             },

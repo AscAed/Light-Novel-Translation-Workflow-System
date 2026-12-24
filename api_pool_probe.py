@@ -444,7 +444,7 @@ def test_chat_completion(
     )
 
 
-def _google_probe_client(api_key):
+def _google_probe_client(api_key, *, confirmed_fixed_probe=False):
     if not isinstance(api_key, str) or not api_key or any(
         ord(character) < 0x20 or ord(character) == 0x7F
         for character in api_key
@@ -463,6 +463,9 @@ def _google_probe_client(api_key):
                 retry_options=types.HttpRetryOptions(attempts=1),
                 httpx_client=guarded_httpx2_sync_client(
                     timeout=_TIMEOUT_SECONDS,
+                    allow_confirmed_synthetic_probe=(
+                        confirmed_fixed_probe is True
+                    ),
                 ),
             ),
         )
@@ -639,12 +642,20 @@ def _validate_gemini_decision_probe_answers(answers):
     return True
 
 
-def probe_gemini_decision(api_key, *, model_id="gemini-decision-1"):
+def probe_gemini_decision(
+    api_key,
+    *,
+    model_id="gemini-decision-1",
+    confirmed_fixed_probe=False,
+):
     """Check Noul, Choice, and Score with fixed synthetic input."""
     if model_id != "gemini-decision-1":
         raise ApiProbeError("invalid_model", "Gemini Decision 模型 ID 无效。")
 
-    client = _google_probe_client(api_key)
+    client = _google_probe_client(
+        api_key,
+        confirmed_fixed_probe=confirmed_fixed_probe,
+    )
     started = time.monotonic()
     try:
         try:
@@ -724,6 +735,7 @@ def probe_gemini_embedding(
     *,
     model_id="gemini-embedding-2",
     output_dimensionality=None,
+    confirmed_fixed_probe=False,
 ):
     """Check one Embedding 2 binding with fixed synthetic input."""
     if model_id != "gemini-embedding-2":
@@ -733,7 +745,10 @@ def probe_gemini_embedding(
     ):
         raise ApiProbeError("invalid_model", "Gemini Embedding 输出维度无效。")
 
-    client = _google_probe_client(api_key)
+    client = _google_probe_client(
+        api_key,
+        confirmed_fixed_probe=confirmed_fixed_probe,
+    )
     started = time.monotonic()
     try:
         from embedding_provider import (

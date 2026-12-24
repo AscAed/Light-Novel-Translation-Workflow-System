@@ -969,6 +969,7 @@ def _manage_saved_decision(path, settings):
             result = probe_gemini_decision(
                 binding["api_key"],
                 model_id=binding["model"],
+                confirmed_fixed_probe=True,
             )
         except ApiProbeError as exc:
             print(f"Gemini Decision 1 probe 未通过（{exc.category}）：{exc}")
@@ -1067,6 +1068,7 @@ def _manage_saved_embedding(path, settings):
                 binding["api_key"],
                 model_id=binding["model"],
                 output_dimensionality=binding.get("output_dimensionality"),
+                confirmed_fixed_probe=True,
             )
         except ApiProbeError as exc:
             print(f"Gemini Embedding 2 probe 未通过（{exc.category}）：{exc}")
