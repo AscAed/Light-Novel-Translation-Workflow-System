@@ -11,9 +11,10 @@
 
 ## 2026-12-24 当前 checkout 与提交后状态
 
-- `已验证（Git 基线）` 代码变更提交为 `ae9cd9cb7392cb2cdd409b950842368d6ceca35a`；当前 HEAD `a6c36b791d067dbf7dc5ad327e452510af585fba`，之后两笔提交只改文档。当前分支 `codex/translation-workflow-audit-20261117` 相对本地远端跟踪引用 ahead 10；未 fetch，ahead 只相对本地 tracking ref 成立。全量测试已在当前 HEAD 重跑，见[开发验证](development.md#2026-12-24-a6c36b7-当前-head-完整回归)。
+- `已验证（代码基线）` 最近验证的代码提交为 `a95de8dafc05de11da93564e085e7322480e09f6`；其后为文档状态同步。该代码基线全量单测 2,017 项、11 skip、0 fail；GitHub Actions run `51605336681` 的 Ubuntu/Windows Python 3.14 单测与 loopback E2E 均通过。当前依赖和跨平台 bundle path 修复及 CI 证据见[开发验证](development.md#2026-12-24-a95de8d-最终路径修复与双平台-ci)。
 - `路线图位置` local v2 S4 有合成与 loopback 验证；S2 permit 核心和 S3 API L2 工具链已有实现，但 S3 route qualification 未完成。项目整体仍停在 S3 资格门槛之前，S5 真实内容试点及 S6 质量交付验收尚未开始。
-- `当前代码复验` 在 route manifest 修正与 calibration CLI preflight 改动后，全量单测 2,016 项、11 项跳过、0 失败；loopback E2E 8 项通过。完整证据见[开发与验证](development.md#2026-12-24-calibration-拒绝恢复离线续核)。这些仍是本机 synthetic/loopback 测试，不证明真实 API route 或资格。
+- `此前代码复验（ae9cd9c 基线）` route manifest 修正与 calibration CLI preflight 改动后，全量单测 2,016 项、11 项跳过、0 失败；loopback E2E 8 项通过。完整证据见[开发与验证](development.md#2026-12-24-calibration-拒绝恢复离线续核)。这些仍是本机 synthetic/loopback 测试，不证明真实 API route 或资格。
+- `PR 状态` PR #72 为 draft/open；最近验证代码的 CI run `51605336681` 全绿，之后仅同步文档。GitHub 尚无正式 review decision。需独立审查者完成规格要求的正式审批，AI 评审结论不能代替该审批；当前不合并。
 - `依赖/安全审计限制` 当前 venv `pip check` 通过；本轮经代理运行 `pip-audit` 因下载临时工具依赖 `urllib3==2.8.1` 超时而未完成，不能标为无漏洞。`requirements.txt` 无锁文件；当前直接依赖的安装 metadata 有许可证字段缺失，完整许可证与传递依赖审查未完成。详见[开发验证记录](development.md#2026-12-24-提交与文档基线复核)。
 - `qualification config` credential-free builder 已在 ignored scratch 创建并冻结 schema v3 route/profile snapshot，strict dry-run 通过；本机 proxy TCP/TLS 对两条 configured origins 成功。profile schema v14、JYQF approximate tokenizer、JOJO unknown tokenizer 及实际 API behavior/quality 未验证；digest 与完整限制见[API L2 样本计划](evaluation/api-l2-qualification-sample-plan-v1.md#verification-and-remaining-gates)。这不是 qualification receipt 或新批次发送批准。
 - `API L2` v4 calibration 已完成 generation、whole-packet audit 和 blind key；4 个 reviewer case 中 3 个 sidecar 通过严格校验，1 个 response 被拒且未保存。具体不匹配字段未知。9 个 run2 intents 均已消耗且不得重放；没有完整 reviewer aggregate、qualification score 或 route receipt。

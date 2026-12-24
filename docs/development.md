@@ -1,5 +1,15 @@
 # 开发与验证
 
+## 2026-12-24 `a95de8d` 最终路径修复与双平台 CI
+
+- `代码基线` `a95de8dafc05de11da93564e085e7322480e09f6`，分支 `codex/translation-workflow-audit-20261117`；该代码提交推送后与 origin tracking ref 对齐，后续提交仅更新文档。
+- `修复` PR #72 的首轮 CI 确认 `tokenizers 1.0.0` 与项目调用的 0.x truncation API 不兼容，并发现 local bundle 在 Linux 将 Windows `human_root` 拼成混合分隔符。将依赖限定为 `tokenizers>=0.23.3,<1`，并按输入路径风格构造 `SOURCE_MAP.json` 路径。第一次修复在 Ubuntu 暴露 `PureWindowsPath.root` 将 `/tmp/...` 误判为 Windows 路径；移除该条件后，POSIX 根路径使用本机 `Path`，Windows 盘符或反斜杠路径继续使用 `PureWindowsPath`。
+- `本机验证` `.venv\Scripts\python.exe scripts\run_unit_tests.py`：2,017 项，11 skip，0 fail，236.558 秒；路径与 local bundle 定向测试 3 项通过；`pip check`、相关文件 `py_compile`、`git diff --check` 通过。`.venv\Scripts\python.exe tests\run_tests.py` 在 `b0859f4` 运行 8 项通过（262.620 秒）；最终 `a95de8d` 在 CI 两平台重新运行 E2E。
+- `CI` GitHub Actions run `51605336681` 绑定 `a95de8d`：Ubuntu Python 3.14 单测与 loopback E2E 通过（3m04s）；Windows Python 3.14 单测与 loopback E2E 通过（6m55s）。较早 run `51603215494` 的 Ubuntu 单测曾失败于 POSIX path assertion；已在 `a95de8d` 修复并由上述 run 验证。
+- `PR` #72 仍为 draft/open；CI 全绿，但 GitHub `reviewDecision` 为空。规格要求的独立正式人类审批仍未取得，因此未标记 ready、未合并。AI adjudication 不替代人类计划审批或 PR review。
+- `依赖审计限制` `pip-audit` 因代理下载临时依赖超时未完成；许可证审查也不完整。不能报告为无漏洞或完整合规审查。
+- `项目边界` 未访问凭据、未发送真实 Provider 请求、未运行本地 AI。API L2 qualification、production issuer、bundle-bound reviewed full-book Knowledge、真实翻译及 AI/reader/EPUB 验收仍未完成；生产门禁 fail-closed。既有 9 与 7 个已消费 intents 不恢复、不重放；任何新 API batch 仍需单独明确授权。
+
 ## 2026-12-24 `a6c36b7` 当前 HEAD 完整回归
 
 - `基线` 当前 HEAD `a6c36b791d067dbf7dc5ad327e452510af585fba`；代码无改动，最近两笔提交仅为文档状态与依赖审计记录。route inventory 和 calibration CLI preflight 的最近代码提交为 `ae9cd9cb7392cb2cdd409b950842368d6ceca35a`。
