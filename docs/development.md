@@ -12,7 +12,7 @@
 - `发现与影响` 独立 AI 复核确认，只设置 `TRANSLATORAI_TEST_ALLOW_SYNTHETIC_CONTENT=1` 就能让本地发布门禁返回通过摘要；该环境值不要求 runner 身份或 loopback 标记。真实 Provider 网络请求仍由独立网络门禁拒绝，但本地发布入口可被环境变量单独绕过。
 - `修复` `_test_content_enabled()` 与 `_test_loopback_enabled()` 现在都要求当前 Python 进程存在仓库 synthetic test runner 设置的 `builtins` 标记。环境变量可在 runner 模式中拒绝测试放行，但单独设置环境变量不能开启内容、发布或 loopback 许可。CLI 子进程测试通过测试 bootstrap 显式进入 runner 模式。
 - `回归` 新用例先在仅设置两个环境标记、清除进程内 runner 标记时失败，再在修复后通过；`tests.test_outbound_content_safety` 14 项通过，`tests.test_translation_review` 83 项运行、1 项 Windows 能力跳过、0 失败。E2E 子进程现在通过专用测试 bootstrap 设置进程内 runner 标记；全量单测、loopback E2E 与双平台 CI 结果见下一条当前 checkout 记录。
-- `当前 checkout 验证` 定向安全/翻译审核 runner 共 97 项通过、1 项 Windows 能力跳过；整仓 `.venv\Scripts\python.exe scripts\run_unit_tests.py` 为 2,018 项运行、11 项跳过、0 失败；`.venv\Scripts\python.exe tests\run_tests.py` 为 8 项 loopback E2E 通过。相关 Python `py_compile` 与 `git diff --check` 通过。代码基线 `c85bc74` 已由 GitHub Actions run `51625000186` 在 Ubuntu/Windows Python 3.14 验证，之后仅有文档同步。
+- `当前 checkout 验证` 定向安全/翻译审核 runner 共 97 项通过、1 项 Windows 能力跳过；整仓 `.venv\Scripts\python.exe scripts\run_unit_tests.py` 为 2,018 项运行、11 项跳过、0 失败；`.venv\Scripts\python.exe tests\run_tests.py` 为 8 项 loopback E2E 通过。相关 Python `py_compile` 与 `git diff --check` 通过。代码基线 `c85bc74` 已由 GitHub Actions run `51626625350` 在 Ubuntu/Windows Python 3.14 验证，之后仅有文档同步。
 - `当前 PR 收尾` PR #72 为 ready/open，`mergeable=CLEAN`，GitHub `reviewDecision` 为空。使用当前 PAT 提交正式批准、请求 Copilot review 和合并均返回 `403 Resource not accessible by personal access token`，因此未把 PR 记录为已审批或已合并。
 
 ## 2026-12-24 `a95de8d` 最终路径修复与双平台 CI
