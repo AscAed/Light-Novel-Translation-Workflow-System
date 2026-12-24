@@ -159,7 +159,7 @@
 ## 2026-11-17 RAWs_AI 输入边界最终续接
 
 - 决策已在实现和文档中统一：翻译系统默认只从项目 `RAWs_AI/` 读取 AI 清洗正文。章节映射的 `source_input_file`/`source_sha256` 是实际正文输入路径和原始字节哈希；`raw_file`/`source_version_id` 只标记 `SourceArchive/` 归档版本，用于 provenance、lineage 和登记摘要核对。项目运行时读取归档 manifest/catalog 元数据，但不打开归档章节正文；显式归档验证器可读取归档文件核对物理字节。人读版不进入默认翻译输入链路，AI 镜像失效时失败关闭。
-- 最新完整非 E2E 回归为 511 项运行、0 失败、4 项因 Windows 符号链接/FIFO 能力跳过。命令见[开发与验证](../history/2026-12-07-pre-refactor/development.md#2026-11-17-本轮收尾raws_ai-正文与归档职责)。目标本地 mock E2E 1 项通过；受影响 Python 文件 `py_compile`、`git diff --check` 及 README/8 份相关文档 169 个本地 Markdown 链接目标检查均通过。
+- 最新完整非 E2E 回归为 511 项运行、0 失败、4 项因 Windows 符号链接/FIFO 能力跳过。命令见[开发与验证](../history/2026-12-07-pre-refactor/development.md#2026-11-17-raws-ai-作为默认翻译输入)。目标本地 mock E2E 1 项通过；受影响 Python 文件 `py_compile`、`git diff --check` 及 README/8 份相关文档 169 个本地 Markdown 链接目标检查均通过。
 - 下一步：人工审阅当前 88 话 AI/人读清洗结果和 schema v2 映射计划；按当前 AI 来源版本生成并审核全书概要/术语表；明确批准当前计划摘要后创建审批回执；待所需本地 Provider 条件可用后再执行受控翻译。当前没有真实译文，也没有调用真实 Provider。
 - 工作区有大量既存未提交代码、测试、配置和文档改动，并有未跟踪的项目数据/实现文件；全部保留，未暂存、提交、回滚或清理。额度状态不可见，未声称达到额度阈值。
 

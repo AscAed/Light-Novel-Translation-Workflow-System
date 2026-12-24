@@ -707,6 +707,21 @@ async def execute_metadata_translation_generation(
                     "operator resolution is required before another request."
                 )
 
+            messages = [
+                {"role": "system", "content": generation_plan["system_text"]},
+                {"role": "user", "content": batch["user_text"]},
+            ]
+            from outbound_content_safety import require_outbound_content_safety
+
+            require_outbound_content_safety(
+                {
+                    "model": request_model,
+                    "messages": messages,
+                    "response_format": {"type": "json_object"},
+                    "max_tokens": max_output_tokens,
+                },
+                operation="metadata_translation_request",
+            )
             intent_record = {
                 "schema_version": 1,
                 "run_id": run_id,
@@ -739,10 +754,7 @@ async def execute_metadata_translation_generation(
             calls_made += 1
             response = await client.chat.completions.create(
                 model=request_model,
-                messages=[
-                {"role": "system", "content": generation_plan["system_text"]},
-                    {"role": "user", "content": batch["user_text"]},
-                ],
+                messages=messages,
                 response_format={"type": "json_object"},
                 max_tokens=max_output_tokens,
             )

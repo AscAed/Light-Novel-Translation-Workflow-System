@@ -1,7 +1,10 @@
 import hashlib
 import json
 import os
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -76,6 +79,348 @@ class KakuyomuWorkflowTests(unittest.TestCase):
                     str(workspace),
                     run_id,
                     {**plan, "plan_sha256": "b" * 64},
+                )
+
+    def test_local_run_resume_is_bound_to_its_selected_episode_scope(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            plan = {
+                "work_id": "synthetic-local",
+                "plan_sha256": "c" * 64,
+            }
+            first = _prepare_translation_run_directory(
+                temporary,
+                "3" * 32,
+                plan,
+                episode_ids=["episode-1", "episode-2"],
+            )
+            self.assertFalse(first[3])
+            scope_path = first[1] / "run_scope.json"
+            self.assertEqual(
+                json.loads(scope_path.read_text(encoding="utf-8")),
+                {
+                    "schema_version": 1,
+                    "work_id": "synthetic-local",
+                    "plan_sha256": "c" * 64,
+                    "episode_ids": ["episode-1", "episode-2"],
+                },
+            )
+            resumed = _prepare_translation_run_directory(
+                temporary,
+                "3" * 32,
+                plan,
+                episode_ids=["episode-1", "episode-2"],
+            )
+            self.assertEqual(resumed[:3], first[:3])
+            with self.assertRaisesRegex(ValueError, "episode scope"):
+                _prepare_translation_run_directory(
+                    temporary,
+                    "3" * 32,
+                    plan,
+                    episode_ids=["episode-3"],
+                )
+
+    def test_new_local_run_requires_resume_when_episode_scope_is_incomplete(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            plan = {
+                "work_id": "synthetic-local",
+                "plan_sha256": "d" * 64,
+            }
+            interrupted = _prepare_translation_run_directory(
+                temporary,
+                "4" * 32,
+                plan,
+                episode_ids=["episode-1", "episode-2"],
+            )
+
+            with self.assertRaisesRegex(
+                ValueError,
+                "resume it with its existing run ID",
+            ):
+                _prepare_translation_run_directory(
+                    temporary,
+                    None,
+                    plan,
+                    episode_ids=["episode-2", "episode-3"],
+                )
+
+            disjoint = _prepare_translation_run_directory(
+                temporary,
+                None,
+                plan,
+                episode_ids=["episode-3"],
+            )
+            self.assertNotEqual(disjoint[0], interrupted[0])
+
+    def test_explicit_new_run_id_cannot_bypass_incomplete_episode_scope(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            plan = {
+                "work_id": "synthetic-local",
+                "plan_sha256": "d" * 64,
+            }
+            interrupted = _prepare_translation_run_directory(
+                temporary,
+                "a" * 32,
+                plan,
+                episode_ids=["episode-1", "episode-2"],
+            )
+
+            with self.assertRaisesRegex(
+                ValueError,
+                "resume it with its existing run ID",
+            ):
+                _prepare_translation_run_directory(
+                    temporary,
+                    "b" * 32,
+                    plan,
+                    episode_ids=["episode-2"],
+                )
+
+            self.assertEqual(
+                sorted(
+                    path.name
+                    for path in (Path(temporary) / "Workflow" / "Runs").iterdir()
+                    if path.is_dir()
+                ),
+                [interrupted[0]],
+            )
+
+    def test_new_local_run_refuses_incomplete_scope_without_saved_episode_ids(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            run_id = "5" * 32
+            plan = {
+                "work_id": "synthetic-local",
+                "plan_sha256": "e" * 64,
+            }
+            _, run_path, _, _ = _prepare_translation_run_directory(
+                temporary,
+                run_id,
+                plan,
+                episode_ids=["episode-1"],
+            )
+            (run_path / "run_scope.json").unlink()
+
+            with self.assertRaisesRegex(
+                ValueError,
+                "no saved episode scope",
+            ):
+                _prepare_translation_run_directory(
+                    temporary,
+                    None,
+                    plan,
+                    episode_ids=["episode-1"],
+                )
+            self.assertEqual(
+                sorted(
+                    path.name
+                    for path in (workspace / "Workflow" / "Runs").iterdir()
+                    if path.is_dir()
+                ),
+                [run_id],
+            )
+
+    def test_concurrent_local_runs_cannot_reserve_the_same_episode(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            ready = workspace / "first-ready"
+            release = workspace / "release-first"
+            second_started = workspace / "second-started"
+            second_lock_attempted = workspace / "second-lock-attempted"
+            second_lock_acquired = workspace / "second-lock-acquired"
+            first_result = workspace / "first-result"
+            second_result = workspace / "second-result"
+            worker = """
+import sys
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from unittest.mock import patch
+import scripts.run_kakuyomu_workflow as workflow
+
+workspace, run_id, ready, release, started, attempted, acquired, result, pause = sys.argv[1:]
+plan = {"work_id": "synthetic-local", "plan_sha256": "e" * 64}
+original = workflow.write_new_json
+original_lock = workflow._lock_local_run_reservations
+
+def write_new_json(path, value):
+    original(path, value)
+    if pause == "1" and Path(path).name == "run_scope.json":
+        Path(ready).write_text("ready", encoding="utf-8")
+        while not Path(release).exists():
+            time.sleep(0.01)
+
+@contextmanager
+def observe_lock(runs_path):
+    if pause == "0":
+        Path(attempted).write_text("attempted", encoding="utf-8")
+    with original_lock(runs_path):
+        if pause == "0":
+            Path(acquired).write_text("acquired", encoding="utf-8")
+        yield
+
+Path(started).write_text("started", encoding="utf-8")
+try:
+    with (
+        patch.object(workflow, "write_new_json", side_effect=write_new_json),
+        patch.object(
+            workflow,
+            "_lock_local_run_reservations",
+            side_effect=observe_lock,
+        ),
+    ):
+        workflow._prepare_translation_run_directory(
+            workspace,
+            run_id,
+            plan,
+            episode_ids=["episode-1"],
+        )
+    Path(result).write_text("created", encoding="utf-8")
+except ValueError:
+    Path(result).write_text("rejected", encoding="utf-8")
+"""
+            common = [
+                sys.executable,
+                "-c",
+                worker,
+                temporary,
+            ]
+            first = subprocess.Popen(
+                common
+                + [
+                    "1" * 32,
+                    str(ready),
+                    str(release),
+                    str(workspace / "first-started"),
+                    str(workspace / "first-attempted"),
+                    str(workspace / "first-acquired"),
+                    str(first_result),
+                    "1",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            second = None
+            try:
+                deadline = time.monotonic() + 10
+                while not ready.exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(ready.exists(), "first process did not reserve scope")
+
+                second = subprocess.Popen(
+                    common
+                    + [
+                        "2" * 32,
+                        str(ready),
+                        str(release),
+                        str(second_started),
+                        str(second_lock_attempted),
+                        str(second_lock_acquired),
+                        str(second_result),
+                        "0",
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                deadline = time.monotonic() + 10
+                while (
+                    not second_started.exists()
+                    and time.monotonic() < deadline
+                ):
+                    time.sleep(0.01)
+                self.assertTrue(second_started.exists(), "second process did not start")
+                deadline = time.monotonic() + 10
+                while (
+                    not second_lock_attempted.exists()
+                    and not second_result.exists()
+                    and time.monotonic() < deadline
+                ):
+                    time.sleep(0.01)
+                self.assertTrue(
+                    second_lock_attempted.exists(),
+                    "second process did not attempt the reservation lock",
+                )
+                self.assertFalse(
+                    second_lock_acquired.exists(),
+                    "second process acquired the reservation lock while it was held",
+                )
+                self.assertFalse(
+                    second_result.exists(),
+                    "second process passed the reservation lock",
+                )
+            finally:
+                release.write_text("release", encoding="utf-8")
+                first_stdout, first_stderr = first.communicate(timeout=20)
+                if second is not None:
+                    second_stdout, second_stderr = second.communicate(timeout=20)
+                else:
+                    second_stdout, second_stderr = "", ""
+
+            self.assertEqual(
+                (first.returncode, first_result.read_text(encoding="utf-8")),
+                (0, "created"),
+                first_stdout + first_stderr,
+            )
+            self.assertEqual(
+                (second.returncode, second_result.read_text(encoding="utf-8")),
+                (0, "rejected"),
+                second_stdout + second_stderr,
+            )
+            run_directories = [
+                path.name
+                for path in (workspace / "Workflow" / "Runs").iterdir()
+                if path.is_dir()
+            ]
+            self.assertEqual(run_directories, ["1" * 32])
+
+    def test_new_local_run_refuses_malformed_incomplete_scope(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            run_id = "6" * 32
+            plan = {
+                "work_id": "synthetic-local",
+                "plan_sha256": "f" * 64,
+            }
+            _, run_path, _, _ = _prepare_translation_run_directory(
+                temporary,
+                run_id,
+                plan,
+                episode_ids=["episode-1"],
+            )
+            (run_path / "run_scope.json").write_text("[]", encoding="utf-8")
+
+            with self.assertRaisesRegex(ValueError, "invalid episode scope"):
+                _prepare_translation_run_directory(
+                    temporary,
+                    None,
+                    plan,
+                    episode_ids=["episode-1"],
+                )
+
+    def test_new_local_run_refuses_run_state_directory_id_mismatch(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            run_id = "7" * 32
+            plan = {
+                "work_id": "synthetic-local",
+                "plan_sha256": "a" * 64,
+            }
+            _, run_path, _, _ = _prepare_translation_run_directory(
+                temporary,
+                run_id,
+                plan,
+                episode_ids=["episode-1"],
+            )
+            state_path = run_path / "run_state.json"
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            state["run_id"] = "8" * 32
+            state_path.write_text(json.dumps(state), encoding="utf-8")
+
+            with self.assertRaisesRegex(ValueError, "does not match its directory"):
+                _prepare_translation_run_directory(
+                    temporary,
+                    None,
+                    plan,
+                    episode_ids=["episode-2"],
                 )
 
     def test_completed_manifest_retry_recovers_review_pending_state(self):

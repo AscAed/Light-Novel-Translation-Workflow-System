@@ -1,6 +1,6 @@
 # 翻译流程与 Agent 职责
 
-> 目标仍是翻译前核对 AI 大合集并建立经审核的全书与局部知识，逐话独立终审后才发布。2026-11-20 起提供显式单话 AI 工作流 CLI：绑定策略/候选摘要，执行双次终审、有限定向返工、复审和通过后发布；失败及人工暂停均不发布。该闭环只经合成验证，语义质量/客观收益阈值、真实 Provider 与试点验收仍未完成。目标契约见[全书到单话翻译目标方案](end-to-end-workflow-target.md)。
+> 目标是翻译前核对 AI 大合集并建立经审核的全书与局部知识，按已批准的 API-only AI reviewer gate 完成逐话终审后才发布。2026-11-20 起提供显式单话 AI 工作流 CLI：绑定策略/候选摘要，执行双次终审、有限定向返工、复审和通过后发布；失败及人工暂停均不发布。该闭环只经合成验证，API reviewer qualification、真实 Provider 与试点验收仍未完成。目标契约见[全书到单话翻译目标方案](end-to-end-workflow-target.md)。
 
 > `计划` “信、达、雅”各自的翻译和审核职责、逐级通过、返工及正式发布的依赖和验收见[知识库与翻译闭环实施计划](end-to-end-workflow-target.md#知识库与翻译闭环实施计划)。当前初译、校对和润色的顺序不等于上述逐级语义门禁已实现。
 
@@ -23,11 +23,13 @@
 | 3 | 文风润色 | 对校对译文进行中文风格调整 | `source_text`、`translation_text`、`book_knowledge` | `prompts/polisher_skill.md`；`STYLE_MODEL`；正式项目路径对响应契约/段落数据错误失败关闭，兼容路径仍回退至校对结果 |
 | 4 | 保存与学习 | 校验段落映射、文本非空及每段日文引号序列；提交前复读源文并在版本映射场景复核 manifest，再保存输出和 TM | 不调用 Provider | `pipeline.py::run_chapter`、`chapter_transaction.py`、`utils.py::require_aligned_paragraphs`；正式项目质量门禁异常发生在提交调用前，本章译文/TM 不写入；源文变化或格式门禁失败时也不写输出/TM。逐章恢复日志先记录预期结果，TM 更新采用候选状态并在原子写成功后切换进程内状态。重跑优先验证并恢复待处理日志；源文、输出或 TM 基线冲突时停止且不覆盖。源文复读与提交之间仍无并发写锁 |
 
-`STRICT_REFLECTION_MODE` 默认关闭；启用时，反思重译使用 `REFLECTION_MODEL`，未配置时回退 `INITIAL_MODEL`；它还会接收 `translation_text`，所需类别为三类全集，正式项目路径在现有反思预算耗尽后仍报告 `severe` 时阻断。代码中的当前两次重试上限是既有实现细节，不是已确认的终审返工策略。正式项目门禁不自动打开反思重译，避免未显式配置时增加模型请求和外发数据类别。当前 API pool profile schema 为 v14：标注/初译最低 grant 均含 `source_text`、`translation_text`、`book_knowledge`，与其静态上下文中的 TM 原译对一致；v1–v13 读取时保留原 grants，不自动扩权，缺少 `translation_text` 时在读取 Key 前拒绝。其他职责按实际 payload 类别与当前 profile role 逐项校验。共享 Provider 时按已分配职责取类别授权并集；高暴露请求还需通过模型来源门禁。启用 Gemini 回退时，按实际阶段类别预检。`PROVIDER_DATA_POLICY` 仍默认拒绝未获准的远端数据。
+`STRICT_REFLECTION_MODE` 默认关闭；启用时，反思重译使用 `REFLECTION_MODEL`，未配置时回退 `INITIAL_MODEL`；它还会接收 `translation_text`，所需类别为三类全集，正式项目路径在现有反思预算耗尽后仍报告 `severe` 时阻断。代码中的当前两次重试上限是既有实现细节，不是已确认的终审返工策略。正式项目门禁不自动打开反思重译，避免未显式配置时增加模型请求和外发数据类别。当前 API pool profile schema 为 v15，v14 引入的标注/初译最低 grant 均含 `source_text`、`translation_text`、`book_knowledge`；v1–v13 读取时保留原 grants，不自动扩权，缺少 `translation_text` 时在读取 Key 前拒绝。其他职责按实际 payload 类别与当前 profile role 逐项校验。共享 Provider 时按已分配职责取类别授权并集；高暴露请求还需通过模型来源门禁。启用 Gemini 回退时，按实际阶段类别预检。`PROVIDER_DATA_POLICY` 仍默认拒绝未获准的远端数据。
 
 当前流程不是多 Agent 服务集群；各阶段在同一 Python 进程中顺序调用模型接口。
 
 ## AI 终审与发布
+
+本节描述现存 AI review/rework 实现的内部契约。当前公开 `review_translation_candidate` 入口在读取 run/candidate 前检查 API L2 reviewer qualification；无 route-bound qualification 时 fail-closed 拒绝，不能进入实际 reviewer 调用和发布。用户已批准 API-only gate 方向与现有 API Pool grants 的授权范围；permit core 和 prerequisite-checking production issuer 已实现，但真实 route qualification 尚未完成，且生产翻译 workflow 尚未调用 issuer 或把 permit 贯通到 review/publish。synthetic test runner 的临时许可只供合成回归。
 
 `scripts/review_translation_candidate.py` 对显式指定 run/话目/策略文件执行一次终审。初审绑定已验证 `Drafts/` 草稿；续审必须使用 run 内 `ReviewCandidates/<episode_id>/` 候选。终审器把完整原文、候选和本地 review-policy code 定义发送给 `FINAL_REVIEW_MODEL`，每个请求最多 64,000 合并字符且拒绝截断；策略定义按 `book_knowledge` 授权类别管理，但不发送 glossary、summary、TM 或其他作品知识。模型输出仅接受严格 JSON，finding 只保留策略 code 与原文/译文段落索引。
 

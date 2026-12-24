@@ -1,6 +1,6 @@
 # 知识库治理
 
-> `部分实现` 全书知识候选生成与逐证据 AI 审核执行已接入统一 CLI，并使用当前 bundle、证据、预算和请求恢复门禁；目前只有合成验证，没有真实 Provider 审核结果。全局知识分层、独立审核者/语义质量验收、风险人工裁决及翻译中知识变更闭环仍为`计划`。2026-11-18 的 bundle 校验增量将 bundle 身份绑定到概要和翻译入口，但不代表真实书籍知识已生成或批准；跨系统契约见[全书到单话翻译目标方案](end-to-end-workflow-target.md#知识模型与审核)。
+> `部分实现` 全书知识候选生成与逐证据 AI 审核执行已接入统一 CLI，并使用 bundle、证据、预算和请求恢复门禁；代码契约有合成验证。作品级 reviewed 知识有截至 2026-12-02 的历史发布记录，当前是否仍匹配来源和 bundle 未在本轮核验；详见[项目现状](project-status.md)。全局知识分层、审核者身份与语义质量验收、风险人工裁决及翻译中知识变更闭环仍为`计划`。跨系统契约见[全书到单话翻译目标方案](end-to-end-workflow-target.md#知识模型与审核)。
 
 > `计划` 知识候选、已批准快照、来源变更和 TM 隔离的分步任务与验收见[知识库与翻译闭环实施计划](end-to-end-workflow-target.md#知识库与翻译闭环实施计划)。读取当前批准快照不要求每次重新人工审核；写入/更正先形成候选并审核的完整闭环尚未实现。
 
@@ -15,7 +15,7 @@
 | 故事概要 | `Knowledge/STORY_SUMMARY.md` | 按章节裁剪上下文 | 文件存在；来源和审核流程未定义 |
 | 翻译记忆 | `Knowledge/translation_memory.json` | 段落向量检索与 few-shot | 运行时自动写入候选并原子替换；默认只检索来源核验过的审核快照，未配置快照时不注入 TM 示例；`ALLOW_UNREVIEWED_TM=true` 仅显式兼容调用可用，正式项目会拒绝；新条目有可选文件哈希/段落映射，旧条目无回填 |
 | 自动提取草稿 | 全书草稿位于 `Knowledge/`；单话草稿按来源版本与 bundle key 放在 `Knowledge/ChapterDrafts/` | 候选来源核查；单话候选可经人工回执发布并按当前章节进入翻译上下文 | 草稿不构成批准；概要审核、可选术语审核、bundle/source 绑定和翻译前全章节预检已接入。语义质量与审核者身份仍未验证 |
-| 全书候选与证据审核 | `Knowledge/Candidates/<run-id>/` | `/knowledge-generate` 生成绑定 verified bundle 的候选；`/knowledge-review` 逐项审核 claim/glossary 证据 | 本地入口、请求 intent/checkpoint、并发锁和未知结果拒绝重发已实现；只有合成验证。审核报告不发布 reviewed 知识；候选完整性、reviewer 独立性、语义质量和真实 Provider 均未验证 |
+| 全书候选与证据审核 | `Knowledge/Candidates/<run-id>/` | `/knowledge-generate` 生成绑定 verified bundle 的候选；`/knowledge-review` 逐项审核 claim/glossary 证据 | 本地入口、请求 intent/checkpoint、并发锁和未知结果拒绝重发已实现；合成测试验证代码契约。审核报告不直接发布 reviewed 知识；候选完整性、reviewer 独立性和语义质量尚未验收 |
 
 ## 风险
 
@@ -119,7 +119,7 @@
 
 ## 审核回执与已批准术语表（局部实现）
 
-- 默认 `pipeline.py --project <项目>` 固定读取 `Knowledge/Glossary_reviewed.json`，并通过 `RAGEngine(require_reviewed_glossary=True)` 在构造 RAG 时验证批准集合、当前 AI map、全书覆盖、bundle identity 及来源新鲜度。正式 Kakuyomu run 将同次已验证 bundle 身份传给 RAG；缺失、旧式、损坏、覆盖不全或过期时停止，不静默回退到 `Glossary.json`。显式 JSON 配置仍由调用者指定术语表路径并保留兼容格式。当前试点尚无 reviewed glossary bundle，因此默认项目翻译暂不能启动。
+- 默认 `pipeline.py --project <项目>` 固定读取 `Knowledge/Glossary_reviewed.json`，并通过 `RAGEngine(require_reviewed_glossary=True)` 在构造 RAG 时验证批准集合、当前 AI map、全书覆盖、bundle identity 及来源新鲜度。正式 Kakuyomu run 将同次已验证 bundle 身份传给 RAG；缺失、旧式、损坏、覆盖不全或过期时停止，不静默回退到 `Glossary.json`。显式 JSON 配置仍由调用者指定术语表路径并保留兼容格式。试点当前 reviewed glossary 的存在与有效性本轮未核验；历史发布记录见[项目现状](project-status.md)。
 - `scripts/apply_knowledge_review.py` 从固定的 `Glossary_draft.json`、`KNOWLEDGE_PROVENANCE_draft.json` 和显式 `--review` 回执创建一个新的术语表 bundle；输出必须是新文件，不会覆盖既有文件。它也可生成绑定候选哈希的未完成回执模板；不调用 Provider，也不替 reviewer 作决定。
 - 回执 schema v1 绑定候选术语表和 provenance 的原始字节 SHA-256；每个候选词条必须且只能有一个 `approved`、`rejected` 或 `escalated` 决定、非空理由，并记录 reviewer 的 Provider/model/review ID 和 UTC 时间。这些身份字段是调用者提供的声明，不签名、不认证，也不能证明某个 AI 实际审阅过内容。
 - 发布前要求 provenance 的来源审计全部为 `verified`；重新核对 manifest 中 `normalized_source` 版本、相对路径、样本前缀哈希、段落数及术语实际出现位置。AI 路径中，输入 map 的 SHA-256 验证实际 AI 镜像原始字节；来源版本仍验证当前归档 lineage，规范化解码后的 AI 文本哈希单独匹配 provenance，不错误要求 AI 镜像原始字节等于 archive normalized 字节。输入 JSON 和每个源章节各限制为 16 MiB。审核结论只用于明确批准且有来源命中的术语；没有任何批准项时拒绝发布。输出保留决定、理由、证据位置和哈希，不复制原文正文。

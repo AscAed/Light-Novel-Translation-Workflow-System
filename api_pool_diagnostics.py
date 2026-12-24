@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 
 from api_pool_store import (
     CURRENT_PROFILE_VERSION,
+    _profile_digest,
     _requires_http_consent,
     _validate,
     default_profile_path,
@@ -220,7 +221,7 @@ def _validated_profile(profile):
     return None
 
 
-def load_api_profile_routes(path=None):
+def load_api_profile_routes(path=None, *, include_profile_digest=False):
     """Load validated, non-secret route metadata without opening credential storage."""
     try:
         profile_path = Path(path) if path is not None else default_profile_path()
@@ -234,7 +235,7 @@ def load_api_profile_routes(path=None):
     if validation_failure is not None:
         raise ValueError(validation_failure.code)
 
-    return {
+    routes = {
         slot: {
             "base_url": entry["base_url"],
             "model": entry["model"],
@@ -243,6 +244,11 @@ def load_api_profile_routes(path=None):
         }
         for slot, entry in profile["pool"].items()
     }
+    if include_profile_digest:
+        digest = _profile_digest(profile)
+        for route in routes.values():
+            route["profile_sha256"] = digest
+    return routes
 
 
 def load_api_profile_dedicated_model_routes(path=None):

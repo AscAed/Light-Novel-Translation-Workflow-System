@@ -2116,6 +2116,12 @@ def publish_reviewed_translation(
         episode=episode,
         input_verifier=_input_verifier,
     )
+    from outbound_content_safety import require_content_safety_for_publication
+
+    require_content_safety_for_publication(
+        candidate_bytes,
+        operation="translation_publication",
+    )
     _demote_published_run_if_needed(run_root, run)
     output_root = Path(run["translation_root"]).resolve(strict=True)
     output_target = resolve_relative_path(
@@ -2279,6 +2285,12 @@ def publish_reviewed_run(
     """Publish all available approved reviews while preserving partial progress."""
 
     run_root, run, run_bytes = _load_run(run_directory)
+    from outbound_content_safety import require_content_safety_for_publication
+
+    require_content_safety_for_publication(
+        run_bytes,
+        operation="translation_run_publication",
+    )
     reviews_root = resolve_relative_path(
         str(run_root),
         review_directory,

@@ -43,6 +43,7 @@ from api_pool_store import (
     load_decision_binding,
     load_embedding_binding,
     load_profile,
+    load_profile_credential,
     migrate_v1_profile,
     provider_model_identity,
     required_categories_for_role,
@@ -72,6 +73,7 @@ from pipeline import (
 )
 from credential_store import CredentialStoreError
 from embedding_provider import is_valid_gemini_embedding_dimensionality
+from outbound_content_safety import ContentSafetyReviewRequired
 
 
 ROLES = (
@@ -967,6 +969,7 @@ def _manage_saved_decision(path, settings):
             result = probe_gemini_decision(
                 binding["api_key"],
                 model_id=binding["model"],
+                confirmed_fixed_probe=True,
             )
         except ApiProbeError as exc:
             print(f"Gemini Decision 1 probe 未通过（{exc.category}）：{exc}")
@@ -1065,6 +1068,7 @@ def _manage_saved_embedding(path, settings):
                 binding["api_key"],
                 model_id=binding["model"],
                 output_dimensionality=binding.get("output_dimensionality"),
+                confirmed_fixed_probe=True,
             )
         except ApiProbeError as exc:
             print(f"Gemini Embedding 2 probe 未通过（{exc.category}）：{exc}")
@@ -1427,6 +1431,9 @@ def _test_api_connection(path, settings):
             protocol=entry.get("protocol", DEFAULT_GENERATION_PROTOCOL),
             allow_insecure_http=entry.get("allow_insecure_http") is True,
         )
+    except ContentSafetyReviewRequired:
+        print("安全门禁要求审核，未发送合成请求。")
+        return settings
     except ApiProbeError as exc:
         print(f"合成请求未通过（{exc.category}）：{exc}")
         return settings
@@ -4005,8 +4012,65 @@ def _main(argv=None):
         return 1
 
 
+def _probe_saved_slot(slot):
+    try:
+        path = default_profile_path()
+        route = load_api_profile_routes(path, include_profile_digest=True).get(slot)
+        if route is None or urlsplit(route["base_url"]).scheme != "https":
+            print("请选择已保存的 HTTPS API 标识。")
+            return 2
+        print(
+            f"API {slot}，目标 {_api_endpoint_label(route)}，"
+            f"模型 {route['model']}，协议 {route['protocol']}。"
+        )
+        print("发送一次程序内固定合成文本，可能产生用量。")
+        if _ask("确认探测，请输入 yes：").lower() != "yes":
+            print("探测已取消。")
+            return 0
+        key = load_profile_credential(
+            "pool", path=path, expected_profile_sha256=route["profile_sha256"], slot=slot
+        )
+        result = probe_generation(
+            route["base_url"],
+            key,
+            route["model"],
+            protocol=route["protocol"],
+            confirmed_fixed_probe=True,
+        )
+    except ApiProbeError as exc:
+        details = [exc.category]
+        if exc.status_code is not None:
+            details.append(f"HTTP={exc.status_code}")
+        if exc.response_stage is not None:
+            details.append(f"阶段={exc.response_stage}")
+        print(f"API 探测失败（{'，'.join(details)}）。")
+        return 1
+    except ContentSafetyReviewRequired:
+        print("安全门禁要求审核，未发送合成请求。")
+        return 1
+    except (ValueError, CredentialStoreError, OSError):
+        print("API 配置或凭据无法读取，未发送合成请求。")
+        return 1
+    except (EOFError, KeyboardInterrupt):
+        print("探测已中断。")
+        return 130
+
+    print(
+        "响应通过协议解析。"
+        f" 输入 token={result.prompt_tokens}，输出 token={result.completion_tokens}，"
+        f"耗时={result.latency_ms} ms，"
+        f"固定应答={'匹配' if result.synthetic_marker_matched else '不匹配'}。"
+    )
+    return 0 if result.synthetic_marker_matched else 1
+
+
 def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
+    if args[:1] == ["--probe-saved"]:
+        if len(args) != 2:
+            print("用法：python scripts/configure_api_pool.py --probe-saved <API 标识>")
+            return 2
+        return _probe_saved_slot(args[1])
     force_lines = args[:2] in (
         ["--interactive", "--line-mode"],
         ["--manage-capabilities", "--line-mode"],

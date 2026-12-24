@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import tempfile
@@ -28,6 +29,20 @@ class LocalSourceIngestionCLITests(unittest.TestCase):
             "schema_version": 1,
             "work_id": "synthetic-work",
             "episodes": episodes,
+        }
+        (self.source_root / "catalog.json").write_text(
+            json.dumps(catalog),
+            encoding="utf-8",
+        )
+
+    def _write_catalog_v2(self, episodes, chapters):
+        catalog = {
+            "schema_version": 2,
+            "source_type": "local",
+            "work_id": "synthetic-work",
+            "work_metadata": {"title": "Synthetic work"},
+            "episodes": episodes,
+            "chapters": chapters,
         }
         (self.source_root / "catalog.json").write_text(
             json.dumps(catalog),
@@ -166,6 +181,85 @@ class LocalSourceIngestionCLITests(unittest.TestCase):
             (self.output_root / raw_artifact["relative_path"]).read_bytes(),
             source_bytes,
         )
+
+    def test_cli_archives_v2_catalog_and_work_metadata_without_overwriting_input(self):
+        source = self.source_root / "episode.md"
+        source_bytes = b"synthetic local source"
+        source.write_bytes(source_bytes)
+        self._write_catalog_v2(
+            [
+                {
+                    "episode_id": "episode-1",
+                    "title": "Chapter One",
+                    "position": 1,
+                    "relative_path": "episode.md",
+                }
+            ],
+            [
+                {
+                    "group_id": "chapter-1",
+                    "chapter_id": "chapter-1",
+                    "title": None,
+                    "level": 1,
+                    "position_start": 1,
+                    "position_end": 1,
+                    "episode_ids": ["episode-1"],
+                }
+            ],
+        )
+        catalog_bytes = (self.source_root / "catalog.json").read_bytes()
+
+        result, stdout, stderr = self._run_cli()
+
+        self.assertEqual(result, 0)
+        self.assertEqual(stderr, "")
+        report = json.loads(stdout)
+        self.assertEqual(report["catalog_relative_path"], "catalog.json")
+        self.assertEqual(
+            report["catalog_sha256"],
+            hashlib.sha256(catalog_bytes).hexdigest(),
+        )
+        self.assertEqual(
+            (self.output_root / "catalog.json").read_bytes(),
+            catalog_bytes,
+        )
+        self.assertEqual((self.source_root / "catalog.json").read_bytes(), catalog_bytes)
+        self.assertEqual(source.read_bytes(), source_bytes)
+        manifest = load_manifest(self.output_root / "source_manifest.json")
+        work_artifact = next(
+            item for item in manifest["artifacts"] if item["kind"] == "work"
+        )
+        work_record = json.loads(
+            (self.output_root / work_artifact["relative_path"]).read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(work_record["metadata"], {"title": "Synthetic work"})
+
+    def test_cli_refuses_to_replace_different_archived_catalog(self):
+        source = self.source_root / "episode.md"
+        source.write_bytes(b"synthetic source")
+        self._write_catalog(
+            [
+                {
+                    "episode_id": "episode-1",
+                    "title": "Chapter One",
+                    "position": 1,
+                    "relative_path": "episode.md",
+                }
+            ]
+        )
+        archived_catalog = self.output_root / "catalog.json"
+        archived_catalog.write_bytes(b"preserve existing catalog")
+
+        result, stdout, stderr = self._run_cli()
+
+        self.assertEqual(result, 1)
+        self.assertEqual(stdout, "")
+        self.assertEqual(stderr, "ERROR: ValueError\n")
+        self.assertEqual(archived_catalog.read_bytes(), b"preserve existing catalog")
+        self.assertFalse((self.output_root / "source_manifest.json").exists())
+        self.assertFalse((self.output_root / "source_checkpoint.json").exists())
 
     def test_cli_rejects_catalog_paths_that_escape_the_source_root(self):
         outside = self.root / "outside.md"

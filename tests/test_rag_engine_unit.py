@@ -1010,28 +1010,34 @@ Chapter 2 specific guidelines.
                 "google.genai.types": types_module,
             },
         ):
-            with patch.dict(
-                os.environ,
-                {
-                    "GEMINI_API_KEY": "test-key",
-                    "API_TIMEOUT": "3.5",
-                    "TRANSLATORAI_GEMINI_DATA_TIER": "paid",
-                    "PROVIDER_DATA_POLICY": '{"gemini":["source_text"]}',
-                },
-                clear=True,
-            ):
-                engine = RAGEngine(
-                    self.tm_path, self.glossary_path, self.guidelines_path
-                )
-                result = engine._generate_embedding_sync("query")
+            with patch(
+                "outbound_content_safety.guarded_httpx2_sync_client",
+                return_value="guarded-http-client",
+            ) as guarded_http_client:
+                with patch.dict(
+                    os.environ,
+                    {
+                        "GEMINI_API_KEY": "test-key",
+                        "API_TIMEOUT": "3.5",
+                        "TRANSLATORAI_GEMINI_DATA_TIER": "paid",
+                        "PROVIDER_DATA_POLICY": '{"gemini":["source_text"]}',
+                    },
+                    clear=True,
+                ):
+                    engine = RAGEngine(
+                        self.tm_path, self.glossary_path, self.guidelines_path
+                    )
+                    result = engine._generate_embedding_sync("query")
 
         self.assertEqual(result, [0.5] * 768)
+        guarded_http_client.assert_called_once_with(timeout=3.5)
         self.assertEqual(
             http_options_args,
             {
                 "api_version": "v1beta",
                 "timeout": 3500,
                 "retry_options": SimpleNamespace(attempts=1),
+                "httpx_client": "guarded-http-client",
             },
         )
         genai_module.Client.assert_called_once_with(
@@ -1040,6 +1046,7 @@ Chapter 2 specific guidelines.
                 api_version="v1beta",
                 timeout=3500,
                 retry_options=SimpleNamespace(attempts=1),
+                httpx_client="guarded-http-client",
             ),
         )
         self.assertEqual(

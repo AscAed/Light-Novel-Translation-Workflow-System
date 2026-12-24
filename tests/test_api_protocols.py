@@ -601,6 +601,47 @@ def _protocol_server():
 
 
 class ApiProtocolClientTests(unittest.IsolatedAsyncioTestCase):
+    async def test_chat_protocol_can_be_enabled_for_qualification_calls(self):
+        with _protocol_server() as server:
+            server.responses["/v1/chat/completions"] = (
+                200,
+                {
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {"content": '{"status":"ok"}'},
+                        }
+                    ]
+                },
+            )
+            client = ApiProtocolClient(
+                base_url=f"http://127.0.0.1:{server.server_port}/v1",
+                api_key="synthetic-key",
+                protocol="openai-compatible-chat",
+                timeout=2,
+                max_retries=0,
+                allow_chat_protocol=True,
+                operation="api_l2_held_out_adjudication",
+            )
+            with patch.dict(
+                os.environ,
+                {
+                    "TRANSLATORAI_TEST_ALLOW_SYNTHETIC_LOOPBACK": "1",
+                    "NO_PROXY": "127.0.0.1,localhost",
+                    "no_proxy": "127.0.0.1,localhost",
+                },
+            ):
+                response = await client.chat.completions.create(
+                    model="synthetic-model",
+                    messages=[{"role": "user", "content": "synthetic"}],
+                )
+
+        self.assertEqual(
+            response.choices[0].message.content,
+            '{"status":"ok"}',
+        )
+        self.assertEqual(server.requests[0]["path"], "/v1/chat/completions")
+
     async def test_response_json_is_accumulated_across_network_chunks(self):
         payload = {
             "id": "response-chunked",
@@ -888,6 +929,91 @@ class ApiProtocolClientTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(ApiProtocolStatusError):
                     await client.chat.completions.create(**request)
             self.assertEqual(len(server.requests), 1)
+
+    async def test_retry_with_consumed_permit_is_denied_before_second_request(self):
+        import hashlib
+        import tempfile
+        from datetime import datetime, timedelta, timezone
+        from pathlib import Path
+
+        from api_outbound_permit import (
+            OutboundPermitBinding,
+            bind_api_outbound_permit,
+            bind_logical_api_call_intent,
+            issue_api_outbound_permit,
+        )
+        from outbound_content_safety import ContentSafetyReviewRequired
+
+        request = {
+            "model": "synthetic-model",
+            "messages": [{"role": "user", "content": "synthetic"}],
+        }
+        payload = build_generation_request(
+            "openai-responses",
+            model=request["model"],
+            messages=request["messages"],
+        )
+        body = json.dumps(
+            payload,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+
+        with _protocol_server() as server:
+            endpoint = f"http://127.0.0.1:{server.server_port}/v1/responses"
+            server.responses["/v1/responses"] = (
+                503,
+                {"error": "temporary synthetic failure"},
+            )
+            client = ApiProtocolClient(
+                base_url=f"http://127.0.0.1:{server.server_port}/v1",
+                api_key="synthetic-key",
+                protocol="openai-responses",
+                timeout=2,
+                max_retries=1,
+            )
+            binding = OutboundPermitBinding(
+                intent_id="run-001-protocol-retry",
+                run_id="run-001",
+                bundle_sha256="1" * 64,
+                approval_sha256="2" * 64,
+                policy_sha256="3" * 64,
+                profile_sha256="4" * 64,
+                provider_id="provider-test",
+                endpoint=endpoint,
+                protocol="openai-responses",
+                model="synthetic-model",
+                grant_categories=("source_text", "translation_text"),
+                operation="provider_protocol_request",
+                payload_sha256=hashlib.sha256(body).hexdigest(),
+                expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+            )
+            with tempfile.TemporaryDirectory() as temporary:
+                permit = issue_api_outbound_permit(
+                    binding,
+                    intent_ledger=Path(temporary),
+                )
+                with (
+                    patch.dict(
+                        os.environ,
+                        {
+                            "NO_PROXY": "127.0.0.1,localhost",
+                            "no_proxy": "127.0.0.1,localhost",
+                            "TRANSLATORAI_TEST_ALLOW_SYNTHETIC_LOOPBACK": "",
+                        },
+                    ),
+                    bind_api_outbound_permit(permit, binding),
+                    bind_logical_api_call_intent(binding.intent_id),
+                ):
+                    with self.assertRaises(ContentSafetyReviewRequired) as raised:
+                        await client.chat.completions.create(**request)
+
+            self.assertEqual(len(server.requests), 1)
+            self.assertEqual(
+                raised.exception.reason_code,
+                "api_outbound_intent_replay",
+            )
 
     async def test_streaming_and_unknown_options_fail_before_network_access(self):
         with _protocol_server() as server:

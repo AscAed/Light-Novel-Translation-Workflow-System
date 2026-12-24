@@ -160,6 +160,12 @@ async def _run_knowledge_request(
     allow_checkpointed_parent=False,
     checkpoint_only=False,
 ):
+    from outbound_content_safety import require_outbound_content_safety
+
+    require_outbound_content_safety(
+        request_payload,
+        operation="knowledge_extraction_request",
+    )
     if ledger is not None:
         return await ledger.execute(
             request_id,

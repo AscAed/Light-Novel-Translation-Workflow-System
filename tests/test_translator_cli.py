@@ -126,6 +126,23 @@ def _create_unknown_synthesis_attempt(candidate_dir, *, checkpointed=False):
 
 
 class TranslatorCliTests(unittest.TestCase):
+    def test_join_path_preserves_windows_and_native_posix_styles(self):
+        self.assertEqual(
+            translator_cli._join_path_preserving_style(
+                "D:\\HumanEdition",
+                "SOURCE_MAP.json",
+            ),
+            "D:\\HumanEdition\\SOURCE_MAP.json",
+        )
+        posix_root = "/tmp/human-edition"
+        self.assertEqual(
+            translator_cli._join_path_preserving_style(
+                posix_root,
+                "SOURCE_MAP.json",
+            ),
+            str(Path(posix_root) / "SOURCE_MAP.json"),
+        )
+
     def setUp(self):
         self.profile_directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.profile_directory.cleanup)
@@ -175,6 +192,13 @@ class TranslatorCliTests(unittest.TestCase):
         self.assertIn(("translation-plan", "预览翻译计划"), translator_cli.MENU_OPTIONS)
         self.assertIn(("translation-plan-save", "保存翻译计划"), translator_cli.MENU_OPTIONS)
         self.assertIn(
+            (
+                "local-bundle-translation-plan",
+                "从本地 verified bundle 创建翻译计划",
+            ),
+            translator_cli.MENU_OPTIONS,
+        )
+        self.assertIn(
             ("translation-review-template", "生成计划审核模板"),
             translator_cli.MENU_OPTIONS,
         )
@@ -208,6 +232,10 @@ class TranslatorCliTests(unittest.TestCase):
         )
         self.assertIn(
             ("translation-run", "执行已批准的翻译计划"),
+            translator_cli.MENU_OPTIONS,
+        )
+        self.assertIn(
+            ("local-bundle-translation-run", "执行已批准的本地 bundle 计划"),
             translator_cli.MENU_OPTIONS,
         )
         self.assertIn(
@@ -2874,6 +2902,76 @@ class TranslatorCliTests(unittest.TestCase):
             self.assertEqual(context["translation_plan"], str(plan_path))
             self.assertIn("不调用 Provider", output.getvalue())
             self.assertIn("输出目录可能自动创建", output.getvalue())
+
+    def test_local_bundle_translation_plan_uses_verified_bundle_inputs(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            plan_path = Path(temporary) / "plan.json"
+            context = {}
+            runner = Mock(return_value=Mock(returncode=0))
+            output = io.StringIO()
+            answers = iter(
+                (
+                    "D:\\archive",
+                    "catalog-v2.json",
+                    "source_checkpoint.json",
+                    "collections/bundle-set.json",
+                    "D:\\human-edition",
+                    "D:\\ai-edition",
+                    "D:\\translations",
+                    "source_manifest.json",
+                    "source_editions_manifest.json",
+                    str(plan_path),
+                    "yes",
+                )
+            )
+
+            translator_cli.dispatch(
+                "local-bundle-translation-plan",
+                process_runner=runner,
+                input_fn=lambda _: next(answers),
+                output=output,
+                project_context=context,
+            )
+
+            args, kwargs = runner.call_args
+            self.assertEqual(
+                args[0],
+                [
+                    translator_cli.sys.executable,
+                    str(
+                        translator_cli.REPO_ROOT
+                        / "scripts"
+                        / "prepare_local_bundle_translation_plan.py"
+                    ),
+                    "--source-root",
+                    "D:\\archive",
+                    "--catalog",
+                    "catalog-v2.json",
+                    "--checkpoint",
+                    "source_checkpoint.json",
+                    "--bundle-set",
+                    "collections/bundle-set.json",
+                    "--human-root",
+                    "D:\\human-edition",
+                    "--ai-root",
+                    "D:\\ai-edition",
+                    "--translation-root",
+                    "D:\\translations",
+                    "--manifest",
+                    "source_manifest.json",
+                    "--edition-manifest",
+                    "source_editions_manifest.json",
+                    "--output",
+                    str(plan_path),
+                ],
+            )
+            self.assertFalse(kwargs["shell"])
+            self.assertEqual(context["translation_plan"], str(plan_path))
+            self.assertEqual(
+                context["human_index"],
+                "D:\\human-edition\\SOURCE_MAP.json",
+            )
+            self.assertIn("不调用 Provider", output.getvalue())
 
     def test_translation_plan_save_rejects_existing_output_before_confirmation(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -5926,6 +6024,284 @@ class TranslatorCliTests(unittest.TestCase):
             current_review_sha256="b" * 64,
         )
 
+    def test_local_bundle_translation_execution_uses_saved_approved_plan(self):
+        plan = {
+            "status": "ready_for_review",
+            "plan_sha256": "c" * 64,
+            "episode_count": 1,
+            "source_text_included": False,
+            "network_requests": 0,
+            "provider_calls": 0,
+            "filesystem_writes": 0,
+            "episodes": [{"episode_id": "local-episode-1"}],
+        }
+        saved_plan = {
+            "source_root": "D:\\SourceArchive",
+            "catalog": "catalog.json",
+            "translation_root": "D:\\Translations",
+            "manifest": "source_manifest.json",
+            "source_edition": {
+                "manifest": "source_editions_manifest.json",
+            },
+            "verified_book_bundle": {
+                "human_root": "D:\\HumanEdition",
+                "ai_root": "D:\\RAWs_AI",
+            },
+            "episodes": [{"episode_id": "local-episode-1"}],
+        }
+        runner = Mock(
+            side_effect=(
+                Mock(returncode=0, stdout=json.dumps(plan), stderr=""),
+                Mock(returncode=0),
+            )
+        )
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as temporary:
+            plan_path = Path(temporary, "local-plan.json")
+            plan_path.write_text("{}", encoding="utf-8")
+            answer_values = iter(
+                (
+                    str(plan_path),
+                    "D:\\project.json",
+                    "D:\\approval.json",
+                    "D:\\review.json",
+                    "a" * 32,
+                    "local-episode-1",
+                    "yes",
+                )
+            )
+            with (
+                patch.object(
+                    translator_cli,
+                    "load_translation_plan",
+                    return_value=saved_plan,
+                ),
+                patch.object(
+                    translator_cli,
+                    "verify_plan_review_template",
+                    return_value=({}, "d" * 64),
+                ) as verify_review,
+                patch.object(
+                    translator_cli,
+                    "verify_approval_receipt",
+                    return_value={"approved_by": "local reviewer"},
+                ) as verify_receipt,
+                patch.object(
+                    translator_cli,
+                    "_process_runner_with_saved_profile",
+                    return_value=runner,
+                ),
+            ):
+                translator_cli.dispatch(
+                    "local-bundle-translation-run",
+                    process_runner=runner,
+                    input_fn=lambda _: next(answer_values),
+                    output=output,
+                    project_context={},
+                )
+
+        self.assertEqual(runner.call_count, 2)
+        plan_argv = runner.call_args_list[0].args[0]
+        execution_argv = runner.call_args_list[1].args[0]
+        self.assertIn("--local-bundle-plan", plan_argv)
+        self.assertIn(str(plan_path), plan_argv)
+        self.assertIn("--plan-only", plan_argv)
+        self.assertIn("--local-bundle-plan", execution_argv)
+        self.assertIn("--approval-receipt", execution_argv)
+        self.assertIn("--review", execution_argv)
+        self.assertIn("--human-index", execution_argv)
+        self.assertIn("--run-id", execution_argv)
+        self.assertIn("--episode-id", execution_argv)
+        self.assertIn("local-episode-1", execution_argv)
+        self.assertIn("D:\\HumanEdition\\SOURCE_MAP.json", execution_argv)
+        verify_review.assert_called_once()
+        verify_receipt.assert_called_once_with(
+            "D:\\approval.json",
+            plan,
+            current_review_sha256="d" * 64,
+        )
+        self.assertIn("bundle", output.getvalue())
+
+    def test_translation_execution_refuses_missing_saved_plan_without_fallback(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            plan_path = Path(temporary, "deleted-local-plan.json")
+            output = io.StringIO()
+            process_runner = Mock()
+            with (
+                patch.object(
+                    translator_cli,
+                    "_run_local_bundle_translation_execution",
+                ) as local_executor,
+                patch.object(
+                    translator_cli,
+                    "load_translation_plan",
+                ) as load_plan,
+            ):
+                translator_cli.dispatch(
+                    "translation-run",
+                    process_runner=process_runner,
+                    input_fn=lambda _: self.fail(
+                        "A missing saved plan must not enter the generic workflow."
+                    ),
+                    output=output,
+                    project_context={"translation_plan": str(plan_path)},
+                )
+
+        self.assertIn("当前会话中的翻译计划不存在", output.getvalue())
+        self.assertIn("未启动 Provider 翻译", output.getvalue())
+        process_runner.assert_not_called()
+        local_executor.assert_not_called()
+        load_plan.assert_not_called()
+
+    def test_local_bundle_translation_execution_rejects_stale_plan_before_provider(self):
+        plan = {
+            "status": "blocked",
+            "plan_sha256": "c" * 64,
+            "episode_count": 1,
+            "source_text_included": False,
+            "network_requests": 0,
+            "provider_calls": 0,
+            "filesystem_writes": 0,
+            "episodes": [{"episode_id": "local-episode-1"}],
+        }
+        saved_plan = {
+            "source_root": "D:\\SourceArchive",
+            "catalog": "catalog.json",
+            "translation_root": "D:\\Translations",
+            "manifest": "source_manifest.json",
+            "source_edition": {"manifest": "source_editions_manifest.json"},
+            "verified_book_bundle": {
+                "human_root": "D:\\HumanEdition",
+                "ai_root": "D:\\RAWs_AI",
+            },
+            "episodes": [{"episode_id": "local-episode-1"}],
+        }
+        runner = Mock(
+            return_value=Mock(
+                returncode=2,
+                stdout=json.dumps(plan),
+                stderr="",
+            )
+        )
+        answers = iter(
+            (
+                "D:\\project.json",
+                "D:\\approval.json",
+                "D:\\review.json",
+                "",
+                "all",
+            )
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            plan_path = Path(temporary, "local-plan.json")
+            plan_path.write_text("{}", encoding="utf-8")
+            with (
+                patch.object(
+                    translator_cli,
+                    "load_translation_plan",
+                    return_value=saved_plan,
+                ),
+                patch.object(
+                    translator_cli,
+                    "_process_runner_with_saved_profile",
+                ) as provider_runner,
+                patch.object(
+                    translator_cli,
+                    "verify_approval_receipt",
+                ) as verify_receipt,
+            ):
+                output = io.StringIO()
+                translator_cli.dispatch(
+                    "translation-run",
+                    process_runner=runner,
+                    input_fn=lambda _: next(answers),
+                    output=output,
+                    project_context={"translation_plan": str(plan_path)},
+                )
+
+        runner.assert_called_once()
+        provider_runner.assert_not_called()
+        verify_receipt.assert_not_called()
+        self.assertIn("local bundle 计划、review 或审批回执预检未通过", output.getvalue())
+
+    def test_local_bundle_translation_execution_cancel_skips_profile_and_provider(self):
+        plan = {
+            "status": "ready_for_review",
+            "plan_sha256": "c" * 64,
+            "episode_count": 1,
+            "source_text_included": False,
+            "network_requests": 0,
+            "provider_calls": 0,
+            "filesystem_writes": 0,
+            "episodes": [{"episode_id": "local-episode-1"}],
+        }
+        saved_plan = {
+            "source_root": "D:\\SourceArchive",
+            "catalog": "catalog.json",
+            "translation_root": "D:\\Translations",
+            "manifest": "source_manifest.json",
+            "source_edition": {"manifest": "source_editions_manifest.json"},
+            "verified_book_bundle": {
+                "human_root": "D:\\HumanEdition",
+                "ai_root": "D:\\RAWs_AI",
+            },
+            "episodes": [{"episode_id": "local-episode-1"}],
+        }
+        runner = Mock(
+            return_value=Mock(
+                returncode=0,
+                stdout=json.dumps(plan),
+                stderr="",
+            )
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            plan_path = Path(temporary, "local-plan.json")
+            plan_path.write_text("{}", encoding="utf-8")
+            answers = iter(
+                (
+                    str(plan_path),
+                    "D:\\project.json",
+                    "D:\\approval.json",
+                    "D:\\review.json",
+                    "",
+                    "local-episode-1",
+                    "no",
+                )
+            )
+            with (
+                patch.object(
+                    translator_cli,
+                    "load_translation_plan",
+                    return_value=saved_plan,
+                ),
+                patch.object(
+                    translator_cli,
+                    "verify_plan_review_template",
+                    return_value=({}, "d" * 64),
+                ),
+                patch.object(
+                    translator_cli,
+                    "verify_approval_receipt",
+                    return_value={"approved_by": "local reviewer"},
+                ),
+                patch.object(
+                    translator_cli,
+                    "_process_runner_with_saved_profile",
+                ) as load_profile,
+            ):
+                output = io.StringIO()
+                translator_cli.dispatch(
+                    "local-bundle-translation-run",
+                    process_runner=runner,
+                    input_fn=lambda _: next(answers),
+                    output=output,
+                    project_context={},
+                )
+
+        runner.assert_called_once()
+        load_profile.assert_not_called()
+        self.assertIn("已取消；Provider 未被调用", output.getvalue())
+
     def test_translation_execution_loads_profile_only_after_provider_confirmation(self):
         plan = {
             "status": "ready_for_review",
@@ -6196,6 +6572,21 @@ class TranslatorCliTests(unittest.TestCase):
                     )
                 self.assertEqual(result, 0)
                 action.assert_called_once()
+
+    def test_local_bundle_translation_run_dispatches_to_bundle_executor(self):
+        runner = Mock()
+        with patch.object(
+            translator_cli,
+            "_run_local_bundle_translation_execution",
+        ) as action:
+            translator_cli.dispatch(
+                "local-bundle-translation-run",
+                process_runner=runner,
+                input_fn=lambda _: "",
+                output=io.StringIO(),
+                project_context={},
+            )
+        action.assert_called_once()
 
     def test_ai_translation_review_uses_fixed_argv_and_reports_provider_scope(self):
         runner = Mock(return_value=Mock(returncode=0))

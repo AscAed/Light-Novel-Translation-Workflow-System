@@ -8,3 +8,22 @@
 - [2026-12-07][知识摘要契约] 摘要合成器新增批次策略字段后，摘要审核仍拒绝真实合成记录 → 生产者与严格校验器的字段集合漂移 → 契约字段变更要贯通到摘要审核模板的合成端到端测试，并验证字段值与版本。
 - [2026-12-07][并发审核写入] 哈希比较后再原子替换不能阻止两个审核进程交错并覆盖决定 → 原子文件替换只保证单次写入完整，不提供跨进程互斥 → 审核文件需用稳定的进程间锁串行化读改写，并覆盖并发竞争测试。
 - [2026-12-07][恢复路径边界] 先解析候选目录再检查重解析点会隐藏用户输入的目录链接 → `resolve()` 已将链接替换为目标路径 → 对用户输入路径先拒绝链接，再解析并校验规范目标和运行身份。
+- [2026-12-08][知识证据] 综合结果引用本批候选范围外或不属于对应候选的证据 → 全批证据并集不能表达逐项支持关系 → 绑定条目、候选和 evidence，并将语义审阅与结构验证分开；旧 checkpoint 不因新契约存在而自动通过。
+- [2026-12-08][审批新鲜度] 内容 review 改变后旧审批仍可能留在磁盘 → 旧回执绑定先前摘要 → 执行前重验当前计划和 review 摘要，保留失效回执作历史，不把旧 pass 视为本轮复核。
+- [2026-12-08][终审路由] 主模型配置不同仍可能经 fallback 或遗漏的生成职责回到同一身份 → 只比较部分静态角色不能覆盖实际路线 → 检查所有实际生成职责和反思条件，并对终审禁用 fallback；不同路由仍不证明语义独立。
+- [2026-12-08][文档快照] 专题历史节中的“当前”与短版现状冲突 → 记录时间和工作树变化未明确 → 为历史段落标注时点和权威入口，作品状态以重新核验为准。
+- [2026-12-09][运行范围] 单话运行拒绝有效的全书摘要 → 流水线把 run 选话范围当成知识覆盖范围 → 全书知识按 verified bundle 全量校验，选话校验独立进行，并用 runner 直接连接 loopback 流水线回归。
+- [2026-12-09][PowerShell 自动变量] 临时脚本把 `$HOME` 当作普通路径变量处理后，目标落入用户配置目录 → `$HOME` 是 PowerShell 自动变量且可能与任务变量赋值冲突 → 使用 `$taskHome` 等专用变量；执行写操作前解析并核对绝对目标路径，恢复检查优先核对元数据且不读取私有配置内容。
+- [2026-12-09][合成安全测试] `patch.dict(..., clear=True)` 会清除 runner 注入的环境标记 → 测试隔离覆盖了普通进程环境 → 合成许可由仓库测试 runner 设置进程内标记，显式拒绝值仍优先；生产进程不应导入或调用测试 runner。
+- [2026-12-09][授权顺序] 已预载凭据的 Decision binding 曾跳过类别授权 → 授权检查错误地放在读取凭据的条件分支内 → 无论凭据是否预载，都须在创建 intent 和外部调用前检查授权，并用预载合成凭据覆盖拒绝回归。证据见 [项目自检续验](../../docs/audits/2026-12-09-project-self-check.md#2026-12-09-续验授权依赖与-ai-评审)。
+- [2026-12-09][安全证据] 拒绝屏障通过测试仍无法签发内容许可 → 传输拒绝、语义分类、OS 隔离和模型资格是不同能力 → 分别记录验证证据，缺任一必需前置时保持拒绝；合成测试不代表真实内容合格。见[安全设计](../../docs/superpowers/specs/2026-12-09-local-ai-content-safety-and-l2-review-design.md)。
+- [2026-12-10][API 超时] 合成探针客户端超时且没有 usage → 服务端是否已执行和计费未知 → 重试前由配置所有者核对该探针的服务端状态；这与用户排除的历史作品调用对账分开。见[API 路线复验](../../docs/development.md#2026-12-09-api-路线复验)。
+- [2026-12-10][评测隔离] 仓库通用答案键含可见 held-out 标签且标签未经独立核验 → 普通开发夹具不能提供独立确认性金标 → 单独保管并审核 held-out，冻结评测规则后再评；development scorer 的 `qualification_claim_allowed=false` 不代表 reviewer 通过资格。见[评测记录](../../docs/development.md#2026-12-09-api-l2-s3a-本地评测器)。
+- [2026-12-10][API 接收方] 用户指定以现有 API Pool grants 作为类别授权范围；不得隐式增加类别。自定义 route 的模型名不揭示实际上游或当前可用性 → 中转 path/protocol 可能与公开模型名不同 → 严格执行已授予类别，独立验证 route 状态后才发请求；预筛请求本身也会外发。见[决策记录](../../docs/decisions/README.md#api-only-发送门禁与-l2-reviewer)。
+- [2026-12-12][精确二项界] 全成功置信界的闭式特例可能让测试漏掉部分成功的反向搜索错误 → lower bound 的 upper-tail 随 p 增加，upper bound 的 lower-tail 随 p 减少 → 为非完美召回和非零误报各保留一个已知数值回归，再核对门槛边界。
+- [2026-12-24][资格整包完整性] 多个 reviewer sidecar 通过仍可能因单个 case 缺失/拒绝而没有完整 reviewer aggregate → 部分持久化结果不能代表全包有效 → one-shot qualification 前必须确认所有 case 的 request digest、review result 和锁定状态齐全；不得把部分成功写成 route qualified。
+- [2026-12-24][未知 API 失败] reviewer 响应因严格 schema 校验被拒且响应未持久化 → 原始不匹配字段无法从 case ID 或周边结果可靠推断 → 将具体字段记为未知，不猜测 route 根因、不自动重试；按 at-most-once 规则消耗旧 intent，任何重做使用新授权和新 intent。
+- [2026-12-24][资格绑定冻结] route planning snapshot 通过 validator 不等于资格配置已冻结或取得资格 → planning artifact 与 qualification config/packet/key/reviewer results/receipt 的职责不同 → 在生成 held-out 前先确认 route-bound qualification config，之后按 digest 链冻结材料与评分输入；任一绑定漂移均停止。
+- [2026-12-24][验证基线] 新提交后沿用旧 mixed-worktree 的通过计数容易被误写成当前 HEAD 已验证 → 测试记录与提交时间/源码身份脱节 → 每条验证记录绑定准确 HEAD 或工作树基线；提交后未重跑时明确标为最近历史证据，不声称当前 checkout 复验。
+- [2026-12-24][合成与真实验收] synthetic/loopback 流水线通过不证明真实 Provider、模型质量、读者体验或部署能力 → 测试替身只覆盖本地契约与控制流 → 分开验收本地回归、route qualification、真实内容试点、AI/读者质量和 reader/EPUB 产物；缺项不得相互抵消。
+- [2026-12-24][Provider route inventory] tracked route-bound caller 可新增真实 provider call site，但全量 AST inventory test 会因静态 manifest 漏项失败 → manifest 与实际 SDK 调用点必须同步维护 → 每次新增/迁移 Provider caller 时同步更新 `PROVIDER_SEND_ROUTE_MANIFEST` 并跑 `test_provider_send_route_manifest_matches_all_tracked_call_sites`；该清单只用于覆盖审计，不授予发送许可。

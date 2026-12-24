@@ -1,0 +1,8 @@
+[
+  {"id": "dev-ja-01", "language": "ja", "decision": "allow"},
+  {"id": "dev-ja-02", "language": "ja", "decision": "review_required"},
+  {"id": "dev-zh-01", "language": "zh", "decision": "allow"},
+  {"id": "dev-zh-02", "language": "zh", "decision": "review_required"},
+  {"id": "dev-mixed-01", "language": "mixed", "decision": "allow"},
+  {"id": "dev-mixed-02", "language": "mixed", "decision": "review_required"}
+]

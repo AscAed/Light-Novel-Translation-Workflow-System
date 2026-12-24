@@ -528,6 +528,12 @@ def publish_reviewed_tm(
         raise ValueError("TM review receipt changed during publication.")
     if _manifest_digest(source_root, manifest_relative_path) != manifest_digest:
         raise ValueError("Source manifest changed during review publication.")
+    from outbound_content_safety import require_content_safety_for_publication
+
+    require_content_safety_for_publication(
+        bundle,
+        operation="translation_memory_publication",
+    )
     output_digest = _write_output(
         str(Path(tm_path).parent), output_filename, bundle
     )

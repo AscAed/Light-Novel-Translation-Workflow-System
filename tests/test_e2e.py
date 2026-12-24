@@ -15,17 +15,21 @@ from unittest.mock import patch
 
 from embedding_provider import embedding_identity_for_vector
 from book_bundles import (
+    export_book_bundles,
     load_verified_ai_book_bundle,
     source_input_map_from_verified_ai_book_bundle,
 )
+from local_bundle_translation_plan import build_local_bundle_translation_plan
 from knowledge_evidence_scope import (
     synthesis_contract_record,
     synthesis_evidence_contract_sha256,
 )
 from scripts.auto_extract_knowledge import _FULL_BOOK_SYNTHESIS_SYSTEM_PROMPT
 from scripts.ingest_local_sources import main as ingest_local_sources_main
+from scripts.run_kakuyomu_workflow import main as run_workflow_main
 from scripts.run_kakuyomu_workflow import run_workflow
 from source_ingestion import collect_source, materialize_episode_markdown
+from source_editions import prepare_source_editions
 from story_summary_review import (
     create_summary_review_template,
     publish_reviewed_summary,
@@ -33,6 +37,7 @@ from story_summary_review import (
 from translation_plan_approval import (
     create_approval_receipt,
     create_plan_review_template,
+    verify_approval_receipt,
     verify_plan_review_template,
     write_new_json,
 )
@@ -189,7 +194,15 @@ class E2ETestSuite(unittest.TestCase):
             env.update(extra_env)
 
         proc = subprocess.run(
-            [sys.executable, self.run_pipeline_script],
+            [
+                sys.executable,
+                os.path.join(
+                    self.project_root,
+                    "tests",
+                    "_run_script_with_synthetic_mode.py",
+                ),
+                self.run_pipeline_script,
+            ],
             env=env,
             capture_output=True,
             encoding="utf-8"
@@ -210,7 +223,15 @@ class E2ETestSuite(unittest.TestCase):
             env.update(extra_env)
 
         proc = subprocess.run(
-            [sys.executable, self.align_script],
+            [
+                sys.executable,
+                os.path.join(
+                    self.project_root,
+                    "tests",
+                    "_run_script_with_synthetic_mode.py",
+                ),
+                self.align_script,
+            ],
             env=env,
             capture_output=True,
             encoding="utf-8"
@@ -282,6 +303,507 @@ class E2ETestSuite(unittest.TestCase):
             tm_key="synthetic-episode-1",
         )
 
+    def test_local_v2_verified_bundle_plan_approval_flows_through_mock_translation(self):
+        source_input = Path(self.test_dir, "local-v2-input")
+        source_input.mkdir()
+        source_text = "local v2 bundle plan reaches the mock translator."
+        (source_input / "episode-0001.md").write_text(
+            source_text,
+            encoding="utf-8",
+        )
+        (source_input / "episode-0002.md").write_text(
+            "A second episode is excluded from the selected run.",
+            encoding="utf-8",
+        )
+        catalog = {
+            "schema_version": 2,
+            "source_type": "local",
+            "work_id": "synthetic-local-v2",
+            "work_metadata": {"title": "Synthetic local v2"},
+            "episodes": [
+                {
+                    "episode_id": "local-episode-1",
+                    "title": "Synthetic episode",
+                    "position": 1,
+                    "relative_path": "episode-0001.md",
+                },
+                {
+                    "episode_id": "local-episode-2",
+                    "title": "Excluded synthetic episode",
+                    "position": 2,
+                    "relative_path": "episode-0002.md",
+                },
+            ],
+            "chapters": [
+                {
+                    "group_id": "synthetic-chapter-1",
+                    "chapter_id": "synthetic-chapter-1",
+                    "title": "Synthetic chapter",
+                    "level": 1,
+                    "position_start": 1,
+                    "position_end": 2,
+                    "episode_ids": ["local-episode-1", "local-episode-2"],
+                }
+            ],
+        }
+        (source_input / "catalog-v2.json").write_text(
+            json.dumps(catalog, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        ingest_output = io.StringIO()
+        with redirect_stdout(ingest_output):
+            self.assertEqual(
+                ingest_local_sources_main(
+                    [
+                        "--source-root",
+                        str(source_input),
+                        "--catalog",
+                        "catalog-v2.json",
+                        "--output-root",
+                        self.raw_dir,
+                    ]
+                ),
+                0,
+            )
+        self.assertNotIn(source_text, ingest_output.getvalue())
+        materialize_episode_markdown(
+            self.raw_dir,
+            work_id="synthetic-local-v2",
+            episode_id="local-episode-1",
+        )
+        materialize_episode_markdown(
+            self.raw_dir,
+            work_id="synthetic-local-v2",
+            episode_id="local-episode-2",
+        )
+        human_root = Path(self.test_dir, "local-human")
+        ai_root = Path(self.test_dir, "RAWs_AI")
+        human_root.mkdir()
+        ai_root.mkdir()
+        prepare_source_editions(
+            source_root=self.raw_dir,
+            catalog_relative_path="catalog.json",
+            manifest_relative_path="source_manifest.json",
+            human_root=str(human_root),
+            ai_root=str(ai_root),
+        )
+        bundle_report = export_book_bundles(
+            source_root=self.raw_dir,
+            catalog_relative_path="catalog.json",
+            human_root=str(human_root),
+            ai_root=str(ai_root),
+            checkpoint_relative_path="source_checkpoint.json",
+        )
+        plan = build_local_bundle_translation_plan(
+            source_root=self.raw_dir,
+            catalog="catalog.json",
+            checkpoint="source_checkpoint.json",
+            bundle_set=bundle_report["bundle_set_relative_path"],
+            human_root=str(human_root),
+            ai_root=str(ai_root),
+            translation_root=self.output_dir,
+        )
+        self.assertEqual(plan["status"], "ready_for_review")
+
+        human_index = human_root / "SOURCE_MAP.json"
+        review = create_plan_review_template(plan, human_index)
+        for episode in review["episodes"]:
+            episode["mapping_decision"] = "pass"
+            episode["ai_edition_decision"] = "pass"
+            episode["human_edition_decision"] = "pass"
+        review_path = Path(self.test_dir, "local-plan-review.json")
+        write_new_json(review_path, review)
+        verified_review = verify_plan_review_template(
+            review_path,
+            plan,
+            human_index,
+        )
+        receipt_path = Path(self.test_dir, "local-plan-approval.json")
+        write_new_json(
+            receipt_path,
+            create_approval_receipt(
+                plan,
+                "synthetic loopback reviewer",
+                verified_review=verified_review,
+            ),
+        )
+        verify_approval_receipt(
+            receipt_path,
+            plan,
+            current_review_sha256=verified_review[1],
+        )
+        plan_path = Path(self.test_dir, "local-translation-plan.json")
+        write_new_json(plan_path, plan)
+        plan_preview_output = io.StringIO()
+        with redirect_stdout(plan_preview_output):
+            self.assertEqual(
+                run_workflow_main(
+                    [
+                        "--source-root",
+                        self.raw_dir,
+                        "--translation-root",
+                        self.output_dir,
+                        "--local-bundle-plan",
+                        str(plan_path),
+                        "--plan-only",
+                    ]
+                ),
+                0,
+            )
+        refreshed_plan = json.loads(plan_preview_output.getvalue())
+        self.assertEqual(refreshed_plan["plan_sha256"], plan["plan_sha256"])
+        self.assertEqual(refreshed_plan["network_requests"], 0)
+        self.assertEqual(refreshed_plan["provider_calls"], 0)
+
+        from pipeline import Config, TranslationPipeline
+
+        run_config_path = Path(self.test_dir, "local-pipeline-config.json")
+        config_overrides = dict(
+            WORKSPACE_DIR=self.test_dir,
+            TM_REVIEWED_PATH=None,
+            GLOSSARY_PATH=str(Path(self.knowledge_dir, "Glossary_reviewed.json")),
+            GUIDELINES_PATH=str(Path(self.knowledge_dir, "guidelines.txt")),
+            INFO_PATH=str(Path(self.knowledge_dir, "作品基本信息.json")),
+            TM_PATH=str(Path(self.knowledge_dir, "translation_memory.json")),
+            STORY_SUMMARY_PATH=str(
+                Path(self.knowledge_dir, "STORY_SUMMARY_reviewed.json")
+            ),
+            REQUIRE_REVIEWED_STORY_SUMMARY=True,
+            ALLOW_UNREVIEWED_TM=False,
+            PROVIDER_DATA_POLICY={},
+            GEMINI_FALLBACK_ENABLED=False,
+            STRICT_REFLECTION_MODE=False,
+            MIN_JITTER=0,
+            MAX_JITTER=0,
+        )
+        run_config_path.write_text(
+            json.dumps(config_overrides), encoding="utf-8"
+        )
+        workflow_output = io.StringIO()
+        with (
+            patch.multiple(Config, **config_overrides),
+            patch("scripts.run_kakuyomu_workflow.collect_source") as collect_source,
+            patch(
+                "rag_engine.RAGEngine._generate_document_embeddings_sync",
+                side_effect=_synthetic_document_embeddings,
+            ),
+            patch(
+                "scripts.run_kakuyomu_workflow.TranslationPipeline",
+                wraps=TranslationPipeline,
+            ) as pipeline_factory,
+            redirect_stdout(workflow_output),
+        ):
+            workflow_arguments = {
+                "source_root": self.raw_dir,
+                "translation_root": self.output_dir,
+                "config_file": str(run_config_path),
+                "local_bundle_plan_path": str(plan_path),
+                "approval_receipt": str(receipt_path),
+                "review_path": str(review_path),
+                "human_index_path": str(human_index),
+                "config_loader": lambda **_kwargs: None,
+                "run_id": "a" * 32,
+                "episode_ids": ["local-episode-1"],
+            }
+            blocked_report = run_workflow(**workflow_arguments)
+            self.assertEqual(
+                blocked_report["status"],
+                "full_book_knowledge_required",
+            )
+            pipeline_factory.assert_not_called()
+
+            verified_bundle = load_verified_ai_book_bundle(
+                source_root=self.raw_dir,
+                catalog_relative_path="catalog.json",
+                checkpoint_relative_path="source_checkpoint.json",
+                bundle_set_relative_path=bundle_report["bundle_set_relative_path"],
+                human_root=str(human_root),
+                ai_root=str(ai_root),
+            )
+            self._write_reviewed_knowledge_fixture(
+                plan["episodes"],
+                bundle_report,
+                source_input_map_from_verified_ai_book_bundle(
+                    verified_bundle, plan["episodes"]
+                ),
+            )
+            run_report = run_workflow(**workflow_arguments)
+            self.assertEqual(run_report["status"], "review_pending", run_report)
+            resumed_report = run_workflow(**workflow_arguments)
+            pipeline_factory.assert_called_once()
+
+        self.assertEqual(resumed_report["status"], "review_pending")
+        self.assertEqual(resumed_report["run_id"], "a" * 32)
+        self.assertEqual(run_report["work_id"], "synthetic-local-v2")
+        self.assertEqual(
+            run_report["translation_plan_sha256"],
+            plan["plan_sha256"],
+        )
+        collect_source.assert_not_called()
+        run_manifest = json.loads(
+            Path(run_report["run_manifest"]).read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            [
+                episode["episode_id"]
+                for episode in run_manifest["episodes"]
+            ],
+            ["local-episode-1"],
+        )
+        run_scope = json.loads(
+            (Path(run_report["run_manifest"]).parent / "run_scope.json")
+            .read_text(encoding="utf-8")
+        )
+        self.assertEqual(run_scope["episode_ids"], ["local-episode-1"])
+
+        planned = plan["episodes"][0]
+        excluded = plan["episodes"][1]
+        draft_root = Path(run_report["draft_root"])
+        draft = draft_root / planned["translation_file"]
+        self.assertIn("【润色】", draft.read_text(encoding="utf-8"))
+        self.assertFalse((draft_root / excluded["translation_file"]).exists())
+        self.assertEqual(list(Path(self.output_dir).iterdir()), [])
+        self.assertNotIn(source_text, workflow_output.getvalue())
+        tm = json.loads(
+            Path(
+                self.knowledge_dir,
+                "translation_memory.json",
+            ).read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            "\n\n".join(pair["raw"] for pair in tm["chapters"][planned["tm_key"]]),
+            source_text,
+        )
+        self.assertEqual(
+            tm["source_provenance"][planned["tm_key"]]["source_version_id"],
+            planned["source_version_id"],
+        )
+        self.assertEqual(set(tm["chapters"]), {planned["tm_key"]})
+
+        from translation_review import (
+            _REVIEW_CHECKS,
+            has_verified_translation_publication,
+            prepare_translation_review,
+            publish_reviewed_run,
+        )
+
+        run_root = Path(run_report["run_manifest"]).parent
+        episode_id = planned["episode_id"]
+        prepare_translation_review(str(run_root), episode_id)
+        publication_review_path = run_root / "Reviews" / f"{episode_id}.json"
+        publication_review = json.loads(
+            publication_review_path.read_text(encoding="utf-8")
+        )
+        publication_review.update(
+            reviewer_id="synthetic independent reviewer",
+            independence_confirmed=True,
+            reviewed_at_utc="2026-11-18T00:00:00Z",
+            decision="approved",
+            checks={check: "pass" for check in _REVIEW_CHECKS},
+            issues=[],
+        )
+        publication_review_path.write_text(
+            json.dumps(publication_review), encoding="utf-8"
+        )
+        publication = publish_reviewed_run(str(run_root))
+        self.assertEqual(publication["published_count"], 1, publication)
+        published = Path(self.output_dir, planned["translation_file"])
+        self.assertEqual(published.read_bytes(), draft.read_bytes())
+        self.assertFalse(Path(self.output_dir, excluded["translation_file"]).exists())
+
+        plan_preview_output = io.StringIO()
+        with redirect_stdout(plan_preview_output):
+            self.assertEqual(
+                run_workflow_main(
+                    [
+                        "--source-root",
+                        self.raw_dir,
+                        "--translation-root",
+                        self.output_dir,
+                        "--local-bundle-plan",
+                        str(plan_path),
+                        "--plan-only",
+                    ]
+                ),
+                2,
+            )
+        blocked_plan = json.loads(plan_preview_output.getvalue())
+        self.assertEqual(blocked_plan["status"], "blocked")
+        self.assertEqual(blocked_plan["plan_sha256"], plan["plan_sha256"])
+        self.assertEqual(
+            blocked_plan["issues"],
+            [{"episode_id": episode_id, "code": "translation_target_exists"}],
+        )
+        verify_approval_receipt(
+            receipt_path, blocked_plan, current_review_sha256=verified_review[1]
+        )
+
+        import translator_cli
+
+        def preflight_menu(selection, confirmation=None):
+            answers = [
+                str(plan_path), str(run_config_path), str(receipt_path),
+                str(review_path), "", selection,
+            ]
+            if confirmation is not None:
+                answers.append(confirmation)
+            response = iter(answers)
+            output = io.StringIO()
+            with patch.object(
+                translator_cli, "_process_runner_with_saved_profile"
+            ) as load_profile:
+                translator_cli.dispatch(
+                    "local-bundle-translation-run",
+                    process_runner=subprocess.run,
+                    input_fn=lambda _: next(response),
+                    output=output,
+                    project_context={},
+                )
+                load_profile.assert_not_called()
+            return output.getvalue()
+
+        self.assertIn("本地预检通过", preflight_menu(excluded["episode_id"], "no"))
+        self.assertIn("预检未通过", preflight_menu(episode_id))
+        published_bytes = published.read_bytes()
+        continuation = {
+            **workflow_arguments,
+            "run_id": "b" * 32,
+            "episode_ids": [excluded["episode_id"]],
+        }
+        with (
+            patch.multiple(Config, **config_overrides),
+            patch(
+                "rag_engine.RAGEngine._generate_document_embeddings_sync",
+                side_effect=_synthetic_document_embeddings,
+            ),
+            patch(
+                "scripts.run_kakuyomu_workflow.TranslationPipeline",
+                wraps=TranslationPipeline,
+            ) as continuation_pipeline,
+            redirect_stdout(io.StringIO()),
+        ):
+            with self.assertRaisesRegex(ValueError, "explicit unpublished"):
+                run_workflow(**{**continuation, "episode_ids": [episode_id]})
+            with self.assertRaisesRegex(ValueError, "episode scope"):
+                run_workflow(**{**continuation, "run_id": run_report["run_id"]})
+            published.write_bytes(published_bytes + b"\nchanged")
+            self.assertIn("预检未通过", preflight_menu(excluded["episode_id"]))
+            with self.assertRaisesRegex(ValueError, "translation is not verified"):
+                run_workflow(**continuation)
+            continuation_pipeline.assert_not_called()
+            self.assertFalse((run_root.parent / continuation["run_id"]).exists())
+            published.write_bytes(published_bytes)
+            publication_receipt = run_root / "Published" / f"{episode_id}.json"
+            publication_receipt_bytes = publication_receipt.read_bytes()
+            publication_receipt.write_text("{}", encoding="utf-8")
+            self.assertIn("预检未通过", preflight_menu(excluded["episode_id"]))
+            with self.assertRaisesRegex(ValueError, "translation is not verified"):
+                run_workflow(**continuation)
+            publication_receipt.write_bytes(publication_receipt_bytes)
+            pending_source = ai_root / excluded["source_input_file"]
+            pending_source_bytes = pending_source.read_bytes()
+            pending_source.write_bytes(pending_source_bytes + b"\nchanged")
+            self.assertIn("预检未通过", preflight_menu(excluded["episode_id"]))
+            with self.assertRaises(ValueError):
+                run_workflow(**continuation)
+            pending_source.write_bytes(pending_source_bytes)
+            receipt_bytes = receipt_path.read_bytes()
+            stale_receipt = json.loads(receipt_bytes)
+            stale_receipt["review_sha256"] = "0" * 64
+            receipt_path.write_text(json.dumps(stale_receipt), encoding="utf-8")
+            self.assertIn("预检未通过", preflight_menu(excluded["episode_id"]))
+            with self.assertRaisesRegex(ValueError, "current content review"):
+                run_workflow(**continuation)
+            continuation_pipeline.assert_not_called()
+            self.assertFalse((run_root.parent / continuation["run_id"]).exists())
+            receipt_path.write_bytes(receipt_bytes)
+
+        mock_origin = {
+            "model_origin_class": "overseas",
+            "model_producer": "Synthetic loopback fixture",
+            "model_origin_evidence": "tests/mock_server.py",
+            "model_origin_verified_at": "2026-12-09",
+        }
+        # The CLI and its runner inherit only the synthetic loopback routes.
+        cli_env = {
+            name: os.environ[name]
+            for name in ("SystemRoot", "WINDIR", "PATH", "TEMP", "TMP", "TMPDIR")
+            if name in os.environ
+        }
+        cli_env.update(
+            PYTHONUTF8="1",
+            MOCK_SERVER_PORT=self.mock_port,
+            GEMINI_API_KEY="mock-test-key",
+            PROVIDER_DATA_POLICY=os.environ["PROVIDER_DATA_POLICY"],
+            TRANSLATORAI_GEMINI_DATA_TIER="paid",
+            TRANSLATORAI_MODEL_ORIGINS=json.dumps(
+                {
+                    "sakura": {"sakura-14b": mock_origin},
+                    "deepseek": {
+                        "deepseek-v4-flash": mock_origin,
+                        "deepseek-v4-pro": mock_origin,
+                    },
+                    "gemini": {"gemini-embedding-2": mock_origin},
+                }
+            ),
+            TRANSLATORAI_TEST_ALLOW_SYNTHETIC_CONTENT="1",
+            TRANSLATORAI_TEST_ALLOW_SYNTHETIC_LOOPBACK="1",
+            TRANSLATORAI_DISABLE_REPOSITORY_DOTENV="1",
+            TRANSLATORAI_TEMP_API_SESSION="1",
+        )
+        cli_inputs = [
+            "/local-bundle-translation-run",
+            str(plan_path),
+            str(run_config_path),
+            str(receipt_path),
+            str(review_path),
+            continuation["run_id"],
+            excluded["episode_id"],
+            "yes",
+            "/quit",
+        ]
+        repo_root = Path(__file__).resolve().parents[1]
+        interactive = os.environ.get("TRANSLATORAI_LOCAL_V2_TTY_SMOKE") == "1"
+        if interactive:
+            self.assertTrue(sys.stdin.isatty() and sys.stdout.isatty())
+            print("\nEnter these synthetic smoke inputs at the CLI prompts:", flush=True)
+            print("\n".join(cli_inputs), flush=True)
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(repo_root / "tests" / "_run_script_with_synthetic_mode.py"),
+                str(repo_root / "run_translator.py"),
+                "--line-mode",
+            ],
+            cwd=repo_root,
+            env=cli_env,
+            input=None if interactive else "\n".join(cli_inputs) + "\n",
+            capture_output=not interactive,
+            encoding="utf-8",
+            timeout=120,
+        )
+        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+        if not interactive:
+            self.assertIn("本地预检通过：本次选择 1/2 话", result.stdout)
+            self.assertIn("翻译命令已完成", result.stdout, result.stderr)
+            self.assertIn('"status": "review_pending"', result.stdout)
+        continuation_run = run_root.parent / continuation["run_id"]
+        continuation_manifest = json.loads(
+            (continuation_run / "run.json").read_text(encoding="utf-8")
+        )
+        continuation_scope = json.loads(
+            (continuation_run / "run_scope.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            [episode["episode_id"] for episode in continuation_manifest["episodes"]],
+            continuation["episode_ids"],
+        )
+        self.assertEqual(continuation_scope["episode_ids"], continuation["episode_ids"])
+        continuation_drafts = continuation_run / continuation_manifest["draft_root"]
+        self.assertTrue((continuation_drafts / excluded["translation_file"]).is_file())
+        self.assertFalse((continuation_drafts / planned["translation_file"]).exists())
+        self.assertEqual(published.read_bytes(), published_bytes)
+
     def test_kakuyomu_page_archive_flows_through_versioned_mock_translation(self):
         adapter, opener, _ = make_kakuyomu_adapter()
         report = collect_source(
@@ -308,6 +830,392 @@ class E2ETestSuite(unittest.TestCase):
             normalized,
             source_text=KAKUYOMU_EXPECTED_TEXT,
             tm_key="synthetic-kakuyomu-episode",
+        )
+
+    def _write_reviewed_knowledge_fixture(
+        self, planned_episodes, bundle_report, verified_source_input_map
+    ):
+        source_files = []
+        source_texts = []
+        source_ids = []
+        for source_index, episode in enumerate(planned_episodes, start=1):
+            source_path = Path(
+                self.test_dir,
+                "RAWs_AI",
+                episode["source_input_file"],
+            )
+            source_text = source_path.read_text(encoding="utf-8")
+            source_texts.append(source_text)
+            source_lineage = verified_source_input_map[
+                episode["source_file"]
+            ]
+            paragraphs = [
+                paragraph
+                for paragraph in source_text.replace(
+                    "\r\n", "\n"
+                ).replace("\r", "\n").split("\n\n")
+                if paragraph.strip()
+            ]
+            source_ids.extend(
+                f"C{source_index:04d}P{paragraph_index:05d}"
+                for paragraph_index in range(1, len(paragraphs) + 1)
+            )
+            source_files.append(
+                {
+                    "filename": episode["source_file"],
+                    "source_sha256": hashlib.sha256(
+                        source_text.encode("utf-8")
+                    ).hexdigest(),
+                    "source_version_id": episode["source_version_id"],
+                    "source_input_file": episode["source_input_file"],
+                    "normalized_source_version_id": (
+                        source_lineage["normalized_source_version_id"]
+                    ),
+                    "raw_source_version_id": (
+                        source_lineage["raw_source_version_id"]
+                    ),
+                    "source_edition_sha256": (
+                        source_lineage["source_edition_sha256"]
+                    ),
+                    "raw_source_sha256": (
+                        source_lineage["raw_source_sha256"]
+                    ),
+                    "source_index": source_index,
+                    "chapter_position": episode["position"],
+                    "included_paragraph_count": len(paragraphs),
+                }
+            )
+        summary_chapters = [
+            source["filename"] for source in source_files
+        ]
+        input_characters = sum(map(len, source_texts))
+        self.write_file(
+            os.path.join(
+                self.knowledge_dir, "STORY_SUMMARY_draft.md"
+            ),
+            "# Synthetic Whole-Book Summary\n\nOne chapter fixture.",
+        )
+        self.write_file(
+            os.path.join(
+                self.knowledge_dir, "KNOWLEDGE_PROVENANCE_draft.json"
+            ),
+            {
+                "schema_version": 1,
+                "artifact_status": "complete",
+                "source_files": source_files,
+                "summary_source_chapters": summary_chapters,
+                "book_bundle": {
+                    field: bundle_report[field]
+                    for field in (
+                        "source_snapshot_id",
+                        "ai_bundle_id",
+                        "bundle_set_relative_path",
+                        "bundle_set_sha256",
+                        "ai_bundle_relative_path",
+                        "ai_bundle_sha256",
+                        "episode_count",
+                    )
+                },
+                "input_coverage": {
+                    "scope": "all_configured_chapters",
+                    "complete_for_configured_chapters": True,
+                    "configured_chapter_count": len(source_files),
+                    "included_chapter_count": len(source_files),
+                    "input_characters": input_characters,
+                    "input_character_limit": max(1, input_characters),
+                },
+                "token_budget": {
+                    "tokenizer_sha256": "a" * 64,
+                    "context_window_tokens": 4096,
+                    "max_output_tokens_per_request": 512,
+                    "safety_margin_tokens": 256,
+                    "message_overhead_tokens": 32,
+                    "max_input_tokens_per_request": 3328,
+                    "max_provider_calls": 10,
+                    "provider_call_count": 1,
+                    "total_estimated_input_tokens": 1,
+                    "extraction_provider_call_count": 1,
+                    "synthesis_provider_call_count": 0,
+                    "extraction_estimated_input_tokens": 1,
+                    "synthesis_estimated_input_tokens": 0,
+                    "synthesis_status": "not_required_single_batch",
+                    "provider_attempt_count": 1,
+                    "synthesis_rounds": [],
+                    "batches": [
+                        {
+                            "batch_id": "B0001",
+                            "source_ids": source_ids,
+                            "estimated_input_tokens": 1,
+                            "reported_prompt_tokens": None,
+                            "user_message_characters": 1,
+                            "user_message_sha256": "b" * 64,
+                            "response_sha256": "c" * 64,
+                        }
+                    ],
+                },
+                "batch_candidate_evidence": [
+                    {
+                        "candidate_id": "B0001-summary-0001",
+                        "evidence_ids": source_ids,
+                    }
+                ],
+                "synthesis_evidence_contract": synthesis_contract_record(
+                    status="not_required_single_batch",
+                    prompt_sha256=hashlib.sha256(
+                        _FULL_BOOK_SYNTHESIS_SYSTEM_PROMPT.encode("utf-8")
+                    ).hexdigest(),
+                    request_records=[],
+                    candidate_lineage=[
+                        {
+                            "candidate_id": "B0001-summary-0001",
+                            "input_candidate_ids": [],
+                            "source_candidate_ids": [
+                                "B0001-summary-0001"
+                            ],
+                            "evidence_ids": source_ids,
+                        }
+                    ],
+                ),
+            },
+            is_json=True,
+        )
+        summary_receipt = os.path.join(
+            self.knowledge_dir, "summary-review.json"
+        )
+        create_summary_review_template(
+            self.knowledge_dir, os.path.basename(summary_receipt)
+        )
+        summary_review = json.loads(
+            Path(summary_receipt).read_text(encoding="utf-8")
+        )
+        summary_review.update(
+            {
+                "schema_version": 2,
+                "synthesis_evidence_contract_sha256": (
+                    synthesis_evidence_contract_sha256(
+                        json.loads(
+                            Path(
+                                self.knowledge_dir,
+                                "KNOWLEDGE_PROVENANCE_draft.json",
+                            ).read_text(encoding="utf-8")
+                        )["synthesis_evidence_contract"]
+                    )
+                ),
+                "reviewer": {
+                    "provider_id": "synthetic-reviewer",
+                    "model_id": "fixture-v1",
+                    "review_id": "summary-review-001",
+                },
+                "reviewed_at_utc": "2026-11-16T00:00:00Z",
+                "decision": "approved",
+                "rationale": "Synthetic whole-book summary fixture.",
+            }
+        )
+        Path(summary_receipt).write_text(
+            json.dumps(summary_review, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        publish_reviewed_summary(
+            self.knowledge_dir,
+            self.raw_dir,
+            "source_editions_manifest.json",
+            os.path.basename(summary_receipt),
+            "STORY_SUMMARY_reviewed.json",
+            source_input_root=os.path.join(self.test_dir, "RAWs_AI"),
+        )
+        for episode, source_file, source_text in zip(
+            planned_episodes, source_files, source_texts, strict=True
+        ):
+            self._write_reviewed_episode_knowledge_fixture(
+                episode, source_file, source_text, bundle_report
+            )
+        self._write_reviewed_glossary_fixture(
+            source_files, input_characters, bundle_report
+        )
+
+    def _write_reviewed_episode_knowledge_fixture(
+        self, episode, local_source, source_text, bundle_report
+    ):
+        local_source_digest = episode["source_sha256"]
+        local_version_key = hashlib.sha256(
+            episode["source_version_id"].encode("utf-8")
+        ).hexdigest()[:16]
+        local_knowledge_dir = Path(
+            self.knowledge_dir,
+            "ChapterDrafts",
+            (
+                f"episode-{episode['position']:04d}-"
+                f"{episode['episode_id']}-{local_version_key}"
+            ),
+        )
+        local_knowledge_dir.mkdir(parents=True)
+        local_summary = "Synthetic approved chapter context."
+        self.write_file(
+            str(local_knowledge_dir / "STORY_SUMMARY_draft.md"),
+            local_summary,
+        )
+        self.write_file(
+            str(local_knowledge_dir / "KNOWLEDGE_PROVENANCE_draft.json"),
+            {
+                "schema_version": 1,
+                "artifact_status": "complete",
+                "source_files": [local_source],
+                "summary_source_chapters": [local_source["filename"]],
+                "book_bundle": {
+                    field: bundle_report[field]
+                    for field in (
+                        "source_snapshot_id",
+                        "ai_bundle_id",
+                        "bundle_set_relative_path",
+                        "bundle_set_sha256",
+                        "ai_bundle_relative_path",
+                        "ai_bundle_sha256",
+                        "episode_count",
+                    )
+                },
+                "input_coverage": {
+                    "scope": "selected_chapter",
+                    "complete_for_configured_chapters": False,
+                    "configured_chapter_count": 1,
+                    "included_chapter_count": 1,
+                    "input_characters": len(source_text),
+                    "input_character_limit": max(1, len(source_text)),
+                },
+                "chapter_local": {
+                    "episode_id": episode["episode_id"],
+                    "position": episode["position"],
+                    "source_file": episode["source_file"],
+                    "source_version_id": episode["source_version_id"],
+                    "source_input_file": episode["source_input_file"],
+                    "source_sha256": local_source_digest,
+                },
+            },
+            is_json=True,
+        )
+        local_receipt = local_knowledge_dir / "summary-review.json"
+        create_summary_review_template(
+            str(local_knowledge_dir),
+            local_receipt.name,
+        )
+        local_review = json.loads(
+            local_receipt.read_text(encoding="utf-8")
+        )
+        local_review.update(
+            {
+                "reviewer": {
+                    "provider_id": "synthetic-reviewer",
+                    "model_id": "fixture-v1",
+                    "review_id": f"chapter-summary-review-{episode['position']:03d}",
+                },
+                "reviewed_at_utc": "2026-11-18T00:00:00Z",
+                "decision": "approved",
+                "rationale": "Synthetic chapter summary fixture.",
+            }
+        )
+        local_receipt.write_text(
+            json.dumps(local_review, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        publish_reviewed_summary(
+            str(local_knowledge_dir),
+            self.raw_dir,
+            "source_editions_manifest.json",
+            local_receipt.name,
+            "STORY_SUMMARY_reviewed.json",
+            source_input_root=os.path.join(self.test_dir, "RAWs_AI"),
+        )
+
+    def _write_reviewed_glossary_fixture(
+        self, source_files, input_characters, bundle_report
+    ):
+        reviewed_terms = {"東京": "东京"}
+        canonical_terms = json.dumps(
+            reviewed_terms,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        source_files_bytes = json.dumps(
+            source_files,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        synthesis_contract = json.loads(
+            Path(
+                self.knowledge_dir,
+                "KNOWLEDGE_PROVENANCE_draft.json",
+            ).read_text(encoding="utf-8")
+        )["synthesis_evidence_contract"]
+        reviewed_glossary = {
+            "_knowledge_review_schema": 1,
+            "artifact_status": "complete",
+            "approval_status": "approved_terms_only",
+            "terms": reviewed_terms,
+            "review": {
+                "candidate_glossary_sha256": hashlib.sha256(
+                    canonical_terms
+                ).hexdigest(),
+                "candidate_provenance_sha256": hashlib.sha256(
+                    source_files_bytes
+                ).hexdigest(),
+                "synthesis_evidence_contract_sha256": (
+                    synthesis_evidence_contract_sha256(
+                        synthesis_contract
+                    )
+                ),
+                "review_receipt_sha256": hashlib.sha256(
+                    b"synthetic glossary review receipt"
+                ).hexdigest(),
+                "terms_sha256": hashlib.sha256(canonical_terms).hexdigest(),
+                "reviewer": {
+                    "provider_id": "synthetic-reviewer",
+                    "model_id": "fixture-v1",
+                    "review_id": "glossary-review-001",
+                },
+                "reviewed_at_utc": "2026-11-20T00:00:00Z",
+                "source_files": source_files,
+                "input_coverage": {
+                    "scope": "all_configured_chapters",
+                    "complete_for_configured_chapters": True,
+                    "configured_chapter_count": len(source_files),
+                    "included_chapter_count": len(source_files),
+                    "input_characters": input_characters,
+                    "input_character_limit": max(1, input_characters),
+                },
+                "book_bundle": {
+                    field: bundle_report[field]
+                    for field in (
+                        "source_snapshot_id",
+                        "ai_bundle_id",
+                        "bundle_set_relative_path",
+                        "bundle_set_sha256",
+                        "ai_bundle_relative_path",
+                        "ai_bundle_sha256",
+                        "episode_count",
+                    )
+                },
+                "decisions": [
+                    {
+                        "src": "東京",
+                        "decision": "approved",
+                        "rationale": "Synthetic glossary fixture.",
+                        "evidence": [
+                            {
+                                "chapter": source_files[0]["filename"],
+                                "paragraph_indices": [1],
+                            }
+                        ],
+                    }
+                ],
+            },
+        }
+        self.write_file(
+            os.path.join(
+                self.knowledge_dir, "Glossary_reviewed.json"
+            ),
+            reviewed_glossary,
+            is_json=True,
         )
 
     def test_kakuyomu_catalog_runs_archive_to_versioned_mock_translation(self):
@@ -523,372 +1431,10 @@ class E2ETestSuite(unittest.TestCase):
                     planned_episodes,
                 )
             )
-            source_files = []
-            source_texts = []
-            source_ids = []
-            for source_index, episode in enumerate(planned_episodes, start=1):
-                source_path = Path(
-                    self.test_dir,
-                    "RAWs_AI",
-                    episode["source_input_file"],
-                )
-                source_text = source_path.read_text(encoding="utf-8")
-                source_texts.append(source_text)
-                source_lineage = verified_source_input_map[
-                    episode["source_file"]
-                ]
-                paragraphs = [
-                    paragraph
-                    for paragraph in source_text.replace(
-                        "\r\n", "\n"
-                    ).replace("\r", "\n").split("\n\n")
-                    if paragraph.strip()
-                ]
-                source_ids.extend(
-                    f"C{source_index:04d}P{paragraph_index:05d}"
-                    for paragraph_index in range(1, len(paragraphs) + 1)
-                )
-                source_files.append(
-                    {
-                        "filename": episode["source_file"],
-                        "source_sha256": hashlib.sha256(
-                            source_text.encode("utf-8")
-                        ).hexdigest(),
-                        "source_version_id": episode["source_version_id"],
-                        "source_input_file": episode["source_input_file"],
-                        "normalized_source_version_id": (
-                            source_lineage["normalized_source_version_id"]
-                        ),
-                        "raw_source_version_id": (
-                            source_lineage["raw_source_version_id"]
-                        ),
-                        "source_edition_sha256": (
-                            source_lineage["source_edition_sha256"]
-                        ),
-                        "raw_source_sha256": (
-                            source_lineage["raw_source_sha256"]
-                        ),
-                        "source_index": source_index,
-                        "chapter_position": episode["position"],
-                        "included_paragraph_count": len(paragraphs),
-                    }
-                )
-            summary_chapters = [
-                source["filename"] for source in source_files
-            ]
-            input_characters = sum(map(len, source_texts))
-            self.write_file(
-                os.path.join(
-                    self.knowledge_dir, "STORY_SUMMARY_draft.md"
-                ),
-                "# Synthetic Whole-Book Summary\n\nOne chapter fixture.",
-            )
-            self.write_file(
-                os.path.join(
-                    self.knowledge_dir, "KNOWLEDGE_PROVENANCE_draft.json"
-                ),
-                {
-                    "schema_version": 1,
-                    "artifact_status": "complete",
-                    "source_files": source_files,
-                    "summary_source_chapters": summary_chapters,
-                    "book_bundle": {
-                        field: bundle_report["book_bundles"][field]
-                        for field in (
-                            "source_snapshot_id",
-                            "ai_bundle_id",
-                            "bundle_set_relative_path",
-                            "bundle_set_sha256",
-                            "ai_bundle_relative_path",
-                            "ai_bundle_sha256",
-                            "episode_count",
-                        )
-                    },
-                    "input_coverage": {
-                        "scope": "all_configured_chapters",
-                        "complete_for_configured_chapters": True,
-                        "configured_chapter_count": len(source_files),
-                        "included_chapter_count": len(source_files),
-                        "input_characters": input_characters,
-                        "input_character_limit": max(1, input_characters),
-                    },
-                    "token_budget": {
-                        "tokenizer_sha256": "a" * 64,
-                        "context_window_tokens": 4096,
-                        "max_output_tokens_per_request": 512,
-                        "safety_margin_tokens": 256,
-                        "message_overhead_tokens": 32,
-                        "max_input_tokens_per_request": 3328,
-                        "max_provider_calls": 10,
-                        "provider_call_count": 1,
-                        "total_estimated_input_tokens": 1,
-                        "extraction_provider_call_count": 1,
-                        "synthesis_provider_call_count": 0,
-                        "extraction_estimated_input_tokens": 1,
-                        "synthesis_estimated_input_tokens": 0,
-                        "synthesis_status": "not_required_single_batch",
-                        "provider_attempt_count": 1,
-                        "synthesis_rounds": [],
-                        "batches": [
-                            {
-                                "batch_id": "B0001",
-                                "source_ids": source_ids,
-                                "estimated_input_tokens": 1,
-                                "reported_prompt_tokens": None,
-                                "user_message_characters": 1,
-                                "user_message_sha256": "b" * 64,
-                                "response_sha256": "c" * 64,
-                            }
-                        ],
-                    },
-                    "batch_candidate_evidence": [
-                        {
-                            "candidate_id": "B0001-summary-0001",
-                            "evidence_ids": source_ids,
-                        }
-                    ],
-                    "synthesis_evidence_contract": synthesis_contract_record(
-                        status="not_required_single_batch",
-                        prompt_sha256=hashlib.sha256(
-                            _FULL_BOOK_SYNTHESIS_SYSTEM_PROMPT.encode("utf-8")
-                        ).hexdigest(),
-                        request_records=[],
-                        candidate_lineage=[
-                            {
-                                "candidate_id": "B0001-summary-0001",
-                                "input_candidate_ids": [],
-                                "source_candidate_ids": [
-                                    "B0001-summary-0001"
-                                ],
-                                "evidence_ids": source_ids,
-                            }
-                        ],
-                    ),
-                },
-                is_json=True,
-            )
-            summary_receipt = os.path.join(
-                self.knowledge_dir, "summary-review.json"
-            )
-            create_summary_review_template(
-                self.knowledge_dir, os.path.basename(summary_receipt)
-            )
-            summary_review = json.loads(
-                Path(summary_receipt).read_text(encoding="utf-8")
-            )
-            summary_review.update(
-                {
-                    "schema_version": 2,
-                    "synthesis_evidence_contract_sha256": (
-                        synthesis_evidence_contract_sha256(
-                            json.loads(
-                                Path(
-                                    self.knowledge_dir,
-                                    "KNOWLEDGE_PROVENANCE_draft.json",
-                                ).read_text(encoding="utf-8")
-                            )["synthesis_evidence_contract"]
-                        )
-                    ),
-                    "reviewer": {
-                        "provider_id": "synthetic-reviewer",
-                        "model_id": "fixture-v1",
-                        "review_id": "summary-review-001",
-                    },
-                    "reviewed_at_utc": "2026-11-16T00:00:00Z",
-                    "decision": "approved",
-                    "rationale": "Synthetic whole-book summary fixture.",
-                }
-            )
-            Path(summary_receipt).write_text(
-                json.dumps(summary_review, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-            publish_reviewed_summary(
-                self.knowledge_dir,
-                self.raw_dir,
-                "source_editions_manifest.json",
-                os.path.basename(summary_receipt),
-                "STORY_SUMMARY_reviewed.json",
-                source_input_root=os.path.join(self.test_dir, "RAWs_AI"),
-            )
-            episode = planned_episodes[0]
-            local_source = source_files[0]
-            local_source_digest = episode["source_sha256"]
-            local_version_key = hashlib.sha256(
-                episode["source_version_id"].encode("utf-8")
-            ).hexdigest()[:16]
-            local_knowledge_dir = Path(
-                self.knowledge_dir,
-                "ChapterDrafts",
-                (
-                    f"episode-{episode['position']:04d}-"
-                    f"{episode['episode_id']}-{local_version_key}"
-                ),
-            )
-            local_knowledge_dir.mkdir(parents=True)
-            local_summary = "Synthetic approved chapter context."
-            self.write_file(
-                str(local_knowledge_dir / "STORY_SUMMARY_draft.md"),
-                local_summary,
-            )
-            self.write_file(
-                str(local_knowledge_dir / "KNOWLEDGE_PROVENANCE_draft.json"),
-                {
-                    "schema_version": 1,
-                    "artifact_status": "complete",
-                    "source_files": [local_source],
-                    "summary_source_chapters": [local_source["filename"]],
-                    "book_bundle": {
-                        field: bundle_report["book_bundles"][field]
-                        for field in (
-                            "source_snapshot_id",
-                            "ai_bundle_id",
-                            "bundle_set_relative_path",
-                            "bundle_set_sha256",
-                            "ai_bundle_relative_path",
-                            "ai_bundle_sha256",
-                            "episode_count",
-                        )
-                    },
-                    "input_coverage": {
-                        "scope": "selected_chapter",
-                        "complete_for_configured_chapters": False,
-                        "configured_chapter_count": 1,
-                        "included_chapter_count": 1,
-                        "input_characters": len(source_texts[0]),
-                        "input_character_limit": max(1, len(source_texts[0])),
-                    },
-                    "chapter_local": {
-                        "episode_id": episode["episode_id"],
-                        "position": episode["position"],
-                        "source_file": episode["source_file"],
-                        "source_version_id": episode["source_version_id"],
-                        "source_input_file": episode["source_input_file"],
-                        "source_sha256": local_source_digest,
-                    },
-                },
-                is_json=True,
-            )
-            local_receipt = local_knowledge_dir / "summary-review.json"
-            create_summary_review_template(
-                str(local_knowledge_dir),
-                local_receipt.name,
-            )
-            local_review = json.loads(
-                local_receipt.read_text(encoding="utf-8")
-            )
-            local_review.update(
-                {
-                    "reviewer": {
-                        "provider_id": "synthetic-reviewer",
-                        "model_id": "fixture-v1",
-                        "review_id": "chapter-summary-review-001",
-                    },
-                    "reviewed_at_utc": "2026-11-18T00:00:00Z",
-                    "decision": "approved",
-                    "rationale": "Synthetic chapter summary fixture.",
-                }
-            )
-            local_receipt.write_text(
-                json.dumps(local_review, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-            publish_reviewed_summary(
-                str(local_knowledge_dir),
-                self.raw_dir,
-                "source_editions_manifest.json",
-                local_receipt.name,
-                "STORY_SUMMARY_reviewed.json",
-                source_input_root=os.path.join(self.test_dir, "RAWs_AI"),
-            )
-            reviewed_terms = {"東京": "东京"}
-            canonical_terms = json.dumps(
-                reviewed_terms,
-                ensure_ascii=False,
-                sort_keys=True,
-                separators=(",", ":"),
-            ).encode("utf-8")
-            source_files_bytes = json.dumps(
-                source_files,
-                ensure_ascii=False,
-                sort_keys=True,
-                separators=(",", ":"),
-            ).encode("utf-8")
-            synthesis_contract = json.loads(
-                Path(
-                    self.knowledge_dir,
-                    "KNOWLEDGE_PROVENANCE_draft.json",
-                ).read_text(encoding="utf-8")
-            )["synthesis_evidence_contract"]
-            reviewed_glossary = {
-                "_knowledge_review_schema": 1,
-                "artifact_status": "complete",
-                "approval_status": "approved_terms_only",
-                "terms": reviewed_terms,
-                "review": {
-                    "candidate_glossary_sha256": hashlib.sha256(
-                        canonical_terms
-                    ).hexdigest(),
-                    "candidate_provenance_sha256": hashlib.sha256(
-                        source_files_bytes
-                    ).hexdigest(),
-                    "synthesis_evidence_contract_sha256": (
-                        synthesis_evidence_contract_sha256(
-                            synthesis_contract
-                        )
-                    ),
-                    "review_receipt_sha256": hashlib.sha256(
-                        b"synthetic glossary review receipt"
-                    ).hexdigest(),
-                    "terms_sha256": hashlib.sha256(canonical_terms).hexdigest(),
-                    "reviewer": {
-                        "provider_id": "synthetic-reviewer",
-                        "model_id": "fixture-v1",
-                        "review_id": "glossary-review-001",
-                    },
-                    "reviewed_at_utc": "2026-11-20T00:00:00Z",
-                    "source_files": source_files,
-                    "input_coverage": {
-                        "scope": "all_configured_chapters",
-                        "complete_for_configured_chapters": True,
-                        "configured_chapter_count": len(source_files),
-                        "included_chapter_count": len(source_files),
-                        "input_characters": input_characters,
-                        "input_character_limit": max(1, input_characters),
-                    },
-                    "book_bundle": {
-                        field: bundle_report["book_bundles"][field]
-                        for field in (
-                            "source_snapshot_id",
-                            "ai_bundle_id",
-                            "bundle_set_relative_path",
-                            "bundle_set_sha256",
-                            "ai_bundle_relative_path",
-                            "ai_bundle_sha256",
-                            "episode_count",
-                        )
-                    },
-                    "decisions": [
-                        {
-                            "src": "東京",
-                            "decision": "approved",
-                            "rationale": "Synthetic glossary fixture.",
-                            "evidence": [
-                                {
-                                    "chapter": source_files[0]["filename"],
-                                    "paragraph_indices": [1],
-                                }
-                            ],
-                        }
-                    ],
-                },
-            }
-            self.write_file(
-                os.path.join(
-                    self.knowledge_dir, "Glossary_reviewed.json"
-                ),
-                reviewed_glossary,
-                is_json=True,
+            self._write_reviewed_knowledge_fixture(
+                planned_episodes,
+                bundle_report["book_bundles"],
+                verified_source_input_map,
             )
             report = run_workflow(
                 source_root=self.raw_dir,

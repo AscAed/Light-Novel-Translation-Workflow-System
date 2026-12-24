@@ -1,5 +1,109 @@
 # 决策记录
 
+## 待决评测合同
+
+- `AI 已审定并实现方案 A` API L2 qualification finding-code coverage：config v3 绑定 taxonomy 全部 finding codes 的独立正例 unit 最低覆盖；scorer 按 story unit 校验，route report v3 输出逐 code 描述统计。逐 code recall 不增加资格 pass/fail 门槛，既有 severity/clean exact-bound gates 不变。取舍与验收证据见[2026-12-23 finding-code coverage decision](2026-12-23-api-l2-finding-code-coverage.md)。
+
+## API-only 发送门禁与 L2 reviewer
+
+- `已确认` 用户于 2026-12-09 决定仅用 API，不使用本地 AI；2026-12-10 决定复用现有 API 池授权，taxonomy 由 AI 审定，并批准 API-only 的生产发送与审核门禁方向。
+- `已确认` 现有 API 池的逐 Provider、逐数据类别 grant 是外发授权范围。2026-12-10 secret-free diagnostics 观察到 2 条 Provider grant 记录，二者均为 `source_text`、`translation_text`、`book_knowledge`。执行时只使用当前已授予类别，不隐式增加授权；凭据不进入评测材料、文档或报告。此决定不说明某一 route 当前可用。
+- `已确认` 先建设只读 API L2 资格评测，再把合格的固定 API reviewer 接入正式审核。Taxonomy、development/held-out labels、质量裁定及质量验收由 AI 完成；held-out adjudicator 对被测 reviewer 输出保持盲态。资格评测不得写正式审核决策或调用发布器；正式发送与发布须检查精确 route、已授予类别、bundle/payload 绑定回执和该 route 的有效资格。
+- `已实现（部分）` `api_l2_evaluation.py` 只校验和评分 development 结果。Taxonomy v1 与当前 12-case development 标签由 Codex AI 按用户指示裁定；它们不是独立双语金标，报告仍固定 `qualification_claim_allowed=false`。最初六例是历史 seed，另六例后来加入。见[API L2 taxonomy v1](../evaluation/api-l2-finding-taxonomy-v1.md)。
+- `当前代码事实` `ai_translation_review.review_translation_candidate` 使用 `FINAL_REVIEW_MODEL` 作两次结构化评审，写入正式审核链并可继续发布；入口先执行 API L2 资格拒绝门禁。两次评审复用同一 route，不是独立 reviewer。
+- `未验证（历史 route 观察）` JYQF 固定探针曾客户端超时，JOJO 探针曾返回 HTTP 404/502；此前没有报告 usage。2026-12-12 用户澄清使用已配置的 API Pool 中转 API，不要求调查中转服务的内部上游、最终转发商或旧请求账务。这些历史状态不再是当前 S1 阻塞项，也不授权重发旧请求。本机代理 `127.0.0.1:7897` 可达，两个配置 HTTPS origin 均完成 TLS 握手。之后各有一次 payload-bound synthetic-only API 请求：JOJO reviewer 通过响应结构校验，JYQF adjudicator 未取得协议有效结果且未重试。真实 held-out 评测、route 资格和生产 permit 工作流接线尚未完成。
+
+### 选定方案与验收
+
+| 方案 | 做法 | 取舍 | 状态 |
+| --- | --- | --- | --- |
+| A：独立 API L2 资格器 | 只读评测使用固定 API route；评测和正式审核/发布隔离。Route 通过独立 held-out 资格后才接入生产 gate。 | 多一个评测入口，但不会让资格请求写发布状态。 | `已批准；逐阶段实施` |
+| B：直接迁移正式 reviewer | 先将现有发布入口接到 API reviewer，再补独立资格。 | 接通较快，但把未资格 reviewer 直接耦合到正式决策和发布。 | `未选择` |
+| C：首轮人工 L2 | API 负责生成，人工承担首轮审核。 | 可建立人工基线，但不符合用户选择由 AI 完成资格审核的方向。 | `未选择` |
+
+- `已批准方向` 使用已存在的 API 池类别授权；不新增数据类别、不默认扩展至其他服务。
+- `验收门槛` 资格测试必须读取无标签 packet，API 请求构造路径不得接触答案键；评分要求 packet、taxonomy、prompt、模型参数和 route 身份一致；正式发布路径与资格评测隔离。
+- `验收门槛` Taxonomy v1 的 severe/major/minor、stage/check mapping、development 标签及隔离 held-out 协议见[评测合同](../evaluation/api-l2-finding-taxonomy-v1.md)。Held-out 资格报告只适用于同一冻结 route/config。
+- `剩余技术条件（2026-12-12 更新）` 本机 API Pool 配置及到两个 HTTPS origin 的代理 TLS 连通性已验证。一次 JOJO reviewer 合成请求通过响应结构校验；一次 JYQF adjudicator 请求未取得协议有效响应且不重试。仅为 route/caller capability 观察，不是质量或资格验证。用户不要求核查中转服务上游、最终转发商或历史 timeout 账务；不重发已消耗 intent。
+- `当前执行状态` 作品内容发送、正式 API reviewer 和发布依然 fail-closed。S2 permit 核心、route qualification receipt v3 loader、prerequisite-checking issuer、route report v3 offline aggregate builder/strict validator、held-out scorer、packet v3 API generator/context contract、whole-packet independence audit 与 API Pool route-bound reviewer/adjudicator caller 已实现。Workflow 尚无 production issuer 调用点，也没有资格-ready key/results 或真实资格证据。
+- `S2 许可方案已选` 用户于 2026-12-11 选择 A：进程内短期 permit，持久化 pre-send intent，普通进程崩溃后阻止未知请求自动重发；旧本地状态回滚不在威胁范围内。现有 API Pool grants 的类别授权决定已确认，不在此重复征求。
+
+### API-Generated Held-Out Provenance Contract
+
+状态：`已选择 A；packet provenance 合同已实现，当前 qualification packet v3；API caller 经 loopback mock 验证`
+
+**现状（2026-12-14 代码核对）**：用户选择的 A 仍是 packet 内嵌 generation manifest、key 绑定全体 unit audit receipt。为绑定各 case 的 review context，qualification 合同随后升为 packet v3；manifest v2 绑定 premise、API generation route/prompt/config/request 摘要、case 覆盖及 source/candidate/context 摘要。`generate_held_out_api_packet()` 经现有 API Pool grants 和 S2 one-shot permit 生成材料。`run_held_out_api_adjudication()` 先向完整 packet 发送不含 reviewer results/seed targets 的独立性审计，再逐 unit 盲态 adjudicate；审计回执写入 key v4，并由 held-out evaluation、route report 和 receipt 绑定。packet v2 仅保留旧 contract-smoke 兼容，不能进入 qualification lock/score。严格合同与 loopback mock 通过不代表真实 route 已验证，也不证明未签名 JSON 的本地防篡改或 AI 判断绝对正确。
+
+| 方案 | 做法 | 优点 | 缺点与适用场景 |
+| --- | --- | --- | --- |
+| A：packet 内嵌 manifest，key 绑定全体审计回执（提案时称 packet v2） | Packet 保存每个 unit 的 API generation route/request 摘要和 source/candidate 内容摘要；AI 对完整 unit 集做重复性/独立性审计，不接收 reviewer 结果。把 packet-bound audit receipt 纳入严格校验的 key，并由 qualification report/receipt 通过 key digest 传递绑定。 | Packet 的 canonical digest 原子覆盖样本和来源；读取、锁定及恢复以一个 packet 身份为准；审计回执覆盖完整 unit 集。适合正式 qualification 与长期追溯。 | 需升 packet schema 并更新 validator、request/hash binding、runner、key builder/validator、report contract、fixtures 和拒绝/恢复测试；审计调用会增加 API 请求。 |
+| B：保留 packet v1，另用 digest-bound sidecar | Packet v1 不变；独立 sidecar 保存同等生成 manifest 与全体 unit 审计回执。Sidecar digest 必须进入 key、qualification report/receipt 和恢复校验。 | 保持现有 packet v1 输入格式；适合已有 packet producer 暂时不能迁移的场景。 | Packet 和 sidecar 要共同锁定、创建、恢复及检查漂移；需要处理缺文件、替换和部分写入。Key/report 仍要改，跨文件一致性比 A 难审计。 |
+| C：保留逐 unit 声明 | 仅沿用当前 key 中的 `independent=true` 与 basis。 | 不迁移 schema，也不新增 API 审计调用；只适合本地 scorer/runner 的开发 smoke。 | 无生成来源证据和全体 unit 重复性审计，不足以支持 held-out qualification。 |
+
+**用户决策（2026-12-13）**：选择 A。Canonical packet digest 统一绑定样本与 generation manifest；key/report/receipt 继续传递全体 unit audit digest。独立性回执是 AI 审计证据，不是数学证明。
+
+**剩余边界**：packet v3 context-bound code 和整组 audit caller 目前只由 synthetic/loopback 测试验证；此前单 unit live smoke 使用 packet v2，不验证当前 context contract，也不是资格证据。Manifest digest 可被本地文件编辑者连同内容一起重写，不能作为密码学来源认证。单元测试 fixture 与 contract-smoke 不能用于资格声明。
+
+**信任与执行边界**：只用 API，不使用本地 AI；复用已批准的 API Pool grants 与现有 routes。生成/adjudicator 可复用 `INITIAL_MODEL`，被测 reviewer 使用独立的 `FINAL_REVIEW_MODEL`。审计和 adjudication 请求不得接收 reviewer results。不得重放已消耗的 `sent_unknown` intent；生产门禁维持 fail-closed。此选择独立于 S2 permit A 与 route qualification receipt A。
+
+### Route-Bound Qualification Receipt
+
+状态：`已选择 A；receipt loader 与 route report v3 aggregate builder/validator 已实现`
+
+此选择与 S2 permit A 相互独立。Receipt 要绑定本机 API Pool 中的 endpoint、protocol、model alias、profile digest 及冻结的资格评测配置；不声称识别或核验中转服务内部上游。
+
+| 方案 | 机制 | 优点 | 缺点与信任边界 | 适用场景 | 状态 |
+| --- | --- | --- | --- | --- | --- |
+| A：版本化 JSON + 严格重验 | 保存 schema version、route/profile 摘要、评测配置摘要、结果摘要、资格结论和有效期；加载时严格检查字段、版本、期限及当前 route/config 匹配。 | 实现和排查简单；无需密钥；可拒绝损坏、过期、字段不全或配置已变化的文件。 | JSON 与未签名摘要可由本地用户或同用户进程一并改写；严格重验保证格式和新鲜度，不证明签发者身份或评测结果未被伪造。 | 单用户可信工作区；关注意外损坏、旧文件和配置漂移，且主动本地篡改不在威胁范围时。 | `已选择；当前 receipt v3 loader 已实现` |
+| B：HMAC 签名 receipt | 对规范化 receipt 内容生成 HMAC；加载时用独立密钥验签，再执行与 A 相同的 schema、期限和 route/config 重验。 | 能检测签发后对 receipt 的修改，前提是签名密钥未泄露。 | 需要密钥生成、OS 保管、轮换、备份与恢复策略；若同用户进程可调用签名能力，就不能抵御该进程伪造新 receipt；也不证明上游模型身份或评分本身正确，且不提供旧状态回滚保护。 | 本地文件被意外或未授权编辑需要可检测，且可把签名密钥访问与普通文件写入明确隔离时。 | `未选择` |
+| C：从冻结评测证据重算 | 不信任独立的 pass receipt；issuer 重新加载冻结 packet、key、reviewer result、report、scorer/config 与 route 摘要，重算资格后再决定。 | 无签名密钥；资格结论可重复计算和审计；避免只凭一个可编辑的 `qualified=true` 字段放行。 | 需保存并逐次读取完整评测制品，issuer 更复杂且耗时；若证据文件可同时被改写，重算不能提供密码学来源认证，也不证明结果来自声明的中转 route。 | 更看重可复现审计、能够保全冻结证据，且愿意承担重算与存储成本时。 | `未选择` |
+
+**用户决策（2026-12-12）**：选择 A。permit A 与 receipt A 是两个独立选择。当前 v3 loader 严格检查 JSON 字段集合、版本、receipt/report schema、SHA-256 格式、UTC 有效期，以及 provider/endpoint/protocol/model/profile/grants/policy 与当前 binding 的一致性；production issuer 对 run、bundle、approval、policy、active profile/grants 和 route receipt 缺失或不匹配时，在写入 intent 前拒绝。
+
+**信任边界**：A 不使用签名密钥。能改本地 receipt 的用户或同用户进程也能重写其中资格结论和摘要；严格重验不证明签发者身份，不重算报告结果，也不提供旧状态回滚保护。选择 A 表示接受该本地信任边界；此决策不扩大 S2 permit A 已定义的进程崩溃威胁范围。
+
+**当前状态**：`api_route_qualification.py` 定义 receipt v3 loader 和 route-bound report v3 aggregate builder/strict JSON validator；report/receipt 均绑定 whole-packet independence audit digest，S3 development report 被拒绝。route-bound caller、packet v3 API generator/context contract 与 held-out scorer 已实现。此前单 unit packet v2 live smoke 不是当前 packet v3 context 合同的验证，也不是 held-out 证据。正式 held-out 数据、AI-blind key/reviewer results、route-specific frozen config 与 qualification 尚未完成。Production issuer 尚无 workflow 调用点；内容、reviewer、qualification 和 publication gates 继续 fail-closed。测试 aggregate counts 是 synthetic/loopback 数据，不构成 route evidence。
+
+  | 选项 | 机制 | 优点 / 代价 | 状态 |
+  | --- | --- | --- | --- |
+| A：进程内短期 permit | 从 verified run/bundle、有效审批、当前 route/grants 和单次显式确认生成；按精确请求摘要逐次消费，permit 对象仅驻留内存且随进程退出失效。持久化 pre-send intent，恢复时将未决 intent 视为 `sent_unknown` 并拒绝自动重发。 | 不增加签名密钥或独立 permit 账本；需覆盖所有 Provider 发送入口、维护未知请求状态。按用户确认，普通进程崩溃属于威胁范围，旧本地状态回滚不属于威胁范围。 | `已选择；permit 核心部分实现` |
+| B：持久化单次回执 | 将 permit 写入本地受限状态目录，绑定 run/bundle/policy/profile/route/grants/payload，带签名并以原子状态转移消费。 | 跨进程恢复和审计较好；需新增签名密钥保管、并发消费及未知结果恢复协议。本地账本回滚与同用户进程访问仍需界定或另行防护。 | `未选择` |
+  | C：仅用现有 grants 与 CLI 确认 | 不新增 permit receipt，由现有 per-route policy 与流程级确认负责放行。 | 改动最小；不能兑现已批准方向中的 payload 绑定、变更失效和单次防重放要求。 | `不推荐` |
+
+用户已选择 A，并明确旧本地状态回滚不在威胁范围；因此实现不宣称具备 rollback resistance。C 不满足已批准的 payload 绑定与单次防重放方向。不论 permit 方案如何，S1 route 状态核实、当前类别 grants 校验和 route-specific API L2 qualification 都是 production gate 的独立前置；合成 development 评测应使用单独、仅限合成数据的调用范围，不得借此打开真实作品流量。工作流 permit 签发接线完成前现有生产内容 gate 保持 fail-closed。
+
+### 2026-12-10 S2 permit feasibility audit
+
+- `已验证（源码）` `credential_store.py` delegates to Windows Credential Manager or Linux Secret Service. `api_pool_store.py` stores non-secret credential references and verifies credentials against the current API profile digest. Neither module implements permit signatures, key rotation, or one-time consumption.
+- `已验证（本机）` Python `hmac`, `hashlib`, and `sqlite3` are available in the project venv; no third-party cryptography package is declared in `requirements.txt`. Their availability does not select an algorithm or authorize a new key.
+- `已验证（源码）` `pipeline.py` rejects its structured request payload before API-key resolution. The HTTPX request hook separately sees the outgoing URL and exact body. `api_protocol_client.py` sends through `aiohttp` and has an independent retry loop. A transport-hook-only implementation would therefore be incomplete; the permit contract must cover both paths and account for SDK retries.
+- `已验证（源码）` Provider sending, API L2 qualification, and local publication each have separate fail-closed checks. A Provider-send permit cannot bypass route qualification or publication checks.
+- `B 方案候选实现` Use a permit-specific signing secret stored through the OS credential-store interface, separate from Provider API keys. Bind each receipt to run/bundle identity, approval digest, policy and profile digests, exact route, granted categories, serialized request-body digest, nonce, and expiry. Atomically mark it consumed before network I/O; an unknown result stays consumed, and retries/fallback require distinct permits.
+- `B 方案待核实风险` The current credential-store interface protects key storage through the OS service, but does not protect against malicious code running as the same user. A local consumption database also needs a rollback threat decision: restoring an older database could restore an unconsumed permit. Signature validation alone does not prevent this.
+- `审计快照状态` 形成 feasibility audit 时 S2 permit 尚未选择；用户随后选择 A。此前的 B 选择 API L2 taxonomy，不是 permit。该审计不改变已批准的 API Pool category grants 或 production fail-closed gates。
+
+### 2026-12-11 S2 permit A implementation
+
+- `已实现（permit 核心）` `api_outbound_permit.py` 提供不可变 request binding、进程内一次性 permit、ContextVar transport context 和 create-only intent ledger。binding 覆盖 run、bundle、approval、policy/profile、Provider/endpoint/protocol/model、grant categories、operation、精确 body digest 和 expiry。
+- `已实现（durable intent）` 签发前以稳定 intent ID 原子创建 `sent_unknown` 记录并 flush/fsync；记录仅存摘要与枚举元数据，不存正文或 permit。已存在、无法创建或无法 flush 的 intent 都拒绝签发。进程重启后同一 intent 拒绝自动重发。
+- `已验证（合成测试）` 定向 permit/gate/API protocol 测试覆盖缺许可、payload/route/grant/expiry 变化、重复 intent、同 permit 并发仅一次消费、重试拒绝及子进程退出后的恢复拒绝。无真实 Provider 请求。
+- `未完成` workflow 尚无 permit 签发调用点；生产内容预检、API L2 qualification、发布门禁独立 fail-closed。route-specific qualification、run/approval/grant 验证与各 workflow 的 permit 生命周期尚未接通。
+- `威胁边界` 普通进程崩溃需防止未知请求自动重发；按用户明确选择，恢复旧本地状态导致 intent marker 回滚不纳入威胁范围。该设计不宣称抵抗本地账本回滚。
+
+### 2026-12-11 logical-call ID 接线
+
+- `已实现` 翻译 pipeline 为 annotation、translation、每次 proofreading/reflection 与 polishing 生成稳定 ID；`UnifiedAgent.call()` 在 primary/fallback 生命周期中绑定同一 ID。共享 permit consumer 要求活动 ID 与 permit intent 一致。
+- `已验证` 五模块合成定向回归 263 项通过，覆盖缺失/错误绑定拒绝、intent 重放、线程与 8 进程 permit 竞签、单次消费、adapter retry、fallback 复用已消费 intent 时拒绝、普通进程退出后的恢复拒绝，以及 local-bundle 显式新 run ID 拒绝和跨进程重叠 reservation。完整命令见[开发记录](../development.md#2026-12-11-local-bundle-run-reservation)。
+- `未完成` 当前只有翻译 call-site identity；production workflow 仍无 `issue_api_outbound_permit()` 调用点，离线 API L2 evaluator 也没有 Provider reviewer sender。verified run、approval、当前 grants/profile 和 route qualification 的生产 issuer 必须先建立并保持 fail-closed。Provider、reviewer、qualification 与 publication 门禁仍关闭。
+- `范围` 未调用真实 Provider、未运行本地 AI；本地账本回滚仍在已选威胁范围之外。
+
+## 2026-12-09 本地 AI 安全分类与 L2 reviewer（已由 API-only 路线取代）
+
+- `历史决策` 负责人于 2026-12-09 曾批准本地 AI 分类及隔离 AI L2 设计；当时设计稿与验证条件见[历史设计稿](../superpowers/specs/2026-12-09-local-ai-content-safety-and-l2-review-design.md)。
+- `已被取代` 后续负责人明确改为 API 调用、不使用本地 AI。因此本节的本地分类器、本地推理运行时及本地 L2 不再是当前实施目标；旧设计保留为决策历史，不构成 API 内容外发授权。
+- `仍有效的实现事实` Provider 传输、发送前与本地发布入口已有 fail-closed 拒绝检查；API L2 entry 当前按 route qualification 语义拒绝未合格 reviewer。发送 permit 和生产 reviewer/发布路径的 API 接入尚未完成，生产内容仍不能处理或发布。
+- `当前 API 前置` 采用 API reviewer 前，须完成本机中转 endpoint/protocol 配置与连通性核验、S2 permit workflow 接线及 S3 API reviewer qualification 与生产门禁隔离。TCP/TLS 已验证；单次合成 capability 请求仅 JOJO reviewer 获得结构有效响应，JYQF adjudicator 尚未获得协议有效响应。qualification 绑定本机配置的中转 endpoint、protocol、model alias 和 profile digest；不声称核验中转服务内部上游。现有 API Pool categories 已获用户授权，不增加类别；资格未完成前不得签发 `ai_l2_pass`。
+
 ## 2026-11-20 用户确认的自动化方向
 
 - 试点审批覆盖全书当前 88 话；这是范围选择，不代表审批已完成。

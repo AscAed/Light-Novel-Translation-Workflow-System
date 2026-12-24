@@ -1863,9 +1863,12 @@ def get_openai_client(
             timeout=request_timeout,
             max_retries=max_retries,
         )
+    from outbound_content_safety import guarded_httpx2_async_event_hooks
+
     http_client = DefaultAsyncHttpxClient(
         timeout=request_timeout,
         follow_redirects=False,
+        event_hooks=guarded_httpx2_async_event_hooks(),
     )
     client_options = {}
     if max_retries is not None:
@@ -1890,9 +1893,14 @@ class UnifiedAgent:
                  include_dirs: Optional[List[str]] = None,
                  data_categories: Optional[List[str]] = None,
                  allow_fallback: bool = True,
-                 reasoning_role: Optional[str] = None):
+                 reasoning_role: Optional[str] = None,
+                 logical_call_intent_id: Optional[str] = None):
         if not isinstance(allow_fallback, bool):
             raise ValueError("allow_fallback must be a boolean.")
+        if logical_call_intent_id is not None and not isinstance(
+            logical_call_intent_id, str
+        ):
+            raise ValueError("logical_call_intent_id must be a string.")
         self.model_name = model_name
         self.system_instruction = system_instruction
         self.response_schema = response_schema
@@ -1902,6 +1910,7 @@ class UnifiedAgent:
         self.data_categories = data_categories
         self.allow_fallback = allow_fallback
         self.reasoning_role = reasoning_role
+        self.logical_call_intent_id = logical_call_intent_id
 
     async def _call_primary(
         self,
@@ -1925,22 +1934,6 @@ class UnifiedAgent:
                 False,
             ),
         )
-        api_key = get_api_key(route.api_key_env)
-        
-        client_options = {}
-        if max_retries is not None:
-            client_options["max_retries"] = max_retries
-        if getattr(route, "allow_insecure_http", False):
-            client_options["allow_insecure_http"] = True
-        client = get_openai_client(
-            route.base_url,
-            api_key,
-            provider_id=route.provider_id,
-            data_categories=self.data_categories,
-            model_id=request_model,
-            protocol=route.protocol,
-            **client_options,
-        )
         messages = [
             {"role": "system", "content": system_instr},
             {"role": "user", "content": prompt}
@@ -1963,14 +1956,38 @@ class UnifiedAgent:
             endpoint=resolved_base_url,
             protocol=route.protocol,
         ))
-        response = await client.chat.completions.create(
-            model=request_model,
-            messages=messages,
-            temperature=self.temperature,
-            top_p=self.top_p,
-            response_format=response_format,
-            max_tokens=4096,
+        from outbound_content_safety import require_outbound_content_safety
+
+        request_payload = {
+            "model": request_model,
+            "messages": messages,
+            "temperature": self.temperature,
+            "top_p": self.top_p,
+            "response_format": response_format,
+            "max_tokens": 4096,
             **response_options,
+        }
+        require_outbound_content_safety(
+            request_payload,
+            operation="translation_provider_request",
+        )
+        api_key = get_api_key(route.api_key_env)
+        client_options = {}
+        if max_retries is not None:
+            client_options["max_retries"] = max_retries
+        if getattr(route, "allow_insecure_http", False):
+            client_options["allow_insecure_http"] = True
+        client = get_openai_client(
+            route.base_url,
+            api_key,
+            provider_id=route.provider_id,
+            data_categories=self.data_categories,
+            model_id=request_model,
+            protocol=route.protocol,
+            **client_options,
+        )
+        response = await client.chat.completions.create(
+            **request_payload,
         )
         
         choice = response.choices[0]
@@ -2028,6 +2045,24 @@ class UnifiedAgent:
             model_id=GEMINI_FALLBACK_MODEL,
         )
 
+        request_payload = {
+            "model": GEMINI_FALLBACK_MODEL,
+            "messages": [
+                {"role": "system", "content": system_instr},
+                {"role": "user", "content": prompt},
+            ],
+            "temperature": 0.1,
+            "response_format": (
+                {"type": "json_object"} if self.response_schema else None
+            ),
+            "response_schema": self.response_schema,
+        }
+        from outbound_content_safety import require_outbound_content_safety
+
+        require_outbound_content_safety(
+            request_payload,
+            operation="translation_fallback_request",
+        )
         gemini_key = get_api_key("GEMINI_API_KEY")
         if not gemini_key:
             raise RuntimeError(
@@ -2045,16 +2080,7 @@ class UnifiedAgent:
         )
 
         response = await client.chat.completions.create(
-            model=GEMINI_FALLBACK_MODEL,
-            messages=[
-                {"role": "system", "content": system_instr},
-                {"role": "user", "content": prompt},
-            ],
-            temperature=0.1,
-            response_format=(
-                {"type": "json_object"} if self.response_schema else None
-            ),
-            response_schema=self.response_schema,
+            **request_payload,
         )
 
         choice = response.choices[0]
@@ -2081,7 +2107,15 @@ class UnifiedAgent:
         if self.static_context:
             full_sys += self.static_context + "\n\n"
         full_sys += self.system_instruction
-        
+
+        if self.logical_call_intent_id is None:
+            return await self._call_with_fallback(user_prompt, full_sys)
+        from api_outbound_permit import bind_logical_api_call_intent
+
+        with bind_logical_api_call_intent(self.logical_call_intent_id):
+            return await self._call_with_fallback(user_prompt, full_sys)
+
+    async def _call_with_fallback(self, user_prompt: str, full_sys: str) -> Any:
         try:
             return await self._call_primary(user_prompt, full_sys)
         except Exception as primary_error:
@@ -2247,6 +2281,29 @@ class TranslationPipeline:
                 raise ValueError(
                     "Project translation requires the current verified AI book bundle."
                 )
+            if Config.SOURCE_INPUT_MAP is not None:
+                # The runner supplies the full book map even for a selected run.
+                book_sources = {
+                    filename: {
+                        "filename": filename,
+                        "source_version_id": lineage["source_version_id"],
+                        "source_input_file": lineage["source_input_file"],
+                        "source_sha256": lineage["source_edition_sha256"],
+                    }
+                    for filename, lineage in Config.SOURCE_INPUT_MAP.items()
+                }
+                if (
+                    len(book_sources)
+                    != Config.EXPECTED_BOOK_BUNDLE.get("episode_count")
+                    or any(
+                        book_sources.get(source["filename"]) != source
+                        for source in expected_sources
+                    )
+                ):
+                    raise ValueError(
+                        "Translation sources do not match the verified AI book bundle."
+                    )
+                expected_sources = list(book_sources.values())
             self.story_summary = load_reviewed_story_summary(
                 Config.STORY_SUMMARY_PATH,
                 Config.RAW_DIR,
@@ -2376,6 +2433,25 @@ class TranslationPipeline:
         attempt["output_sha256"] = self._stage_digest(output_value)
         if metadata:
             attempt.setdefault("metadata", {}).update(metadata)
+
+    def _logical_call_intent_id(
+        self,
+        scope_id: str,
+        stage: str,
+        attempt: int = 1,
+    ) -> Optional[str]:
+        run_id = Config.TRANSLATION_RUN_ID
+        if run_id is None:
+            return None
+        from api_outbound_permit import logical_api_call_intent_id
+
+        return logical_api_call_intent_id(
+            run_id=run_id,
+            scope_type="episode",
+            scope_id=scope_id,
+            stage=stage,
+            attempt=attempt,
+        )
 
     def _record_decision_observation(self, observation: dict) -> None:
         try:
@@ -3355,7 +3431,13 @@ class TranslationPipeline:
         }
 
 
-    async def _run_context_annotation(self, raw_text: str, static_context: str) -> List[Dict[str, str]]:
+    async def _run_context_annotation(
+        self,
+        raw_text: str,
+        static_context: str,
+        *,
+        logical_call_intent_id: Optional[str] = None,
+    ) -> List[Dict[str, str]]:
         annotator_instr = "你是一个日语轻小说上下文与发言人推断专家。你的任务是阅读给定的日文段落数组，推断每句话或每段的发言人，并补充省略的主语（如果有的话）。"
         
         raw_paras = split_paragraphs(raw_text)
@@ -3398,6 +3480,7 @@ class TranslationPipeline:
                 if Config.ANNOTATION_MODEL
                 else "PROOFREAD_MODEL"
             ),
+            logical_call_intent_id=logical_call_intent_id,
             **Config.PROOFREADER_PARAMS
         )
         
@@ -3412,7 +3495,15 @@ class TranslationPipeline:
             return annotated
         return [{"paragraph": p, "speaker": "unknown", "context_hint": ""} for p in raw_paras]
 
-    async def _run_translation_phase(self, raw_text: str, static_context: str, glossary_matches: list, annotated_context: Optional[List[Dict[str, str]]] = None) -> List[str]:
+    async def _run_translation_phase(
+        self,
+        raw_text: str,
+        static_context: str,
+        glossary_matches: list,
+        annotated_context: Optional[List[Dict[str, str]]] = None,
+        *,
+        logical_call_intent_id: Optional[str] = None,
+    ) -> List[str]:
         translator_instr = self._get_agent_instruction("初译 Agent")
         
         # 1. Parse raw text into JSON array of paragraphs
@@ -3466,6 +3557,7 @@ class TranslationPipeline:
             static_context=static_context,
             data_categories=FULL_TRANSLATION_CATEGORIES,
             reasoning_role="INITIAL_MODEL",
+            logical_call_intent_id=logical_call_intent_id,
             **Config.TRANSLATOR_PARAMS
         )
         res = await translator.call(prompt)
@@ -3490,7 +3582,16 @@ class TranslationPipeline:
         )
         return count_mismatch or int(raw_sequence != translated_sequence)
 
-    async def _run_refinement_loop(self, raw_text: str, raw_translation_list: List[str], static_context: str, glossary_matches: list, annotated_context: Optional[List[Dict[str, str]]] = None) -> List[str]:
+    async def _run_refinement_loop(
+        self,
+        raw_text: str,
+        raw_translation_list: List[str],
+        static_context: str,
+        glossary_matches: list,
+        annotated_context: Optional[List[Dict[str, str]]] = None,
+        *,
+        logical_call_scope_id: Optional[str] = None,
+    ) -> List[str]:
         self._active_refinement_stage = "proofreading"
         proofread_instr = self._get_agent_instruction("逻辑审计者（校对 Agent）")
         polish_instr = self._get_agent_instruction("潤色 Agent（情感與文風總監）")
@@ -3546,6 +3647,15 @@ class TranslationPipeline:
                     "reported_severity_severe" if use_complex_route else None
                 ),
             )
+            proofread_intent_id = (
+                self._logical_call_intent_id(
+                    logical_call_scope_id,
+                    "proofreading",
+                    attempt + 1,
+                )
+                if logical_call_scope_id is not None
+                else None
+            )
             proofreader = UnifiedAgent(
                 proofread_model,
                 proofread_instr,
@@ -3558,6 +3668,7 @@ class TranslationPipeline:
                     if use_complex_route
                     else "PROOFREAD_MODEL"
                 ),
+                logical_call_intent_id=proofread_intent_id,
                 **Config.PROOFREADER_PARAMS,
             )
             
@@ -3572,6 +3683,11 @@ class TranslationPipeline:
                 metadata={
                     "attempt": attempt + 1,
                     **proofread_route_metadata,
+                    **(
+                        {"logical_call_intent_id": proofread_intent_id}
+                        if proofread_intent_id is not None
+                        else {}
+                    ),
                 },
             )
             try:
@@ -3743,6 +3859,16 @@ class TranslationPipeline:
                 reflection_model = (
                     Config.REFLECTION_MODEL or Config.INITIAL_MODEL
                 )
+                reflection_attempt_number = reflection_retries + 1
+                reflection_intent_id = (
+                    self._logical_call_intent_id(
+                        logical_call_scope_id,
+                        "reflection",
+                        reflection_attempt_number,
+                    )
+                    if logical_call_scope_id is not None
+                    else None
+                )
                 translator = UnifiedAgent(
                     reflection_model,
                     translator_instr,
@@ -3754,6 +3880,7 @@ class TranslationPipeline:
                         if Config.REFLECTION_MODEL
                         else "INITIAL_MODEL"
                     ),
+                    logical_call_intent_id=reflection_intent_id,
                     **Config.TRANSLATOR_PARAMS,
                 )
                 reflection_attempt = self._begin_stage_attempt(
@@ -3764,7 +3891,7 @@ class TranslationPipeline:
                     },
                     model=reflection_model,
                     metadata={
-                        "attempt": reflection_retries + 1,
+                        "attempt": reflection_attempt_number,
                         **_provider_stage_metadata(
                             FULL_TRANSLATION_CATEGORIES,
                             complexity="complex",
@@ -3772,6 +3899,11 @@ class TranslationPipeline:
                             model_selection=(
                                 "configured_reflection_or_initial_compatibility"
                             ),
+                        ),
+                        **(
+                            {"logical_call_intent_id": reflection_intent_id}
+                            if reflection_intent_id is not None
+                            else {}
                         ),
                     },
                 )
@@ -3831,6 +3963,15 @@ class TranslationPipeline:
         }
         
         self._active_refinement_stage = "polishing"
+        polish_intent_id = (
+            self._logical_call_intent_id(
+                logical_call_scope_id,
+                "polishing",
+                1,
+            )
+            if logical_call_scope_id is not None
+            else None
+        )
         polisher = UnifiedAgent(
             Config.STYLE_MODEL,
             polish_instr,
@@ -3838,6 +3979,7 @@ class TranslationPipeline:
             static_context=static_context,
             data_categories=FULL_TRANSLATION_CATEGORIES,
             reasoning_role="STYLE_MODEL",
+            logical_call_intent_id=polish_intent_id,
             **Config.POLISHER_PARAMS,
         )
         require_aligned_paragraphs(raw_paras, corrected_list, "Proofreading")
@@ -3848,10 +3990,17 @@ class TranslationPipeline:
             "polishing",
             input_value=polish_input,
             model=Config.STYLE_MODEL,
-            metadata=_provider_stage_metadata(
-                FULL_TRANSLATION_CATEGORIES,
-                complexity="normal",
-            ),
+            metadata={
+                **_provider_stage_metadata(
+                    FULL_TRANSLATION_CATEGORIES,
+                    complexity="normal",
+                ),
+                **(
+                    {"logical_call_intent_id": polish_intent_id}
+                    if polish_intent_id is not None
+                    else {}
+                ),
+            },
         )
         try:
             polish_res = await polisher.call(polish_prompt)
@@ -4129,14 +4278,26 @@ class TranslationPipeline:
         )
         
         print(f"[0/3] {spec.raw_file}: Annotating context...")
+        annotation_intent_id = self._logical_call_intent_id(
+            spec.tm_key,
+            "annotation",
+        )
         annotation_model = Config.ANNOTATION_MODEL or Config.PROOFREAD_MODEL
         annotation_metadata = _provider_stage_metadata(
             FULL_TRANSLATION_CATEGORIES,
             complexity="normal",
         )
+        if annotation_intent_id is not None:
+            annotation_metadata["logical_call_intent_id"] = annotation_intent_id
         try:
             annotated_context = await self._run_context_annotation(
-                raw_text, static_context
+                raw_text,
+                static_context,
+                **(
+                    {"logical_call_intent_id": annotation_intent_id}
+                    if annotation_intent_id is not None
+                    else {}
+                ),
             )
         except Exception as error:
             self._record_stage(
@@ -4158,13 +4319,29 @@ class TranslationPipeline:
         )
 
         print(f"[1/3] {spec.raw_file}: Initial translation...")
+        translation_intent_id = self._logical_call_intent_id(
+            spec.tm_key,
+            "translation",
+        )
         translation_metadata = _provider_stage_metadata(
             FULL_TRANSLATION_CATEGORIES,
             complexity="normal",
         )
+        if translation_intent_id is not None:
+            translation_metadata["logical_call_intent_id"] = (
+                translation_intent_id
+            )
         try:
             raw_translation_list = await self._run_translation_phase(
-                raw_text, static_context, glossary_matches, annotated_context
+                raw_text,
+                static_context,
+                glossary_matches,
+                annotated_context,
+                **(
+                    {"logical_call_intent_id": translation_intent_id}
+                    if translation_intent_id is not None
+                    else {}
+                ),
             )
         except Exception as error:
             self._record_stage(
@@ -4199,6 +4376,11 @@ class TranslationPipeline:
         )
             
         print(f"[2/3 & 3/3] {spec.raw_file}: Proofread & Polish...")
+        refinement_call_scope = (
+            {"logical_call_scope_id": spec.tm_key}
+            if Config.TRANSLATION_RUN_ID is not None
+            else {}
+        )
         try:
             final_list = await self._run_refinement_loop(
                 raw_text,
@@ -4206,6 +4388,7 @@ class TranslationPipeline:
                 static_context,
                 glossary_matches,
                 annotated_context,
+                **refinement_call_scope,
             )
         except TranslationQualityGateError as error:
             error.chapter_position = (

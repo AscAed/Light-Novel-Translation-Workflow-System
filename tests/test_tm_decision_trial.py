@@ -230,6 +230,10 @@ _BINDING = {
     "protocol": "google-decisions",
     "model": "gemini-decision-1",
     "google_data_tier": "paid",
+    "model_origin_class": "overseas",
+    "model_producer": "Synthetic Google",
+    "model_origin_evidence": "synthetic test fixture",
+    "model_origin_verified_at": "2026-11-25",
     "api_key": "synthetic-decision-key",
     "grants": ["source_text", "translation_text"],
 }
@@ -298,7 +302,7 @@ class TranslationMemoryDecisionTrialTests(unittest.TestCase):
                 "a" * 64,
             )
 
-    def test_missing_grant_is_rejected_before_credential_or_send_intent(self):
+    def test_missing_grant_is_rejected_even_when_binding_has_key(self):
         trial = _trial(_raw_dataset("development", "denied-query"), "development")
         binding = {
             key: value
@@ -306,6 +310,7 @@ class TranslationMemoryDecisionTrialTests(unittest.TestCase):
             if key != "api_key"
         }
         binding["grants"] = []
+        binding["api_key"] = "synthetic-decision-key"
         binding.update(
             {
                 "model_origin_class": "overseas",
@@ -325,6 +330,7 @@ class TranslationMemoryDecisionTrialTests(unittest.TestCase):
                 "api_pool_runtime.get_runtime_profile_credential"
             ) as resolve_credential,
         ):
+            rerank = Mock()
             with self.assertRaisesRegex(
                 PermissionError,
                 "not authorized to receive",
@@ -333,10 +339,11 @@ class TranslationMemoryDecisionTrialTests(unittest.TestCase):
                     trial,
                     "f" * 64,
                     self.output,
-                    rerank=Mock(),
+                    rerank=rerank,
                 )
 
         resolve_credential.assert_not_called()
+        rerank.assert_not_called()
         self.assertEqual(list(self.output.glob("*.intent.json")), [])
 
     def test_unknown_origin_is_rejected_before_credential_or_send_intent(self):

@@ -251,25 +251,33 @@ class TestParagraphAlignmentUnit(unittest.TestCase):
                 "google.genai.types": types_module,
             },
         ):
-            with patch.dict(
-                os.environ,
-                {"TRANSLATORAI_GEMINI_DATA_TIER": "paid"},
-                clear=True,
-            ):
-                with patch.object(Config, "API_TIMEOUT", 3.5):
-                    with patch.object(
-                        Config,
-                        "PROVIDER_DATA_POLICY",
-                        {"gemini": frozenset({"source_text"})},
-                    ):
-                        result = generate_embeddings_batched(["raw paragraph"])
+            with patch(
+                "outbound_content_safety.guarded_httpx2_sync_client",
+                return_value="guarded-http-client",
+            ) as guarded_http_client:
+                with patch.dict(
+                    os.environ,
+                    {"TRANSLATORAI_GEMINI_DATA_TIER": "paid"},
+                    clear=True,
+                ):
+                    with patch.object(Config, "API_TIMEOUT", 3.5):
+                        with patch.object(
+                            Config,
+                            "PROVIDER_DATA_POLICY",
+                            {"gemini": frozenset({"source_text"})},
+                        ):
+                            result = generate_embeddings_batched(
+                                ["raw paragraph"]
+                            )
 
         self.assertEqual(result, [[0.5] * 768])
+        guarded_http_client.assert_called_once_with(timeout=3.5)
         genai_module.Client.assert_called_once_with(
             http_options=SimpleNamespace(
                 api_version="v1beta",
                 timeout=3500,
                 retry_options=SimpleNamespace(attempts=1),
+                httpx_client="guarded-http-client",
             )
         )
 

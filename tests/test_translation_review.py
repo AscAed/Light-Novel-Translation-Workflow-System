@@ -3402,7 +3402,19 @@ class TranslationReviewTests(unittest.TestCase):
             kwargs["stdout"] = subprocess.PIPE
             kwargs["stderr"] = subprocess.PIPE
             kwargs["text"] = True
-            return subprocess.run(argv, **kwargs)
+            child_env = os.environ.copy()
+            child_env["TRANSLATORAI_TEST_ALLOW_SYNTHETIC_CONTENT"] = "1"
+            kwargs["env"] = child_env
+            runner = (
+                "import builtins, runpy, sys; "
+                "builtins._TRANSLATORAI_SYNTHETIC_TEST_MODE = True; "
+                "script = sys.argv[1]; sys.argv = sys.argv[1:]; "
+                "runpy.run_path(script, run_name='__main__')"
+            )
+            return subprocess.run(
+                [argv[0], "-c", runner, *argv[1:]],
+                **kwargs,
+            )
 
         def dispatch(command, answers):
             translator_cli.dispatch(

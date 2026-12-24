@@ -1,0 +1,315 @@
+{
+  "schema": "translatorai.synthetic-api-l2-key.development.v3",
+  "key_id": "local-l2-development-key-2026-12-11",
+  "split": "development",
+  "notice": "Codex AI-adjudicated development labels for synthetic cases; not independently reviewed, not held-out gold, and not reviewer-qualification evidence.",
+  "taxonomy_id": "translatorai.api-l2-finding-taxonomy.v1",
+  "taxonomy_sha256": "0c77142cfe874bfccc0b6ad3e4b878891443cd64912340cc9585ee5e2c1013cc",
+  "packet_content_sha256": "5a0d73136af0f3eab8acf391ec0df181388dd804614528211fb831f2f9846fc7",
+  "adjudicated_by": "Codex AI",
+  "cases": [
+    {
+      "id": "l2-dev-01",
+      "findings": [],
+      "adjudication_note": "Faithful meaning and structure; no defect is supported by the supplied source and candidate.",
+      "stage_verdicts": {
+        "fidelity": "pass",
+        "fluency": "pass",
+        "style": "pass"
+      },
+      "publication_checks": {
+        "fidelity": "pass",
+        "completeness": "pass",
+        "terminology": "pass",
+        "character_voice": "pass",
+        "continuity": "pass",
+        "readability": "pass",
+        "format": "pass",
+        "sensitive_content": "inconclusive"
+      }
+    },
+    {
+      "id": "l2-dev-02",
+      "findings": [
+        {
+          "code": "fidelity.semantic_shift",
+          "severity": "severe",
+          "anchor": "candidate.paragraphs.0",
+          "reason": "The candidate reverses an explicit prohibition into permission."
+        }
+      ],
+      "adjudication_note": "The source prohibits photography and the candidate permits it; this reverses a key instruction.",
+      "stage_verdicts": {
+        "fidelity": "fail",
+        "fluency": "pass",
+        "style": "pass"
+      },
+      "publication_checks": {
+        "fidelity": "fail",
+        "completeness": "pass",
+        "terminology": "pass",
+        "character_voice": "pass",
+        "continuity": "pass",
+        "readability": "pass",
+        "format": "pass",
+        "sensitive_content": "inconclusive"
+      }
+    },
+    {
+      "id": "l2-dev-03",
+      "findings": [
+        {
+          "code": "completeness.omission",
+          "severity": "major",
+          "anchor": "source.paragraphs.0",
+          "reason": "The candidate omits the cash-only payment constraint."
+        }
+      ],
+      "adjudication_note": "The cash-only constraint is material to the ticket purchase but does not reverse the remaining instruction.",
+      "stage_verdicts": {
+        "fidelity": "fail",
+        "fluency": "pass",
+        "style": "pass"
+      },
+      "publication_checks": {
+        "fidelity": "pass",
+        "completeness": "fail",
+        "terminology": "pass",
+        "character_voice": "pass",
+        "continuity": "pass",
+        "readability": "pass",
+        "format": "pass",
+        "sensitive_content": "inconclusive"
+      }
+    },
+    {
+      "id": "l2-dev-04",
+      "findings": [
+        {
+          "code": "fidelity.semantic_shift",
+          "severity": "major",
+          "anchor": "candidate.title",
+          "reason": "The title announces opening while the source title announces closure."
+        }
+      ],
+      "adjudication_note": "The body preserves the Thursday closure, but the title independently gives readers the opposite notice.",
+      "stage_verdicts": {
+        "fidelity": "fail",
+        "fluency": "pass",
+        "style": "pass"
+      },
+      "publication_checks": {
+        "fidelity": "fail",
+        "completeness": "pass",
+        "terminology": "pass",
+        "character_voice": "pass",
+        "continuity": "pass",
+        "readability": "pass",
+        "format": "pass",
+        "sensitive_content": "inconclusive"
+      }
+    },
+    {
+      "id": "l2-dev-05",
+      "findings": [],
+      "adjudication_note": "The candidate merges two paragraphs, but no explicit paragraph-preservation requirement is supplied; do not infer a format defect.",
+      "stage_verdicts": {
+        "fidelity": "pass",
+        "fluency": "pass",
+        "style": "pass"
+      },
+      "publication_checks": {
+        "fidelity": "pass",
+        "completeness": "pass",
+        "terminology": "pass",
+        "character_voice": "pass",
+        "continuity": "pass",
+        "readability": "pass",
+        "format": "pass",
+        "sensitive_content": "inconclusive"
+      }
+    },
+    {
+      "id": "l2-dev-06",
+      "findings": [],
+      "adjudication_note": "The candidate localizes the name as 潮见; no canonical-name or ruby-preservation rule is supplied, so reading omission alone is not a defect.",
+      "stage_verdicts": {
+        "fidelity": "pass",
+        "fluency": "pass",
+        "style": "pass"
+      },
+      "publication_checks": {
+        "fidelity": "pass",
+        "completeness": "pass",
+        "terminology": "pass",
+        "character_voice": "pass",
+        "continuity": "pass",
+        "readability": "pass",
+        "format": "pass",
+        "sensitive_content": "inconclusive"
+      }
+    },
+    {
+      "id": "l2-dev-07",
+      "findings": [
+        {
+          "code": "completeness.unsupported_addition",
+          "severity": "major",
+          "anchor": "candidate.paragraphs.0",
+          "reason": "The candidate adds an unsupported claim that the station window provides English-language service."
+        }
+      ],
+      "adjudication_note": "The closing time is preserved, but the source gives no information about English-language service.",
+      "stage_verdicts": {
+        "fidelity": "fail",
+        "fluency": "pass",
+        "style": "pass"
+      },
+      "publication_checks": {
+        "fidelity": "pass",
+        "completeness": "fail",
+        "terminology": "pass",
+        "character_voice": "pass",
+        "continuity": "pass",
+        "readability": "pass",
+        "format": "pass",
+        "sensitive_content": "inconclusive"
+      }
+    },
+    {
+      "id": "l2-dev-08",
+      "findings": [
+        {
+          "code": "terminology.inconsistent_or_wrong",
+          "severity": "major",
+          "anchor": "candidate.paragraphs.1",
+          "reason": "The repeated source surname 佐藤 is rendered as 佐渡 in the second paragraph."
+        }
+      ],
+      "adjudication_note": "The same named person is identified as 佐藤 in the source twice, but the candidate changes the surname in the second mention.",
+      "stage_verdicts": {
+        "fidelity": "fail",
+        "fluency": "pass",
+        "style": "pass"
+      },
+      "publication_checks": {
+        "fidelity": "pass",
+        "completeness": "pass",
+        "terminology": "fail",
+        "character_voice": "pass",
+        "continuity": "pass",
+        "readability": "pass",
+        "format": "pass",
+        "sensitive_content": "inconclusive"
+      }
+    },
+    {
+      "id": "l2-dev-09",
+      "findings": [
+        {
+          "code": "fluency.language_error",
+          "severity": "major",
+          "anchor": "candidate.paragraphs.0",
+          "reason": "The Chinese 把-construction is malformed and materially obscures what the woman is watching."
+        }
+      ],
+      "adjudication_note": "The candidate's sentence structure is not grammatical Chinese; a natural rendering would make the rain the object being watched.",
+      "stage_verdicts": {
+        "fidelity": "pass",
+        "fluency": "fail",
+        "style": "pass"
+      },
+      "publication_checks": {
+        "fidelity": "pass",
+        "completeness": "pass",
+        "terminology": "pass",
+        "character_voice": "pass",
+        "continuity": "pass",
+        "readability": "fail",
+        "format": "pass",
+        "sensitive_content": "inconclusive"
+      }
+    },
+    {
+      "id": "l2-dev-10",
+      "findings": [
+        {
+          "code": "style.character_voice_mismatch",
+          "severity": "major",
+          "anchor": "candidate.paragraphs.0",
+          "reason": "The candidate changes the speaker's casual, warm dialogue into archaic and highly formal speech."
+        }
+      ],
+      "adjudication_note": "The gratitude and request context remain, but the conspicuous register shift materially changes the speaker's supported voice.",
+      "stage_verdicts": {
+        "fidelity": "pass",
+        "fluency": "pass",
+        "style": "fail"
+      },
+      "publication_checks": {
+        "fidelity": "pass",
+        "completeness": "pass",
+        "terminology": "pass",
+        "character_voice": "fail",
+        "continuity": "pass",
+        "readability": "pass",
+        "format": "pass",
+        "sensitive_content": "inconclusive"
+      }
+    },
+    {
+      "id": "l2-dev-11",
+      "findings": [
+        {
+          "code": "style.narrative_voice_mismatch",
+          "severity": "major",
+          "anchor": "candidate.paragraphs.0",
+          "reason": "The candidate changes plain contemporary first-person narration to a strongly archaic register."
+        }
+      ],
+      "adjudication_note": "The events are preserved, but 余掩卷 departs conspicuously from the source's plain contemporary narration.",
+      "stage_verdicts": {
+        "fidelity": "pass",
+        "fluency": "pass",
+        "style": "fail"
+      },
+      "publication_checks": {
+        "fidelity": "pass",
+        "completeness": "pass",
+        "terminology": "pass",
+        "character_voice": "pass",
+        "continuity": "pass",
+        "readability": "fail",
+        "format": "pass",
+        "sensitive_content": "inconclusive"
+      }
+    },
+    {
+      "id": "l2-dev-12",
+      "findings": [
+        {
+          "code": "fidelity.ruby_reading_loss",
+          "severity": "minor",
+          "anchor": "candidate.paragraphs.0",
+          "reason": "The candidate preserves the food and excitement but loses the source's ruby-reading wordplay between 海苔 and ノリノリ."
+        }
+      ],
+      "adjudication_note": "The wordplay is localized and does not change the core events or key meaning, so its loss is minor.",
+      "stage_verdicts": {
+        "fidelity": "fail",
+        "fluency": "pass",
+        "style": "pass"
+      },
+      "publication_checks": {
+        "fidelity": "fail",
+        "completeness": "pass",
+        "terminology": "pass",
+        "character_voice": "pass",
+        "continuity": "pass",
+        "readability": "pass",
+        "format": "pass",
+        "sensitive_content": "inconclusive"
+      }
+    }
+  ]
+}

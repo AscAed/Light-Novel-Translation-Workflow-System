@@ -37,7 +37,9 @@ from knowledge_cost_budget import (
 )
 from knowledge_batching import validate_batch_budget
 from knowledge_extraction_execution import find_unresolved_synthesis_requests
+from local_bundle_translation_plan import verify_local_bundle_resume
 from translation_plan_approval import (
+    load_translation_plan,
     verify_approval_receipt,
     verify_plan_review_template,
 )
@@ -133,6 +135,12 @@ COMMANDS = (
         "translation-plan-save",
     ),
     Command(
+        "local-bundle-translation-plan",
+        "从本地 verified bundle 创建翻译计划",
+        "从当前 local v2 bundle 派生映射并排他新建 provider-free 计划。",
+        "local-bundle-translation-plan",
+    ),
+    Command(
         "translation-review-template",
         "生成计划审核模板",
         "核验人读版映射并排他新建待审模板。",
@@ -185,6 +193,12 @@ COMMANDS = (
         "执行已批准的翻译计划",
         "预检来源与审批回执后，单独确认 Provider 翻译调用。",
         "translation-run",
+    ),
+    Command(
+        "local-bundle-translation-run",
+        "执行已批准的本地 bundle 计划",
+        "重新核验 local v2 bundle、review 和审批后，单独确认 Provider 调用。",
+        "local-bundle-translation-run",
     ),
     Command(
         "translation-ai-review",
@@ -1381,6 +1395,118 @@ def _run_translation_plan(
     )
 
 
+def _run_local_bundle_translation_plan(
+    process_runner: Callable[..., subprocess.CompletedProcess],
+    input_fn: Callable[[str], str],
+    output: TextIO,
+    project_context: dict[str, str] | None = None,
+) -> None:
+    try:
+        values = {
+            "source_root": _prompt_path(
+                input_fn,
+                "来源归档根目录",
+                _project_default(project_context, "source_root"),
+            ),
+            "catalog": _prompt_path(
+                input_fn,
+                "local v2 catalog 相对来源根目录路径",
+                _project_default(project_context, "catalog"),
+            ),
+            "checkpoint": _prompt_path(
+                input_fn,
+                "完整 checkpoint 相对来源根目录路径",
+                _project_default(project_context, "checkpoint"),
+            ),
+            "bundle_set": _prompt_path(
+                input_fn,
+                "verified bundle-set 相对来源根目录路径",
+                _project_default(project_context, "bundle_set"),
+            ),
+            "human_root": _prompt_path(
+                input_fn,
+                "人读版目录",
+                _project_default(project_context, "human_root"),
+            ),
+            "ai_root": _prompt_path(
+                input_fn,
+                "AI 版目录",
+                _project_default(project_context, "ai_root"),
+            ),
+            "translation_root": _prompt_path(
+                input_fn,
+                "译文输出根目录",
+                _project_default(project_context, "translation_root"),
+            ),
+        }
+        values["manifest"] = _text_with_default(
+            input_fn,
+            "来源 manifest 相对路径",
+            _project_default(project_context, "manifest", "source_manifest.json"),
+        )
+        values["edition_manifest"] = _text_with_default(
+            input_fn,
+            "双版本 manifest 相对路径",
+            _project_default(
+                project_context,
+                "edition_manifest",
+                "source_editions_manifest.json",
+            ),
+        )
+        output_path = _prompt_path(input_fn, "新计划 JSON 输出路径")
+    except KeyboardInterrupt:
+        print("已取消本地 bundle 翻译计划创建。", file=output)
+        return
+
+    if not all(values.values()) or not output_path:
+        print("必填路径为空，已取消本地 bundle 翻译计划创建。", file=output)
+        return
+    arguments = []
+    for key, option in (
+        ("source_root", "--source-root"),
+        ("catalog", "--catalog"),
+        ("checkpoint", "--checkpoint"),
+        ("bundle_set", "--bundle-set"),
+        ("human_root", "--human-root"),
+        ("ai_root", "--ai-root"),
+        ("translation_root", "--translation-root"),
+        ("manifest", "--manifest"),
+        ("edition_manifest", "--edition-manifest"),
+    ):
+        arguments.extend((option, values[key]))
+    arguments.extend(("--output", output_path))
+    created = _run_confirmed_create_only_script(
+        "prepare_local_bundle_translation_plan.py",
+        arguments,
+        (
+            "从当前 verified local v2 AI bundle 派生全话映射并排他新建计划；"
+            "计划摘要绑定 bundle-set 与 AI bundle。只读核验阶段不读取项目配置/凭据、"
+            "不联网、不调用 Provider、不包含来源正文。人读/AI 语义决定仍须独立审阅。"
+            f"\n来源：{values['source_root']}\ncatalog：{values['catalog']}"
+            f"\nbundle-set：{values['bundle_set']}\n输出：{output_path}"
+        ),
+        "本地 bundle 翻译计划创建",
+        output_path,
+        process_runner,
+        input_fn,
+        output,
+    )
+    if created and project_context is not None:
+        project_context["translation_plan"] = output_path
+        project_context["human_index"] = _join_path_preserving_style(
+            values["human_root"],
+            "SOURCE_MAP.json",
+        )
+        for key in (
+            "translation_review",
+            "translation_review_template",
+            "translation_review_working",
+            "approval_receipt",
+        ):
+            project_context.pop(key, None)
+        print("已将本地 bundle 计划路径保存在当前会话上下文。", file=output)
+
+
 def _run_translation_review_template(
     process_runner: Callable[..., subprocess.CompletedProcess],
     input_fn: Callable[[str], str],
@@ -2288,6 +2414,32 @@ def _run_translation_execution(
     output: TextIO,
     project_context: dict[str, str] | None = None,
 ) -> None:
+    local_plan_path = _project_default(project_context, "translation_plan")
+    if local_plan_path:
+        if not Path(local_plan_path).is_file():
+            print(
+                "当前会话中的翻译计划不存在；未启动 Provider 翻译。",
+                file=output,
+            )
+            return
+        try:
+            saved_plan = load_translation_plan(local_plan_path)
+        except (OSError, UnicodeError, TypeError, ValueError):
+            print("当前会话中的翻译计划无效；未启动 Provider 翻译。", file=output)
+            return
+        if isinstance(saved_plan, dict) and isinstance(
+            saved_plan.get("verified_book_bundle"), dict
+        ):
+            _run_local_bundle_translation_execution(
+                process_runner,
+                input_fn,
+                output,
+                project_context,
+                plan_path=local_plan_path,
+                saved_plan=saved_plan,
+            )
+            return
+
     try:
         source_root = _prompt_path(
             input_fn,
@@ -2560,6 +2712,284 @@ def _run_translation_execution(
         project_context["ai_root"] = ai_root
         project_context["manifest"] = manifest
         project_context["edition_manifest"] = edition_manifest
+        project_context["approval_receipt"] = approval_receipt
+    print("翻译命令已完成；请按输出中的 run 状态继续审核与发布。", file=output)
+
+
+def _run_local_bundle_translation_execution(
+    process_runner: Callable[..., subprocess.CompletedProcess],
+    input_fn: Callable[[str], str],
+    output: TextIO,
+    project_context: dict[str, str] | None,
+    *,
+    plan_path: str | None = None,
+    saved_plan: dict | None = None,
+) -> None:
+    if plan_path is None:
+        try:
+            plan_path = _prompt_path(
+                input_fn,
+                "已审批的 local bundle 翻译计划 JSON 路径",
+                _project_default(project_context, "translation_plan"),
+            )
+        except KeyboardInterrupt:
+            print("已取消翻译执行。", file=output)
+            return
+    if not plan_path:
+        print("计划路径为空，已取消 local bundle 翻译执行。", file=output)
+        return
+    if saved_plan is None:
+        try:
+            saved_plan = load_translation_plan(plan_path)
+        except (OSError, UnicodeError, TypeError, ValueError):
+            print("local bundle 翻译计划无效；未启动 Provider 翻译。", file=output)
+            return
+    if not isinstance(saved_plan.get("verified_book_bundle"), dict):
+        print("该计划未绑定 verified local bundle；未启动 Provider 翻译。", file=output)
+        return
+    bundle = saved_plan["verified_book_bundle"]
+    human_index_path = _join_path_preserving_style(
+        bundle["human_root"],
+        "SOURCE_MAP.json",
+    )
+    try:
+        config_file = _prompt_path(input_fn, "项目 JSON 配置文件路径")
+        approval_receipt = _prompt_path(
+            input_fn,
+            "匹配当前 local bundle 计划的审批回执 JSON 路径",
+            _project_default(project_context, "approval_receipt"),
+        )
+        review_path = _prompt_path(
+            input_fn,
+            "与审批回执绑定的当前完整内容审核 JSON 路径",
+            _project_default(
+                project_context,
+                "translation_review_working",
+                _project_default(project_context, "translation_review"),
+            ),
+        )
+        run_id = input_fn(
+            "恢复已有 32 位 run ID（留空创建新 run）> "
+        ).strip()
+        planned_episodes = saved_plan.get("episodes")
+        planned_episode_ids = (
+            [
+                episode.get("episode_id")
+                for episode in planned_episodes
+                if isinstance(episode, dict)
+            ]
+            if isinstance(planned_episodes, list)
+            else []
+        )
+        if (
+            not planned_episode_ids
+            or len(planned_episode_ids) != len(planned_episodes)
+            or any(
+                not isinstance(episode_id, str) or not episode_id
+                for episode_id in planned_episode_ids
+            )
+            or len(planned_episode_ids) != len(set(planned_episode_ids))
+        ):
+            print("计划中的话目列表无效；未启动 Provider 翻译。", file=output)
+            return
+        scope_text = input_fn(
+            "本次执行 episode ID（逗号分隔；输入 all 执行计划全部 "
+            f"{len(planned_episode_ids)} 话；留空取消）> "
+        ).strip()
+    except KeyboardInterrupt:
+        print("已取消翻译执行。", file=output)
+        return
+
+    if not all((config_file, approval_receipt, review_path)):
+        print("必填项为空，已取消翻译执行。", file=output)
+        return
+    if not scope_text:
+        print("未选择执行话目，已取消；Provider 未被调用。", file=output)
+        return
+    if scope_text.casefold() == "all":
+        selected_episode_ids = planned_episode_ids
+    else:
+        selected_episode_ids = [
+            episode_id.strip()
+            for episode_id in scope_text.split(",")
+        ]
+        if (
+            any(not episode_id for episode_id in selected_episode_ids)
+            or len(selected_episode_ids) != len(set(selected_episode_ids))
+            or not set(selected_episode_ids) <= set(planned_episode_ids)
+        ):
+            print("执行话目必须是计划中的唯一 episode ID；未启动 Provider 翻译。", file=output)
+            return
+    if run_id and not re.fullmatch(r"[0-9a-f]{32}", run_id):
+        print("run ID 必须是 32 位小写十六进制；未启动翻译。", file=output)
+        return
+
+    script = REPO_ROOT / "scripts" / "run_kakuyomu_workflow.py"
+    if not script.is_file():
+        print("翻译工作流入口不存在。", file=output)
+        return
+    plan_arguments = [
+        "--source-root",
+        saved_plan["source_root"],
+        "--translation-root",
+        saved_plan["translation_root"],
+        "--local-bundle-plan",
+        plan_path,
+        "--plan-only",
+    ]
+    try:
+        plan_result = process_runner(
+            [sys.executable, str(script), *plan_arguments],
+            cwd=str(REPO_ROOT),
+            check=False,
+            shell=False,
+            stdin=None,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        plan = json.loads(plan_result.stdout)
+        blocked_plan = isinstance(plan, dict) and plan.get("status") == "blocked"
+        if (
+            not isinstance(plan, dict)
+            or plan.get("status") not in {"ready_for_review", "blocked"}
+            or plan.get("source_text_included") is not False
+            or plan.get("network_requests") != 0
+            or plan.get("provider_calls") != 0
+            or plan.get("filesystem_writes") != 0
+            or not isinstance(plan.get("episodes"), list)
+            or plan_result.returncode != (2 if blocked_plan else 0)
+        ):
+            raise ValueError
+        if blocked_plan:
+            if plan["plan_sha256"] != saved_plan["plan_sha256"]:
+                raise ValueError
+            with open_regular_file(config_file) as config_stream:
+                config = json.load(config_stream)
+            workspace = (
+                config.get("WORKSPACE_DIR") if isinstance(config, dict) else None
+            )
+            if not isinstance(workspace, str) or not workspace:
+                raise ValueError
+            verify_local_bundle_resume(plan, selected_episode_ids, workspace)
+        _, current_review_sha256 = verify_plan_review_template(
+            review_path,
+            saved_plan if blocked_plan else plan,
+            human_index_path,
+            require_complete=True,
+        )
+        approval = verify_approval_receipt(
+            approval_receipt,
+            plan,
+            current_review_sha256=current_review_sha256,
+        )
+    except (
+        KeyError,
+        OSError,
+        UnicodeError,
+        TypeError,
+        json.JSONDecodeError,
+        ValueError,
+    ):
+        print(
+            f"local bundle 计划、review 或审批回执预检未通过"
+            f"（退出码：{getattr(locals().get('plan_result'), 'returncode', 'unknown')}）；"
+            "未启动 Provider 翻译。",
+            file=output,
+        )
+        return
+
+    episode_count = plan.get("episode_count")
+    if (
+        isinstance(episode_count, bool)
+        or not isinstance(episode_count, int)
+        or episode_count != len(plan["episodes"])
+    ):
+        print("local bundle 计划摘要无效；未启动 Provider 翻译。", file=output)
+        return
+    arguments = [
+        "--source-root",
+        saved_plan["source_root"],
+        "--translation-root",
+        saved_plan["translation_root"],
+        "--local-bundle-plan",
+        plan_path,
+        "--config",
+        config_file,
+        "--approval-receipt",
+        approval_receipt,
+        "--review",
+        review_path,
+        "--human-index",
+        human_index_path,
+    ]
+    if run_id:
+        arguments.extend(("--run-id", run_id))
+    for episode_id in selected_episode_ids:
+        arguments.extend(("--episode-id", episode_id))
+    print(
+        f"本地预检通过：本次选择 {len(selected_episode_ids)}/{episode_count} 话 "
+        f"（{', '.join(selected_episode_ids)}），计划 SHA-256 "
+        f"{plan['plan_sha256']}；审批回执由 {approval['approved_by']} 提交。"
+        f"\n来源：{saved_plan['source_root']}\\{saved_plan['catalog']}"
+        f"\nAI 正文目录：{bundle['ai_root']}"
+        f"\n配置：{config_file}\n译文发布根目录：{saved_plan['translation_root']}"
+        "\n执行会重验 local catalog、verified bundle、内容审核、审批及知识门禁；"
+        "读取 AI 正文并按项目配置发送给 Provider，输出写入受控 run 草稿。"
+        "如启用独立 Gemini Decision 路由，它可能接收当前正文和审核过的 TM 候选。"
+        "不会访问 Kakuyomu；保存的 API 凭据不会显示在此摘要中。",
+        file=output,
+    )
+    try:
+        confirmation = input_fn(
+            "确认将上述数据发送给已配置的 Provider 并创建或恢复该 run？"
+            "输入 yes 确认 > "
+        ).strip().casefold()
+    except KeyboardInterrupt:
+        print("已取消；Provider 未被调用。", file=output)
+        return
+    if confirmation != "yes":
+        print("已取消；Provider 未被调用。", file=output)
+        return
+    provider_runner = _process_runner_with_saved_profile(
+        process_runner,
+        input_fn,
+        output,
+    )
+    if provider_runner is None:
+        return
+    try:
+        result = provider_runner(
+            [sys.executable, str(script), *arguments],
+            cwd=str(REPO_ROOT),
+            check=False,
+            shell=False,
+            stdin=None,
+            stdout=None,
+            stderr=None,
+        )
+    except (KeyboardInterrupt, OSError, ValueError, subprocess.SubprocessError):
+        print(
+            "翻译运行状态不确定；检查 Workflow/Runs、译文草稿和翻译记忆后再恢复，"
+            "不要自动创建新 run。",
+            file=output,
+        )
+        return
+    if result.returncode:
+        print(
+            f"翻译运行未完成（退出码：{result.returncode}）；检查 run 状态和草稿后再恢复。",
+            file=output,
+        )
+        return
+    if project_context is not None:
+        project_context["source_root"] = saved_plan["source_root"]
+        project_context["catalog"] = saved_plan["catalog"]
+        project_context["translation_root"] = saved_plan["translation_root"]
+        project_context["ai_root"] = bundle["ai_root"]
+        project_context["manifest"] = saved_plan["manifest"]
+        project_context["edition_manifest"] = saved_plan["source_edition"][
+            "manifest"
+        ]
         project_context["approval_receipt"] = approval_receipt
     print("翻译命令已完成；请按输出中的 run 状态继续审核与发布。", file=output)
 
@@ -4114,6 +4544,13 @@ def _normalize_relative_path_arguments(arguments: list[str]) -> list[str]:
             continue
         normalized[index + 1] = value.replace("\\", "/")
     return normalized
+
+
+def _join_path_preserving_style(root: str, child: str) -> str:
+    windows_path = PureWindowsPath(root)
+    if windows_path.drive or ("\\" in root and "/" not in root):
+        return str(windows_path / child)
+    return str(Path(root) / child)
 
 
 def _process_runner_with_relative_path_normalization(
@@ -7407,6 +7844,13 @@ def dispatch(
             project_context,
             save=True,
         )
+    elif name == "local-bundle-translation-plan":
+        _run_local_bundle_translation_plan(
+            process_runner,
+            input_fn,
+            output,
+            project_context,
+        )
     elif name == "translation-review-template":
         _run_translation_review_template(
             process_runner,
@@ -7465,6 +7909,13 @@ def dispatch(
         )
     elif name == "translation-run":
         _run_translation_execution(
+            process_runner,
+            input_fn,
+            output,
+            project_context,
+        )
+    elif name == "local-bundle-translation-run":
+        _run_local_bundle_translation_execution(
             process_runner,
             input_fn,
             output,
