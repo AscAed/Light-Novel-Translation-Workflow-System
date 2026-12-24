@@ -1493,8 +1493,9 @@ def _run_local_bundle_translation_plan(
     )
     if created and project_context is not None:
         project_context["translation_plan"] = output_path
-        project_context["human_index"] = str(
-            Path(values["human_root"]) / "SOURCE_MAP.json"
+        project_context["human_index"] = _join_path_preserving_style(
+            values["human_root"],
+            "SOURCE_MAP.json",
         )
         for key in (
             "translation_review",
@@ -2747,7 +2748,10 @@ def _run_local_bundle_translation_execution(
         print("该计划未绑定 verified local bundle；未启动 Provider 翻译。", file=output)
         return
     bundle = saved_plan["verified_book_bundle"]
-    human_index_path = str(Path(bundle["human_root"]) / "SOURCE_MAP.json")
+    human_index_path = _join_path_preserving_style(
+        bundle["human_root"],
+        "SOURCE_MAP.json",
+    )
     try:
         config_file = _prompt_path(input_fn, "项目 JSON 配置文件路径")
         approval_receipt = _prompt_path(
@@ -4540,6 +4544,13 @@ def _normalize_relative_path_arguments(arguments: list[str]) -> list[str]:
             continue
         normalized[index + 1] = value.replace("\\", "/")
     return normalized
+
+
+def _join_path_preserving_style(root: str, child: str) -> str:
+    windows_path = PureWindowsPath(root)
+    if windows_path.drive or windows_path.root or ("\\" in root and "/" not in root):
+        return str(windows_path / child)
+    return str(Path(root) / child)
 
 
 def _process_runner_with_relative_path_normalization(

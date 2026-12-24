@@ -126,6 +126,23 @@ def _create_unknown_synthesis_attempt(candidate_dir, *, checkpointed=False):
 
 
 class TranslatorCliTests(unittest.TestCase):
+    def test_join_path_preserves_windows_and_native_posix_styles(self):
+        self.assertEqual(
+            translator_cli._join_path_preserving_style(
+                "D:\\HumanEdition",
+                "SOURCE_MAP.json",
+            ),
+            "D:\\HumanEdition\\SOURCE_MAP.json",
+        )
+        posix_root = "/tmp/human-edition"
+        self.assertEqual(
+            translator_cli._join_path_preserving_style(
+                posix_root,
+                "SOURCE_MAP.json",
+            ),
+            str(Path(posix_root) / "SOURCE_MAP.json"),
+        )
+
     def setUp(self):
         self.profile_directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.profile_directory.cleanup)
