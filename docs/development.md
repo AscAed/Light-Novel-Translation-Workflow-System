@@ -11,8 +11,9 @@
 
 - `发现与影响` 独立 AI 复核确认，只设置 `TRANSLATORAI_TEST_ALLOW_SYNTHETIC_CONTENT=1` 就能让本地发布门禁返回通过摘要；该环境值不要求 runner 身份或 loopback 标记。真实 Provider 网络请求仍由独立网络门禁拒绝，但本地发布入口可被环境变量单独绕过。
 - `修复` `_test_content_enabled()` 与 `_test_loopback_enabled()` 现在都要求当前 Python 进程存在仓库 synthetic test runner 设置的 `builtins` 标记。环境变量可在 runner 模式中拒绝测试放行，但单独设置环境变量不能开启内容、发布或 loopback 许可。CLI 子进程测试通过测试 bootstrap 显式进入 runner 模式。
-- `回归` 新用例先在仅设置两个环境标记、清除进程内 runner 标记时失败，再在修复后通过；`tests.test_outbound_content_safety` 14 项通过，`tests.test_translation_review` 83 项运行、1 项 Windows 能力跳过、0 失败。E2E 子进程现在通过专用测试 bootstrap 设置进程内 runner 标记；全量单测、loopback E2E 与双平台 CI 结果待本节后续补记。
-- `当前 checkout 验证` 定向安全/翻译审核 runner 共 97 项通过、1 项 Windows 能力跳过；整仓 `.venv\Scripts\python.exe scripts\run_unit_tests.py` 为 2,018 项运行、11 项跳过、0 失败；`.venv\Scripts\python.exe tests\run_tests.py` 为 8 项 loopback E2E 通过。相关 Python `py_compile` 与 `git diff --check` 通过。该结果来自当前未提交工作树，尚未由远端 CI 验证。
+- `回归` 新用例先在仅设置两个环境标记、清除进程内 runner 标记时失败，再在修复后通过；`tests.test_outbound_content_safety` 14 项通过，`tests.test_translation_review` 83 项运行、1 项 Windows 能力跳过、0 失败。E2E 子进程现在通过专用测试 bootstrap 设置进程内 runner 标记；全量单测、loopback E2E 与双平台 CI 结果见下一条当前 checkout 记录。
+- `当前 checkout 验证` 定向安全/翻译审核 runner 共 97 项通过、1 项 Windows 能力跳过；整仓 `.venv\Scripts\python.exe scripts\run_unit_tests.py` 为 2,018 项运行、11 项跳过、0 失败；`.venv\Scripts\python.exe tests\run_tests.py` 为 8 项 loopback E2E 通过。相关 Python `py_compile` 与 `git diff --check` 通过。当前 HEAD `c85bc74` 已由 GitHub Actions run `51621671445` 在 Ubuntu/Windows Python 3.14 重新验证。
+- `当前 PR 收尾` PR #72 为 ready/open，`mergeable=CLEAN`，GitHub `reviewDecision` 为空。使用当前 PAT 提交正式批准、请求 Copilot review 和合并均返回 `403 Resource not accessible by personal access token`，因此未把 PR 记录为已审批或已合并。
 
 ## 2026-12-24 `a95de8d` 最终路径修复与双平台 CI
 
@@ -20,7 +21,7 @@
 - `修复` PR #72 的首轮 CI 确认 `tokenizers 1.0.0` 与项目调用的 0.x truncation API 不兼容，并发现 local bundle 在 Linux 将 Windows `human_root` 拼成混合分隔符。将依赖限定为 `tokenizers>=0.23.3,<1`，并按输入路径风格构造 `SOURCE_MAP.json` 路径。第一次修复在 Ubuntu 暴露 `PureWindowsPath.root` 将 `/tmp/...` 误判为 Windows 路径；移除该条件后，POSIX 根路径使用本机 `Path`，Windows 盘符或反斜杠路径继续使用 `PureWindowsPath`。
 - `本机验证` `.venv\Scripts\python.exe scripts\run_unit_tests.py`：2,017 项，11 skip，0 fail，236.558 秒；路径与 local bundle 定向测试 3 项通过；`pip check`、相关文件 `py_compile`、`git diff --check` 通过。`.venv\Scripts\python.exe tests\run_tests.py` 在 `b0859f4` 运行 8 项通过（262.620 秒）；最终 `a95de8d` 在 CI 两平台重新运行 E2E。
 - `CI` GitHub Actions run `51605336681` 绑定 `a95de8d`：Ubuntu Python 3.14 单测与 loopback E2E 通过（3m04s）；Windows Python 3.14 单测与 loopback E2E 通过（6m55s）。较早 run `51603215494` 的 Ubuntu 单测曾失败于 POSIX path assertion；已在 `a95de8d` 修复并由上述 run 验证。
-- `PR` #72 仍为 draft/open；CI 全绿，但 GitHub `reviewDecision` 为空。规格要求的独立正式人类审批仍未取得，因此未标记 ready、未合并。AI adjudication 不替代人类计划审批或 PR review。
+- `PR` 当时 #72 为 draft/open；CI 全绿，但 GitHub `reviewDecision` 为空。该段是历史快照，当前 PR 状态见本文件顶部的当前 PR 收尾记录。AI adjudication 不替代人类计划审批或 PR review。
 - `依赖审计边界` 本机 venv 漏洞扫描与许可证元数据复核见本文件顶部最新记录；全量许可证文本和分发义务审查仍未完成。
 - `项目边界` 未访问凭据、未发送真实 Provider 请求、未运行本地 AI。API L2 qualification、production issuer、bundle-bound reviewed full-book Knowledge、真实翻译及 AI/reader/EPUB 验收仍未完成；生产门禁 fail-closed。既有 9 与 7 个已消费 intents 不恢复、不重放；任何新 API batch 仍需单独明确授权。
 

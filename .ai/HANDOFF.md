@@ -1,20 +1,20 @@
 # 工作交接
 
-## 2026-12-24 当前断点：合成安全 runner 修复与本地回归
+## 2026-12-25 当前断点：合成安全 runner 修复与 PR 收尾
 
-- `Git` 分支 `codex/translation-workflow-audit-20261117`，HEAD `da771630ef5dcdf923f2e985c3aec10ed3087eec`，工作树包含本轮修复和文档同步的未提交修改。已保留此前工作，不读取或修改凭据和 ignored 作品数据。
+- `Git` 分支 `codex/translation-workflow-audit-20261117`，HEAD `c85bc7414e0009bf8dbfaf6f09f1f6c5fc0bf11b`，工作树只包含本轮文档同步的待提交修改。已保留此前工作，不读取或修改凭据和 ignored 作品数据。
 - `修复` `outbound_content_safety.py` 要求 synthetic 环境开关同时具备进程内测试 runner 标记；`tests/_run_script_with_synthetic_mode.py` 为 E2E 子进程和 CLI 派生脚本设置该标记；`tests/test_e2e.py` 使用该 bootstrap；安全测试和翻译审核测试覆盖 env-only 拒绝。
 - `验证` 定向安全/翻译审核 97 项通过、1 项 Windows 能力跳过；整仓单测 2,018 项运行、11 项跳过、0 失败；loopback E2E 8 项通过；相关 Python `py_compile` 与 `git diff --check` 通过。E2E 日志中的拒绝和对齐错误为预期失败注入，runner 最终 exit 0。
-- `文档` README、项目现状和开发记录已同步当前本地验证与远端 CI 边界。远端 CI 仍只验证旧的已推送 HEAD，不能替代本地未提交改动的 CI。
-- `PR` PR #72 仍为 draft/open，`mergeable=CLEAN`，但 GitHub `reviewDecision` 为空。下一步先复查完整 diff、提交并通过 Clash 代理推送，等待新 HEAD 的 CI，再按 GitHub 权限处理 ready/review/merge。不要把 AI 复核当作正式 GitHub 审批。
-- `继续命令` `git status --short --branch; git diff --check; .venv\Scripts\python.exe scripts\run_unit_tests.py; .venv\Scripts\python.exe tests\run_tests.py`
+- `文档` README、项目现状和开发记录已同步当前 checkout、远端 CI 与 GitHub 权限边界。
+- `PR` PR #72 当前为 ready/open，HEAD `c85bc74`，`mergeable=CLEAN`，GitHub `reviewDecision` 为空；run `51621671445` 的 Ubuntu/Windows 任务均通过。正式批准、Copilot review 请求和合并均被当前 PAT 以 `403 Resource not accessible by personal access token` 拒绝，不能把 PR 记录为已审批或已合并。不要把 AI adjudication 当作正式 GitHub 审批。
+- `继续命令` `git status --short --branch; git diff --check; gh pr view 72 --json state,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup`
 
-## 2026-12-24 最新状态：跨平台路径修复与 PR CI
+## 2026-12-24 历史状态：跨平台路径修复与 PR CI
 
 - `Git` 最近验证的代码提交为 `a95de8dafc05de11da93564e085e7322480e09f6`；本轮后续只同步文档状态。分支为 `codex/translation-workflow-audit-20261117`。
 - `修复` tokenizer 依赖限定在 0.x，local bundle SOURCE_MAP 路径按 Windows/POSIX 风格拼接；首次 Linux 路径修复暴露的 POSIX root 误判已修正。
 - `验证` 全量单测 2,017 项、11 skip、0 fail；本机定向路径用例 3 项通过；GitHub Actions run `51605336681` 的 Ubuntu/Windows Python 3.14 单测与 loopback E2E 均通过。详细依据见[开发记录](../docs/development.md#2026-12-24-a95de8d-最终路径修复与双平台-ci)。
-- `PR` PR #72 draft/open；最近验证代码的 CI run `51605336681` 全绿，当前改动为文档同步。GitHub `reviewDecision` 为空。规格要求的独立正式人类审批尚未取得；不将 AI adjudication 作为替代，不标记 ready、不合并。历史 PR #71 已合并，但合并后没有可补记的正式审批。
+- `PR` 当时 PR #72 为 draft/open；CI run `51605336681` 全绿，GitHub `reviewDecision` 为空。该段是历史快照，当前 PR 状态见上方 2026-12-25 记录。
 - `配置事故核验` 误指的 `C:\Users\AscAed\serena_config.yml` 当前不存在；另一个 `C:\Users\AscAed\.serena\serena_config.yml` 仅核对了文件元数据，未读取或修改。没有已知可信备份，不能安全恢复或重建配置。
 - `剩余审计限制` 当前 Windows venv 的 `pip-audit` 未发现已知漏洞；50 个 distribution 均至少有一类许可证元数据，但许可证全文和分发义务仍未逐项核验，仓库也没有 lockfile。API L2 qualification、production issuer、bundle-bound reviewed full-book Knowledge 及真实内容质量验收仍未完成，生产门禁 fail-closed。
 - `下一步` 新 API batch 需另行明确授权并使用 fresh artifacts；不得恢复或重放已消耗的 9 与 7 个 intents。PR #72 需独立正式审批后再评估合并。其余门槛见[路线图](../docs/roadmap.md)。

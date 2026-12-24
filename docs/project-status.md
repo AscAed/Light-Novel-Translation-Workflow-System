@@ -2,11 +2,11 @@
 
 本页只记录当前代码、仓库配置和明确标注日期的数据状态。历史验证明细见[历史文档索引](history/README.md)。
 
-## 2026-12-24 当前工作树：合成安全 runner 修复
+## 2026-12-25 当前 checkout：合成安全 runner 修复与 PR 收尾
 
 - `已修复` 内容安全测试的环境变量不能单独开启 synthetic content、publication 或 loopback 许可；这些开关仍要求当前进程设置仓库测试 runner 标记。E2E 子进程及其 CLI 派生脚本现在通过专用测试 bootstrap 继承该标记，生产 CLI 的授权逻辑未放宽。
 - `已验证（本地）` `.venv\Scripts\python.exe scripts\_run_unittest_with_synthetic_mode.py tests.test_outbound_content_safety tests.test_translation_review -q`：97 项通过、1 项 Windows 能力跳过；`.venv\Scripts\python.exe scripts\run_unit_tests.py`：2,018 项运行、11 项跳过、0 失败；`.venv\Scripts\python.exe tests\run_tests.py`：8 项通过。请求只到本机 loopback mock。
-- `Git 边界` 以上修复仍在当前工作树未提交修改中；PR #72 远端 CI 仍绑定已推送的 `da771630ef5dcdf923f2e985c3aec10ed3087eec`，新提交推送后必须重新等待 Ubuntu/Windows CI。正式 GitHub reviewDecision 仍为空。
+- `Git 边界` 以上修复已提交并推送到 HEAD `c85bc7414e0009bf8dbfaf6f09f1f6c5fc0bf11b`；PR #72 的 run `51621671445` 已重新通过 Ubuntu/Windows CI。正式 GitHub reviewDecision 仍为空，当前 PAT 的批准和合并请求均被权限拒绝。
 - `未改变的限制` API L2 qualification、production issuer、bundle-bound reviewed full-book Knowledge、真实翻译和 AI/reader/EPUB 验收仍未完成，生产门禁继续 fail-closed。AI 复核和本地 mock 结果不能替代正式审批或真实质量验收。
 
 ## 2026-12-24 API synthetic calibration 更新
@@ -18,10 +18,10 @@
 
 ## 2026-12-24 当前 checkout 与提交后状态
 
-- `已验证（代码基线）` 最近验证的代码提交为 `a95de8dafc05de11da93564e085e7322480e09f6`；其后为文档状态同步。该代码基线全量单测 2,017 项、11 skip、0 fail；GitHub Actions run `51605336681` 的 Ubuntu/Windows Python 3.14 单测与 loopback E2E 均通过。当前依赖和跨平台 bundle path 修复及 CI 证据见[开发验证](development.md#2026-12-24-a95de8d-最终路径修复与双平台-ci)。
+- `已验证（代码基线）` 当前代码提交为 `c85bc7414e0009bf8dbfaf6f09f1f6c5fc0bf11b`；GitHub Actions run `51621671445` 的 Ubuntu/Windows Python 3.14 单测与 loopback E2E 均通过。此前 `a95de8d` 与 run `51605336681` 保留为历史基线，当前依赖、路径和 synthetic runner 修复见[开发验证](development.md#2026-12-24-合成测试标记不能单独放行内容)。
 - `路线图位置` local v2 S4 有合成与 loopback 验证；S2 permit 核心和 S3 API L2 工具链已有实现，但 S3 route qualification 未完成。项目整体仍停在 S3 资格门槛之前，S5 真实内容试点及 S6 质量交付验收尚未开始。
 - `此前代码复验（ae9cd9c 基线）` route manifest 修正与 calibration CLI preflight 改动后，全量单测 2,016 项、11 项跳过、0 失败；loopback E2E 8 项通过。完整证据见[开发与验证](development.md#2026-12-24-calibration-拒绝恢复离线续核)。这些仍是本机 synthetic/loopback 测试，不证明真实 API route 或资格。
-- `PR 状态` PR #72 为 draft/open；最近验证代码的 CI run `51605336681` 全绿，之后仅同步文档。GitHub 尚无正式 review decision。需独立审查者完成规格要求的正式审批，AI 评审结论不能代替该审批；当前不合并。
+- `PR 状态` PR #72 为 ready/open，HEAD `c85bc74`，`mergeable=CLEAN`；CI run `51621671445` 的 Ubuntu/Windows Python 3.14 任务均通过。GitHub 尚无正式 review decision。当前 PAT 提交正式批准、请求 Copilot review 和合并均返回 `403 Resource not accessible by personal access token`，因此当前未合并。AI 评审结论不能代替正式审批。
 - `依赖/安全审计限制` 当前 Windows venv `pip check` 通过；经代理使用临时 `uvx` 环境运行 `pip-audit --path .venv\Lib\site-packages` 返回 `No known vulnerabilities found`。50 个 distribution 均至少提供 SPDX expression、传统 License 字段或 License classifier 之一，但这些元数据不等于许可证全文/分发义务已核验。仓库无 lockfile，完整许可证审查仍未完成。范围与命令见[开发验证记录](development.md#2026-12-24-当前-venv-漏洞与许可证元数据复核)。
 - `qualification config` credential-free builder 已在 ignored scratch 创建并冻结 schema v3 route/profile snapshot，strict dry-run 通过；本机 proxy TCP/TLS 对两条 configured origins 成功。profile schema v14、JYQF approximate tokenizer、JOJO unknown tokenizer 及实际 API behavior/quality 未验证；digest 与完整限制见[API L2 样本计划](evaluation/api-l2-qualification-sample-plan-v1.md#verification-and-remaining-gates)。这不是 qualification receipt 或新批次发送批准。
 - `API L2` v4 calibration 已完成 generation、whole-packet audit 和 blind key；4 个 reviewer case 中 3 个 sidecar 通过严格校验，1 个 response 被拒且未保存。具体不匹配字段未知。9 个 run2 intents 均已消耗且不得重放；没有完整 reviewer aggregate、qualification score 或 route receipt。
