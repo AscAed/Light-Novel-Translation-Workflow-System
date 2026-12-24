@@ -4548,7 +4548,7 @@ def _normalize_relative_path_arguments(arguments: list[str]) -> list[str]:
 
 def _join_path_preserving_style(root: str, child: str) -> str:
     windows_path = PureWindowsPath(root)
-    if windows_path.drive or windows_path.root or ("\\" in root and "/" not in root):
+    if windows_path.drive or ("\\" in root and "/" not in root):
         return str(windows_path / child)
     return str(Path(root) / child)
 
