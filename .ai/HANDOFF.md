@@ -1,9 +1,10 @@
 # 工作交接
 
-## 2026-12-24 最新状态：提交与活动文档核对
+## 2026-12-24 最新状态：当前 HEAD 回归与活动文档核对
 
-- `代码基线` HEAD `ae9cd9cb7392cb2cdd409b950842368d6ceca35a`，分支 `codex/translation-workflow-audit-20261117`；已提交校准 CLI preflight 与 route inventory 修正。该提交工作树干净、相对本地 tracking ref ahead 8（未 fetch）。
+- `Git` 当前 HEAD `a6c36b791d067dbf7dc5ad327e452510af585fba`，分支 `codex/translation-workflow-audit-20261117`，相对本地 tracking ref ahead 10（未 fetch）。最近代码改动 `ae9cd9c` 已包含 route inventory 和 calibration CLI preflight，之后两笔是文档提交。
 - `文档修正` README、项目现状、路线图、PLAN 与 HANDOFF 中残留的 `9a6f4f3` 当前状态已改为 `ae9cd9c` 代码基线。早期 mixed-worktree 记录保留为历史证据；完整测试结果仍以开发记录中该代码基线的 2,016 单测、11 skip、8 项 loopback E2E 为准。
+- `当前 HEAD 复验` 全量单测 2,016 项、11 skip、0 fail；loopback E2E 8 项通过。结果对应当前 HEAD `a6c36b7`；代码与 `ae9cd9c` 相同，具体见[开发记录](../docs/development.md#2026-12-24-a6c36b7-当前-head-完整回归)。
 - `PR` PR #71 已于 2026-12-07 合并；GitHub 未记录正式 review decision，合并后不能补作有效的合并前审批。当前本地分支领先 tracking ref；本轮不推送、不创建新 PR。
 - `配置事故核验` 误指的 `C:\Users\AscAed\serena_config.yml` 当前不存在；另一个 `C:\Users\AscAed\.serena\serena_config.yml` 仅核对了文件元数据，未读取或修改。没有已知可信备份，不能安全恢复或重建配置。
 - `下一步` 如继续 API L2 qualification，先取得新 batch 的明确授权，并使用全新 packet/output/intents；不要恢复或重放已经消耗的 run2 9 个及后续 7 个 intents。其余资格、生产 issuer 与真实内容验收门槛见[路线图](../docs/roadmap.md)。

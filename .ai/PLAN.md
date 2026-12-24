@@ -2,7 +2,7 @@
 
 ## 当前规划快照（2026-12-24）
 
-- `Git 基线` 已验证代码提交 `ae9cd9cb7392cb2cdd409b950842368d6ceca35a`；该提交时工作树干净、相对本地 tracking ref ahead 8（未 fetch）。route-manifest inventory 修正及 calibration CLI preflight 代码/测试均已提交；本轮随后只同步活动文档状态。
+- `Git 基线` 当前 HEAD `a6c36b791d067dbf7dc5ad327e452510af585fba`；代码提交 `ae9cd9cb7392cb2cdd409b950842368d6ceca35a`，之后两笔只改文档。当前工作树干净、相对本地 tracking ref ahead 10（未 fetch）；route-manifest inventory 修正及 calibration CLI preflight 均已提交并在当前 HEAD 重验。
 - `阶段判断` local v2 S4 的本地合成续跑已验证；API-only S3 qualification 尚未完成。下一里程碑是 route qualification evidence，不是扩大真实内容试点。
 - `当前阻塞` 本地 qualification config v3 已绑定当前保存的 profile/routes、严格校验并冻结；本机 proxy TCP/TLS 两条已配置 origin 通过。profile schema v14 旧于当前 v15，JYQF tokenizer approximate、JOJO tokenizer unknown；实际 API 能力/质量和 usage/价格未验证。新批次 held-out materials、完整 reviewer results、AI-blind one-shot qualification、production issuer caller 和 bundle-bound reviewed full-book Knowledge 均缺失；任何新的 API batch 仍需单独授权。
 - `校准边界` v4 run2 的 9 个旧 intents 已消耗且不得重放。另一次用户明确批准的 synthetic run 已完成 generation/audit/adjudication/key，但 reviewer 1/4 sidecars 有效、下一响应被拒且具体字段未知；该 run 的 7 个 intents 也已消耗且不得重放。当前 run 与前次 run 分开记录于[交接](HANDOFF.md)和[开发验证](../docs/development.md#2026-12-24-一次性-api-synthetic-calibration)。

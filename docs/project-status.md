@@ -11,7 +11,7 @@
 
 ## 2026-12-24 当前 checkout 与提交后状态
 
-- `已验证（Git 基线）` 代码与验证基线为 `ae9cd9cb7392cb2cdd409b950842368d6ceca35a`，分支 `codex/translation-workflow-audit-20261117`；该提交时工作树干净，相对本地远端跟踪引用 ahead 8。未 fetch；ahead 只相对本地远端跟踪引用成立。本节的本次状态文档同步在该代码基线上另成文档提交，不改变已验证代码。
+- `已验证（Git 基线）` 代码变更提交为 `ae9cd9cb7392cb2cdd409b950842368d6ceca35a`；当前 HEAD `a6c36b791d067dbf7dc5ad327e452510af585fba`，之后两笔提交只改文档。当前分支 `codex/translation-workflow-audit-20261117` 相对本地远端跟踪引用 ahead 10；未 fetch，ahead 只相对本地 tracking ref 成立。全量测试已在当前 HEAD 重跑，见[开发验证](development.md#2026-12-24-a6c36b7-当前-head-完整回归)。
 - `路线图位置` local v2 S4 有合成与 loopback 验证；S2 permit 核心和 S3 API L2 工具链已有实现，但 S3 route qualification 未完成。项目整体仍停在 S3 资格门槛之前，S5 真实内容试点及 S6 质量交付验收尚未开始。
 - `当前代码复验` 在 route manifest 修正与 calibration CLI preflight 改动后，全量单测 2,016 项、11 项跳过、0 失败；loopback E2E 8 项通过。完整证据见[开发与验证](development.md#2026-12-24-calibration-拒绝恢复离线续核)。这些仍是本机 synthetic/loopback 测试，不证明真实 API route 或资格。
 - `依赖/安全审计限制` 当前 venv `pip check` 通过；本轮经代理运行 `pip-audit` 因下载临时工具依赖 `urllib3==2.8.1` 超时而未完成，不能标为无漏洞。`requirements.txt` 无锁文件；当前直接依赖的安装 metadata 有许可证字段缺失，完整许可证与传递依赖审查未完成。详见[开发验证记录](development.md#2026-12-24-提交与文档基线复核)。

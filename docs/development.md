@@ -1,5 +1,13 @@
 # 开发与验证
 
+## 2026-12-24 `a6c36b7` 当前 HEAD 完整回归
+
+- `基线` 当前 HEAD `a6c36b791d067dbf7dc5ad327e452510af585fba`；代码无改动，最近两笔提交仅为文档状态与依赖审计记录。route inventory 和 calibration CLI preflight 的最近代码提交为 `ae9cd9cb7392cb2cdd409b950842368d6ceca35a`。
+- `全量单测` `.venv\Scripts\python.exe scripts\run_unit_tests.py`：2,016 项运行、11 项跳过、0 失败，246.647 秒，exit 0。
+- `Loopback E2E` `.venv\Scripts\python.exe tests\run_tests.py`：8 项通过，272.700 秒，exit 0。请求只到本机临时 mock server；runner 输出的 content-filter 和段落错位异常来自预期拒绝夹具。
+- `依赖/静态` `.venv\Scripts\python.exe -m pip check` 返回 `No broken requirements found.`；活动范围 61 份跟踪 Markdown 的 588 个本地链接/锚点检查为 0 缺失；`git diff --check` 通过。另修正一处活动 handoff 指向历史开发记录的失效锚点。当前 HEAD 未改 Python 代码，未重跑 `py_compile`。
+- `边界` 未读取 credentials/profile、未调用真实 Provider 或本地 AI。该回归只验证本机 synthetic/loopback 代码路径，不证明 API L2 route qualification、真实翻译质量或部署就绪。
+
 ## 2026-12-24 提交与文档基线复核
 
 - `Git` 当前代码基线 `ae9cd9cb7392cb2cdd409b950842368d6ceca35a` 已包含 calibration CLI 发送前置和 Provider route inventory 修正；该提交时工作树干净、相对本地 tracking ref ahead 8（未 fetch）。本记录所述代码验证针对该提交；后续活动文档同步不改变代码验证范围。
