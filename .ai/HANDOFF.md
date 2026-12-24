@@ -1,12 +1,12 @@
 # 工作交接
 
-## 2026-12-25 当前断点：合成安全 runner 修复与 PR 收尾
+## 2026-12-25 当前断点：文档同步与 PR 收尾
 
-- `Git` 分支 `codex/translation-workflow-audit-20261117`，代码基线 `c85bc74`，最近验证 run `51626625350` 通过；之后仅进行文档同步。已保留此前工作，不读取或修改凭据和 ignored 作品数据。
+- `Git` 分支 `codex/translation-workflow-audit-20261117`，代码基线 `ed4417f`，最近验证 run `51636278482` 通过。当前工作树在文档同步前干净，与同名 origin tracking ref 对齐。已保留此前工作，不读取或修改凭据和 ignored 作品数据。
 - `修复` `outbound_content_safety.py` 要求 synthetic 环境开关同时具备进程内测试 runner 标记；`tests/_run_script_with_synthetic_mode.py` 为 E2E 子进程和 CLI 派生脚本设置该标记；`tests/test_e2e.py` 使用该 bootstrap；安全测试和翻译审核测试覆盖 env-only 拒绝。
-- `验证` 定向安全/翻译审核 97 项通过、1 项 Windows 能力跳过；整仓单测 2,018 项运行、11 项跳过、0 失败；loopback E2E 8 项通过；相关 Python `py_compile` 与 `git diff --check` 通过。E2E 日志中的拒绝和对齐错误为预期失败注入，runner 最终 exit 0。
+- `验证` 定向安全/翻译审核 97 项通过、1 项 Windows 能力跳过；整仓单测 2,020 项运行、11 项跳过、0 失败；loopback E2E 8 项通过；相关 Python `py_compile` 与 `git diff --check` 通过。E2E 日志中的拒绝和对齐错误为预期失败注入，runner 最终 exit 0。
 - `文档` README、项目现状和开发记录已同步当前 checkout、远端 CI 与 GitHub 权限边界。
-- `PR` PR #72 当前为 ready/open，`mergeable=CLEAN`，GitHub `reviewDecision` 为空；run `51626625350` 的 Ubuntu/Windows 任务均通过。正式批准、Copilot review 请求和合并均被当前 PAT 以 `403 Resource not accessible by personal access token` 拒绝，不能把 PR 记录为已审批或已合并。不要把 AI adjudication 当作正式 GitHub 审批。
+- `PR` PR #72 当前为 ready/open，`mergeable=CLEAN`，GitHub `reviewDecision` 为空；run `51636278482` 的 Ubuntu/Windows 任务均通过。当前 PAT 对正式批准、Copilot review 请求和合并操作返回 `403 Resource not accessible by personal access token`，不能把 PR 记录为已审批或已合并。不要把 AI adjudication 当作正式 GitHub 审批。
 - `继续命令` `git status --short --branch; git diff --check; gh pr view 72 --json state,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup`
 
 ## 2026-12-24 历史状态：跨平台路径修复与 PR CI

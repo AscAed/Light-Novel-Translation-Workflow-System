@@ -5,8 +5,8 @@
 ## 2026-12-25 当前 checkout：合成安全 runner 修复与 PR 收尾
 
 - `已修复` 内容安全测试的环境变量不能单独开启 synthetic content、publication 或 loopback 许可；这些开关仍要求当前进程设置仓库测试 runner 标记。E2E 子进程及其 CLI 派生脚本现在通过专用测试 bootstrap 继承该标记，生产 CLI 的授权逻辑未放宽。
-- `已验证（本地）` `.venv\Scripts\python.exe scripts\_run_unittest_with_synthetic_mode.py tests.test_outbound_content_safety tests.test_translation_review -q`：97 项通过、1 项 Windows 能力跳过；`.venv\Scripts\python.exe scripts\run_unit_tests.py`：2,018 项运行、11 项跳过、0 失败；`.venv\Scripts\python.exe tests\run_tests.py`：8 项通过。请求只到本机 loopback mock。
-- `Git 边界` 以上修复已提交并推送，代码基线为 `c85bc74`；PR #72 的最新 run `51626625350` 已通过 Ubuntu/Windows CI，之后仅有文档同步。正式 GitHub reviewDecision 仍为空，当前 PAT 的批准和合并请求均被权限拒绝。
+- `已验证（本地）` `.venv\Scripts\python.exe scripts\_run_unittest_with_synthetic_mode.py tests.test_outbound_content_safety tests.test_translation_review -q`：97 项通过、1 项 Windows 能力跳过；`.venv\Scripts\python.exe scripts\run_unit_tests.py`：2,020 项运行、11 项跳过、0 失败；`.venv\Scripts\python.exe tests\run_tests.py`：8 项通过。请求只到本机 loopback mock。
+- `Git 边界` 以上修复已提交并推送，当前代码基线为 `ed4417f`；PR #72 的最新 run `51636278482` 已通过 Ubuntu/Windows CI。正式 GitHub reviewDecision 仍为空，当前 PAT 的批准和合并请求均被权限拒绝。
 - `未改变的限制` API L2 qualification、production issuer、bundle-bound reviewed full-book Knowledge、真实翻译和 AI/reader/EPUB 验收仍未完成，生产门禁继续 fail-closed。AI 复核和本地 mock 结果不能替代正式审批或真实质量验收。
 
 ## 2026-12-24 API synthetic calibration 更新
@@ -16,12 +16,12 @@
 - `防重放` 新 ledger 有 7 个 `sent_unknown` intent，全部按已消耗处理，不重放。该 one-time API authorization 已用完；新 live batch 需要重新明确授权。生产发送与资格门禁继续 fail-closed。
 - `下一步` reviewer contract、CLI 发送前置、route inventory 与活动文档审计均已完成；拒绝、不落盘、不重放、并发和 partial-sidecar 恢复回归通过。最新失败 response 未保存，字段未知；7 个新 intent 与 run2 的 9 个 intent 均消耗且不得重放。继续 S3 qualification 前须另行明确授权新 held-out batch；样本计划为 118–156 个独立 story units、约 355–469 个逻辑请求（不是 token/费用估算），并使用全新 packet/output/intents。新授权之前不发 API，生产门禁 fail-closed。证据与限制见[开发记录](development.md#2026-12-24-calibration-拒绝恢复离线续核)及[交接记录](../.ai/HANDOFF.md)。
 
-## 2026-12-24 当前 checkout 与提交后状态
+## 2026-12-24 历史 checkout 与提交后状态
 
-- `已验证（代码基线）` 当前代码基线为 `c85bc74`；GitHub Actions run `51626625350` 的 Ubuntu/Windows Python 3.14 单测与 loopback E2E 均通过，之后仅有文档同步。此前 `a95de8d` 与 run `51605336681` 保留为历史基线，当前依赖、路径和 synthetic runner 修复见[开发验证](development.md#2026-12-24-合成测试标记不能单独放行内容)。
+- `已验证（历史基线）` 当时代码基线为 `c85bc74`；GitHub Actions run `51626625350` 的 Ubuntu/Windows Python 3.14 单测与 loopback E2E 均通过。此前 `a95de8d` 与 run `51605336681` 保留为更早历史基线，当前状态见本页顶部。
 - `路线图位置` local v2 S4 有合成与 loopback 验证；S2 permit 核心和 S3 API L2 工具链已有实现，但 S3 route qualification 未完成。项目整体仍停在 S3 资格门槛之前，S5 真实内容试点及 S6 质量交付验收尚未开始。
 - `此前代码复验（ae9cd9c 基线）` route manifest 修正与 calibration CLI preflight 改动后，全量单测 2,016 项、11 项跳过、0 失败；loopback E2E 8 项通过。完整证据见[开发与验证](development.md#2026-12-24-calibration-拒绝恢复离线续核)。这些仍是本机 synthetic/loopback 测试，不证明真实 API route 或资格。
-- `PR 状态` PR #72 为 ready/open，`mergeable=CLEAN`；CI run `51626625350` 的 Ubuntu/Windows Python 3.14 任务均通过，之后仅有文档同步。GitHub 尚无正式 review decision。当前 PAT 提交正式批准、请求 Copilot review 和合并均返回 `403 Resource not accessible by personal access token`，因此当前未合并。AI 评审结论不能代替正式审批。
+- `PR 状态（历史快照）` 当时 PR #72 为 ready/open，`mergeable=CLEAN`；CI run `51626625350` 的 Ubuntu/Windows Python 3.14 任务均通过。当前 PR 状态见本页顶部和[开发与验证](development.md#2026-12-25-当前-checkout)。AI 评审结论不能代替正式审批。
 - `依赖/安全审计限制` 当前 Windows venv `pip check` 通过；经代理使用临时 `uvx` 环境运行 `pip-audit --path .venv\Lib\site-packages` 返回 `No known vulnerabilities found`。50 个 distribution 均至少提供 SPDX expression、传统 License 字段或 License classifier 之一，但这些元数据不等于许可证全文/分发义务已核验。仓库无 lockfile，完整许可证审查仍未完成。范围与命令见[开发验证记录](development.md#2026-12-24-当前-venv-漏洞与许可证元数据复核)。
 - `qualification config` credential-free builder 已在 ignored scratch 创建并冻结 schema v3 route/profile snapshot，strict dry-run 通过；本机 proxy TCP/TLS 对两条 configured origins 成功。profile schema v14、JYQF approximate tokenizer、JOJO unknown tokenizer 及实际 API behavior/quality 未验证；digest 与完整限制见[API L2 样本计划](evaluation/api-l2-qualification-sample-plan-v1.md#verification-and-remaining-gates)。这不是 qualification receipt 或新批次发送批准。
 - `API L2` v4 calibration 已完成 generation、whole-packet audit 和 blind key；4 个 reviewer case 中 3 个 sidecar 通过严格校验，1 个 response 被拒且未保存。具体不匹配字段未知。9 个 run2 intents 均已消耗且不得重放；没有完整 reviewer aggregate、qualification score 或 route receipt。

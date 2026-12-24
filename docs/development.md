@@ -1,5 +1,13 @@
 # 开发与验证
 
+## 2026-12-25 当前 checkout
+
+- `Git` 当前分支为 `codex/translation-workflow-audit-20261117`，代码基线为 `ed4417f4642f1cce60692606ff7f822d87bbbc44`，文档提交前工作树干净，与同名 origin tracking ref 对齐。
+- `本地验证记录` 定向安全/翻译审核 runner 共 97 项通过、1 项 Windows 能力跳过；整仓单测为 2,020 项运行、11 项跳过、0 失败；loopback E2E 为 8 项通过。请求只到本机 loopback mock，不能证明真实 Provider、route 或 API L2 qualification。
+- `远端验证` GitHub Actions run `51636278482` 绑定 HEAD，在 Ubuntu/Windows Python 3.14 上的单测与 loopback E2E 均成功。CodeRabbit 检查为 `SKIPPED`。
+- `PR 收尾` PR #72 为 ready/open，`mergeable=CLEAN`，GitHub `reviewDecision` 为空。当前 PAT 对正式批准、Copilot review 请求和合并操作返回 `403 Resource not accessible by personal access token`，因此本记录不把 PR 标记为已批准或已合并。
+- `剩余门槛` API L2 qualification、production issuer、bundle-bound reviewed full-book Knowledge、真实翻译以及 AI/reader/EPUB 验收仍未完成，生产门禁保持 fail-closed。AI adjudication 用于减少日中评审人工干预，但不能替代正式 GitHub 审批、读者验收或发布验收。
+
 ## 2026-12-24 当前 venv 漏洞与许可证元数据复核
 
 - `环境` 当前 Windows `.venv`；先确认本机 Clash `127.0.0.1:7897` 正在监听，再在同一进程设置 HTTP/HTTPS/ALL proxy。未加载项目 API credentials，也未访问 Provider。
@@ -12,8 +20,8 @@
 - `发现与影响` 独立 AI 复核确认，只设置 `TRANSLATORAI_TEST_ALLOW_SYNTHETIC_CONTENT=1` 就能让本地发布门禁返回通过摘要；该环境值不要求 runner 身份或 loopback 标记。真实 Provider 网络请求仍由独立网络门禁拒绝，但本地发布入口可被环境变量单独绕过。
 - `修复` `_test_content_enabled()` 与 `_test_loopback_enabled()` 现在都要求当前 Python 进程存在仓库 synthetic test runner 设置的 `builtins` 标记。环境变量可在 runner 模式中拒绝测试放行，但单独设置环境变量不能开启内容、发布或 loopback 许可。CLI 子进程测试通过测试 bootstrap 显式进入 runner 模式。
 - `回归` 新用例先在仅设置两个环境标记、清除进程内 runner 标记时失败，再在修复后通过；`tests.test_outbound_content_safety` 14 项通过，`tests.test_translation_review` 83 项运行、1 项 Windows 能力跳过、0 失败。E2E 子进程现在通过专用测试 bootstrap 设置进程内 runner 标记；全量单测、loopback E2E 与双平台 CI 结果见下一条当前 checkout 记录。
-- `当前 checkout 验证` 定向安全/翻译审核 runner 共 97 项通过、1 项 Windows 能力跳过；整仓 `.venv\Scripts\python.exe scripts\run_unit_tests.py` 为 2,018 项运行、11 项跳过、0 失败；`.venv\Scripts\python.exe tests\run_tests.py` 为 8 项 loopback E2E 通过。相关 Python `py_compile` 与 `git diff --check` 通过。代码基线 `c85bc74` 已由 GitHub Actions run `51626625350` 在 Ubuntu/Windows Python 3.14 验证，之后仅有文档同步。
-- `当前 PR 收尾` PR #72 为 ready/open，`mergeable=CLEAN`，GitHub `reviewDecision` 为空。使用当前 PAT 提交正式批准、请求 Copilot review 和合并均返回 `403 Resource not accessible by personal access token`，因此未把 PR 记录为已审批或已合并。
+- `当时 checkout 验证` 定向安全/翻译审核 runner 共 97 项通过、1 项 Windows 能力跳过；整仓 `.venv\Scripts\python.exe scripts\run_unit_tests.py` 为 2,018 项运行、11 项跳过、0 失败；`.venv\Scripts\python.exe tests\run_tests.py` 为 8 项 loopback E2E 通过。代码基线 `c85bc74` 已由 GitHub Actions run `51626625350` 在 Ubuntu/Windows Python 3.14 验证。当前 checkout 证据见[2026-12-25 当前 checkout](#2026-12-25-当前-checkout)。
+- `当时 PR 收尾` PR #72 为 ready/open，`mergeable=CLEAN`，GitHub `reviewDecision` 为空。当前 PR 状态见本文件顶部。
 
 ## 2026-12-24 `a95de8d` 最终路径修复与双平台 CI
 

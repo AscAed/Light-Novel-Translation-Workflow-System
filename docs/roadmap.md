@@ -2,9 +2,12 @@
 
 本页维护当前阶段、前置依赖和验收条件。具体代码行为见[架构与边界](architecture.md)；已发生的阶段证据见[历史文档区](history/README.md)。
 
-## 2026-12-24 当前路线图判断
+## 2026-12-25 当前路线图判断
 
+- `当前 checkout` 代码基线为 `ed4417f4642f1cce60692606ff7f822d87bbbc44`，文档提交前工作树干净并与 origin tracking ref 对齐。当前本地整仓单测为 2,020 项运行、11 项跳过、0 失败，loopback E2E 为 8 项通过；PR #72 的 CI run `51636278482` 在 Ubuntu/Windows Python 3.14 均成功。
+- `PR 状态` PR #72 为 ready/open，`mergeable=CLEAN`，GitHub `reviewDecision` 为空。当前 PAT 无法完成正式审批、Copilot review 请求或合并，返回 `403 Resource not accessible by personal access token`。AI adjudication 不替代正式 GitHub 审批、读者验收或发布验收。
 - `当前阶段` local v2 S4 的受限续跑已有合成/loopback 验证；API-only 质量路线尚未通过 S3 route qualification。项目级下一门槛是 **S3 资格证据闭环**，不是扩大真实作品试点。
+
 - `S0` 本页状态同步前的代码基线为 HEAD `ae9cd9cb7392cb2cdd409b950842368d6ceca35a`，相对未 fetch 的本地 tracking ref ahead 8。route-manifest 修正及 calibration CLI preflight 均已提交；全量单测 2,016 项、11 skip、0 fail，loopback E2E 8 项通过，结果针对该代码基线。此后仅同步活动文档状态；此前 `d418ec7` 结果仍是独立历史快照。
 - `S1–S2` 现有 API Pool route/grants 和 permit/receipt 核心已有实现；非秘密能力声明不证明实际 route、模型身份、账户额度或服务质量。production workflow issuer 无 caller，生产发送仍 fail-closed。
 - `S3` packet/config/scorer/reviewer/adjudicator 工具链及 synthetic/loopback 回归已实现；获批 v4 calibration 只有 3/4 reviewer sidecars 通过，最后一个 response 被拒且具体字段未知。9 个 intents 已消耗，不重放；没有完整 reviewer aggregate、one-shot qualification 或 route receipt。
@@ -13,7 +16,7 @@
 - `P1 config` 已冻结 schema v3 route/profile snapshot，strict dry-run 通过；通过本机代理对两配置 origins 做 TCP CONNECT/TLS 1.2 检查。profile schema v14，JYQF tokenizer approximate、JOJO unknown，实际 API protocol/模型能力未验证。冻结配置不是 qualification 或新批次发送批准。[样本计划与 digest](evaluation/api-l2-qualification-sample-plan-v1.md#verification-and-remaining-gates)。
 - `S4` local bundle 合成受限续跑已验证；这不证明真实来源平台采集已可用，也不等于真实模型质量验收。
 - `S5–S6` bundle-bound reviewed full-book Knowledge、真实作品翻译、AI 质量复核、reader/EPUB 验收均未开始。计划需先通过 S3，再另行实施 production issuer 与本地来源样本试点。
-- `最新代码复验` 首次新 HEAD 全量单测发现 Provider route inventory 漏列 `api_l2_held_out_runner.py` 的一个 Chat Completions call site；补登记后原静态合同测试通过。随后 calibration CLI 增加显式 packet/output 与 fresh/resume preflight；当前工作树全量单测 2,016 项（11 skip、0 fail）、loopback E2E 8 项通过。route inventory 修正只完善审计清单，CLI 改动只收紧发送前置。[详细结果](development.md#2026-12-23-calibration-cli-preflight-与全量单测续验)
+- `最新代码复验` 首次新 HEAD 全量单测发现 Provider route inventory 漏列 `api_l2_held_out_runner.py` 的一个 Chat Completions call site；补登记后原静态合同测试通过。随后 calibration CLI 增加显式 packet/output 与 fresh/resume preflight，后续又修复 Gemini synthetic probe 的确认放行边界和 held-out runner 的 `localhost` loopback 识别；当前工作树全量单测 2,020 项（11 skip、0 fail）、loopback E2E 8 项通过。route inventory 修正只完善审计清单，CLI 改动只收紧发送前置。[详细结果](development.md#2026-12-25-当前-checkout)
 - 逐阶段交付、依赖、停止条件及方案取舍见[当前路线差距审计](audits/2026-12-24-api-l2-qualification-roadmap-review.md)；历史验证记录按其原始基线保留，不由本页覆盖。
 
 ## 2026-12-23 workflow boundary review

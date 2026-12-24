@@ -1,6 +1,13 @@
 # 项目维护计划
 
-## 当前规划快照（2026-12-24）
+## 当前规划快照（2026-12-25）
+
+- `Git 基线` 当前代码基线为 `ed4417f4642f1cce60692606ff7f822d87bbbc44`，文档提交前工作树干净并与 origin tracking ref 对齐。PR #72 仍为 ready/open，`mergeable=CLEAN`，最新 CI run `51636278482` 的 Ubuntu/Windows Python 3.14 任务成功，GitHub `reviewDecision` 为空。
+- `当前收尾` 活动文档已同步当前 HEAD、CI 与 PR 状态。正式 GitHub review、Copilot review 请求和合并仍受当前 PAT 的 `403 Resource not accessible by personal access token` 阻塞；AI adjudication 不能替代正式审批或读者/发布验收。
+- `当前验证` 当前 checkout 的整仓单测为 2,020 项运行、11 项跳过、0 失败，loopback E2E 为 8 项通过；结果只证明 synthetic/loopback 行为。
+- `下一步` 在获得具备权限的 GitHub 账号完成正式审批前，不把 PR 记录为已批准或已合并。API L2 qualification、production issuer、bundle-bound reviewed full-book Knowledge 和真实内容质量验收仍按路线图保持未完成，生产门禁 fail-closed。
+
+## 2026-12-24 规划快照（历史）
 
 - `Git 基线` 当前 HEAD `a6c36b791d067dbf7dc5ad327e452510af585fba`；代码提交 `ae9cd9cb7392cb2cdd409b950842368d6ceca35a`，之后两笔只改文档。当前工作树干净、相对本地 tracking ref ahead 10（未 fetch）；route-manifest inventory 修正及 calibration CLI preflight 均已提交并在当前 HEAD 重验。
 - `阶段判断` local v2 S4 的本地合成续跑已验证；API-only S3 qualification 尚未完成。下一里程碑是 route qualification evidence，不是扩大真实内容试点。
