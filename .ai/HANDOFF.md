@@ -7,7 +7,7 @@
 - `验证` 全量单测 2,017 项、11 skip、0 fail；本机定向路径用例 3 项通过；GitHub Actions run `51605336681` 的 Ubuntu/Windows Python 3.14 单测与 loopback E2E 均通过。详细依据见[开发记录](../docs/development.md#2026-12-24-a95de8d-最终路径修复与双平台-ci)。
 - `PR` PR #72 draft/open；最近验证代码的 CI run `51605336681` 全绿，当前改动为文档同步。GitHub `reviewDecision` 为空。规格要求的独立正式人类审批尚未取得；不将 AI adjudication 作为替代，不标记 ready、不合并。历史 PR #71 已合并，但合并后没有可补记的正式审批。
 - `配置事故核验` 误指的 `C:\Users\AscAed\serena_config.yml` 当前不存在；另一个 `C:\Users\AscAed\.serena\serena_config.yml` 仅核对了文件元数据，未读取或修改。没有已知可信备份，不能安全恢复或重建配置。
-- `剩余审计限制` pip-audit 下载临时依赖超时，许可证审查不完整；未报告为通过。API L2 qualification、production issuer、bundle-bound reviewed full-book Knowledge 及真实内容质量验收仍未完成，生产门禁 fail-closed。
+- `剩余审计限制` 当前 Windows venv 的 `pip-audit` 未发现已知漏洞；50 个 distribution 均至少有一类许可证元数据，但许可证全文和分发义务仍未逐项核验，仓库也没有 lockfile。API L2 qualification、production issuer、bundle-bound reviewed full-book Knowledge 及真实内容质量验收仍未完成，生产门禁 fail-closed。
 - `下一步` 新 API batch 需另行明确授权并使用 fresh artifacts；不得恢复或重放已消耗的 9 与 7 个 intents。PR #72 需独立正式审批后再评估合并。其余门槛见[路线图](../docs/roadmap.md)。
 
 ## 2026-12-24 最新续办：一次性 API synthetic calibration

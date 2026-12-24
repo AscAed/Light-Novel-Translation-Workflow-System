@@ -1,5 +1,12 @@
 # 开发与验证
 
+## 2026-12-24 当前 venv 漏洞与许可证元数据复核
+
+- `环境` 当前 Windows `.venv`；先确认本机 Clash `127.0.0.1:7897` 正在监听，再在同一进程设置 HTTP/HTTPS/ALL proxy。未加载项目 API credentials，也未访问 Provider。
+- `漏洞扫描` `uvx --from pip-audit pip-audit --path .venv\Lib\site-packages`：exit 0，`No known vulnerabilities found`。工具依赖只进入临时 uvx 环境，没有改写项目 venv 或 `requirements.txt`。结果仅针对本机已安装 distribution 与扫描器可获取的公告数据；不证明 Ubuntu 环境、未来公告、未安装依赖或外部服务无风险。
+- `许可证元数据盘点` 使用 `importlib.metadata` 读取本机已安装 distribution metadata：共 50 个；28 个有 SPDX `License-Expression`，18 个有传统 `License` 字段，21 个有 `License ::` classifier（集合重叠）；没有 distribution 同时缺少这三类字段。字段和 classifier 不是许可证全文或合规结论。
+- `未完成` 仓库仍无 dependency lockfile；未逐项核对 50 个 distribution 的许可证全文、传递依赖来源、NOTICE 要求及项目分发义务。因此本地漏洞扫描通过不代表依赖或项目分发已完成法律审查。
+
 ## 2026-12-24 `a95de8d` 最终路径修复与双平台 CI
 
 - `代码基线` `a95de8dafc05de11da93564e085e7322480e09f6`，分支 `codex/translation-workflow-audit-20261117`；该代码提交推送后与 origin tracking ref 对齐，后续提交仅更新文档。
@@ -7,7 +14,7 @@
 - `本机验证` `.venv\Scripts\python.exe scripts\run_unit_tests.py`：2,017 项，11 skip，0 fail，236.558 秒；路径与 local bundle 定向测试 3 项通过；`pip check`、相关文件 `py_compile`、`git diff --check` 通过。`.venv\Scripts\python.exe tests\run_tests.py` 在 `b0859f4` 运行 8 项通过（262.620 秒）；最终 `a95de8d` 在 CI 两平台重新运行 E2E。
 - `CI` GitHub Actions run `51605336681` 绑定 `a95de8d`：Ubuntu Python 3.14 单测与 loopback E2E 通过（3m04s）；Windows Python 3.14 单测与 loopback E2E 通过（6m55s）。较早 run `51603215494` 的 Ubuntu 单测曾失败于 POSIX path assertion；已在 `a95de8d` 修复并由上述 run 验证。
 - `PR` #72 仍为 draft/open；CI 全绿，但 GitHub `reviewDecision` 为空。规格要求的独立正式人类审批仍未取得，因此未标记 ready、未合并。AI adjudication 不替代人类计划审批或 PR review。
-- `依赖审计限制` `pip-audit` 因代理下载临时依赖超时未完成；许可证审查也不完整。不能报告为无漏洞或完整合规审查。
+- `依赖审计边界` 本机 venv 漏洞扫描与许可证元数据复核见本文件顶部最新记录；全量许可证文本和分发义务审查仍未完成。
 - `项目边界` 未访问凭据、未发送真实 Provider 请求、未运行本地 AI。API L2 qualification、production issuer、bundle-bound reviewed full-book Knowledge、真实翻译及 AI/reader/EPUB 验收仍未完成；生产门禁 fail-closed。既有 9 与 7 个已消费 intents 不恢复、不重放；任何新 API batch 仍需单独明确授权。
 
 ## 2026-12-24 `a6c36b7` 当前 HEAD 完整回归

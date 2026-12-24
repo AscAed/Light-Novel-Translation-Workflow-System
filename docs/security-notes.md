@@ -2,6 +2,7 @@
 
 ## 记录
 
+- 2026-12-24 当前 Windows venv 依赖复核：先确认本机 `127.0.0.1:7897` 代理监听，再通过临时 `uvx` 环境运行 `pip-audit --path .venv\Lib\site-packages`，结果为 `No known vulnerabilities found`。审计仅覆盖本机已安装 distribution 和扫描器可获取的公告，不构成跨平台、未来公告、Provider 或部署安全保证。`importlib.metadata` 盘点 50 个 distribution：28 个含 SPDX License-Expression、18 个含 License 字段、21 个含 License classifier（有重叠），无 distribution 缺失全部三类元数据；没有逐项核验许可证全文、NOTICE 或项目分发义务。工具只写临时 uvx 环境，未访问 API credentials 或 Provider。
 - 日期：2026-11-13。
 - 发现：被 `.gitignore` 忽略的根目录 `StartUP.txt` 含有疑似明文第三方 API 凭据及启动命令。
 - 避免扩散：本记录、其他文档和提交中不包含凭据值；未编辑或删除该文件。
