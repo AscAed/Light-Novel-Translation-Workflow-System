@@ -4,8 +4,8 @@
 
 - `Git` 当前分支为 `codex/translation-workflow-audit-20261117`，代码基线为 `ed4417f4642f1cce60692606ff7f822d87bbbc44`，文档提交前工作树干净，与同名 origin tracking ref 对齐。
 - `本地验证记录` 定向安全/翻译审核 runner 共 97 项通过、1 项 Windows 能力跳过；整仓单测为 2,020 项运行、11 项跳过、0 失败；loopback E2E 为 8 项通过。请求只到本机 loopback mock，不能证明真实 Provider、route 或 API L2 qualification。
-- `远端验证` GitHub Actions run `51636278482` 绑定 HEAD，在 Ubuntu/Windows Python 3.14 上的单测与 loopback E2E 均成功。CodeRabbit 检查为 `SKIPPED`。
-- `PR 收尾` PR #72 为 ready/open，`mergeable=CLEAN`，GitHub `reviewDecision` 为空。当前 PAT 对正式批准、Copilot review 请求和合并操作返回 `403 Resource not accessible by personal access token`，因此本记录不把 PR 标记为已批准或已合并。
+- `远端验证` GitHub Actions run `51641186803` 绑定代码基线，在 Ubuntu/Windows Python 3.14 上的单测与 loopback E2E 均成功。CodeRabbit 检查为 `SKIPPED`。
+- `PR 收尾` PR #72 已于 `2026-12-24T18:18:49Z` 合并到 `main`，合并提交为 `b70d0af717e15fb0c6f3fda2a957844af0d48a91`。GitHub `reviewDecision` 为空，`gh pr review 72 --approve` 被拒绝，因为当前账号是 PR 作者。该状态不影响合并事实，AI adjudication 也不替代正式读者验收或发布验收。
 - `剩余门槛` API L2 qualification、production issuer、bundle-bound reviewed full-book Knowledge、真实翻译以及 AI/reader/EPUB 验收仍未完成，生产门禁保持 fail-closed。AI adjudication 用于减少日中评审人工干预，但不能替代正式 GitHub 审批、读者验收或发布验收。
 
 ## 2026-12-24 当前 venv 漏洞与许可证元数据复核
