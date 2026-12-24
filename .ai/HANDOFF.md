@@ -1,5 +1,13 @@
 # 工作交接
 
+## 2026-12-24 最新状态：提交与活动文档核对
+
+- `代码基线` HEAD `ae9cd9cb7392cb2cdd409b950842368d6ceca35a`，分支 `codex/translation-workflow-audit-20261117`；已提交校准 CLI preflight 与 route inventory 修正。该提交工作树干净、相对本地 tracking ref ahead 8（未 fetch）。
+- `文档修正` README、项目现状、路线图、PLAN 与 HANDOFF 中残留的 `9a6f4f3` 当前状态已改为 `ae9cd9c` 代码基线。早期 mixed-worktree 记录保留为历史证据；完整测试结果仍以开发记录中该代码基线的 2,016 单测、11 skip、8 项 loopback E2E 为准。
+- `PR` PR #71 已于 2026-12-07 合并；GitHub 未记录正式 review decision，合并后不能补作有效的合并前审批。当前本地分支领先 tracking ref；本轮不推送、不创建新 PR。
+- `配置事故核验` 误指的 `C:\Users\AscAed\serena_config.yml` 当前不存在；另一个 `C:\Users\AscAed\.serena\serena_config.yml` 仅核对了文件元数据，未读取或修改。没有已知可信备份，不能安全恢复或重建配置。
+- `下一步` 如继续 API L2 qualification，先取得新 batch 的明确授权，并使用全新 packet/output/intents；不要恢复或重放已经消耗的 run2 9 个及后续 7 个 intents。其余资格、生产 issuer 与真实内容验收门槛见[路线图](../docs/roadmap.md)。
+
 ## 2026-12-24 最新续办：一次性 API synthetic calibration
 
 - `授权与范围` 用户批准一次性读取现有 API Pool credentials，并通过本机代理发送 synthetic calibration；实际调用复用已保存的 generation/adjudicator 与 reviewer routes/grants。全程只用 CLI 内两条虚构 premise、2 个 story units、4 个 cases；未加载本地 AI、未读或发送真实作品内容。
@@ -12,7 +20,7 @@
 - `完成的离线审计` calibration CLI 发送前置、route inventory AST contract 与 API 工具配置说明已复核；13 项 safety tests 通过。MCP section 元数据与工具文档一致；本轮未调用 Serena、未改工具配置。最终检查 10 份改动/新增 Markdown 的 222 个本地链接和锚点均存在，`git diff --check` 通过，仅有 HANDOFF/PLAN 既存 CRLF 提示。
 - `下一步原子动作` 如继续 S3 qualification，先取得针对新 held-out qualification batch 的明确 API 授权；样本计划为 118–156 个独立 story units，当前 runner 调用粒度约 355–469 个逻辑请求，不等同 token/费用估算。获批后必须使用全新 packet ID、output directory 和 intents；旧批次失败响应不查看，run2 的 9 个和最新 run 的 7 个 sent_unknown intents 均不恢复、不重放。未获新授权前只做本地工作；生产路线仍依赖完整 reviewer results、one-shot qualification、production issuer 与 bundle-bound reviewed full-book Knowledge。
 
-## 2026-12-24 最新续办：HEAD 回归与 route manifest 修正
+## 2026-12-24 历史续办：HEAD 回归与 route manifest 修正（提交前）
 
 - `基线` HEAD `9a6f4f3a65a47a0bd666ae3d1381a6163e18f805`，分支 `codex/translation-workflow-audit-20261117`，本地 tracking ref ahead 7；未 fetch。当前尚有此前文档差异、route manifest 修正及 calibration CLI preflight 代码/测试，未提交。
 - `修正` 新 HEAD 首次全量单测发现 route inventory test 漏登记 `api_l2_held_out_runner.py` 的 `chat.completions.create`。确认调用在 S2 one-shot permit 和 shared network-safety gate 保护内；仅补全静态 manifest，不改变发送授权或生产门禁。

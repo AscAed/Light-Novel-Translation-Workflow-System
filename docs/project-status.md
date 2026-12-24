@@ -9,11 +9,11 @@
 - `防重放` 新 ledger 有 7 个 `sent_unknown` intent，全部按已消耗处理，不重放。该 one-time API authorization 已用完；新 live batch 需要重新明确授权。生产发送与资格门禁继续 fail-closed。
 - `下一步` reviewer contract、CLI 发送前置、route inventory 与活动文档审计均已完成；拒绝、不落盘、不重放、并发和 partial-sidecar 恢复回归通过。最新失败 response 未保存，字段未知；7 个新 intent 与 run2 的 9 个 intent 均消耗且不得重放。继续 S3 qualification 前须另行明确授权新 held-out batch；样本计划为 118–156 个独立 story units、约 355–469 个逻辑请求（不是 token/费用估算），并使用全新 packet/output/intents。新授权之前不发 API，生产门禁 fail-closed。证据与限制见[开发记录](development.md#2026-12-24-calibration-拒绝恢复离线续核)及[交接记录](../.ai/HANDOFF.md)。
 
-## 2026-12-24 当前 checkout 基线
+## 2026-12-24 当前 checkout 与提交后状态
 
-- `已验证（Git 基线）` 本轮文档编辑开始前，分支 `codex/translation-workflow-audit-20261117`、HEAD `9a6f4f3a65a47a0bd666ae3d1381a6163e18f805`、工作树干净，相对本地远端跟踪引用 ahead 7。未 fetch；ahead 只相对本地远端跟踪引用成立。随后修正了一个 Provider route manifest 漏项，并更新相关状态文档；当前差异以 Git 状态和本节后续记录为准。
+- `已验证（Git 基线）` 代码与验证基线为 `ae9cd9cb7392cb2cdd409b950842368d6ceca35a`，分支 `codex/translation-workflow-audit-20261117`；该提交时工作树干净，相对本地远端跟踪引用 ahead 8。未 fetch；ahead 只相对本地远端跟踪引用成立。本节的本次状态文档同步在该代码基线上另成文档提交，不改变已验证代码。
 - `路线图位置` local v2 S4 有合成与 loopback 验证；S2 permit 核心和 S3 API L2 工具链已有实现，但 S3 route qualification 未完成。项目整体仍停在 S3 资格门槛之前，S5 真实内容试点及 S6 质量交付验收尚未开始。
-- `当前代码复验` 在 route manifest 修正与 calibration CLI preflight 改动后，全量单测 2,016 项、11 项跳过、0 失败；loopback E2E 8 项通过。完整证据见[开发与验证](development.md#2026-12-23-calibration-cli-preflight-与全量单测续验)。这些仍是本机 synthetic/loopback 测试，不证明真实 API route 或资格。
+- `当前代码复验` 在 route manifest 修正与 calibration CLI preflight 改动后，全量单测 2,016 项、11 项跳过、0 失败；loopback E2E 8 项通过。完整证据见[开发与验证](development.md#2026-12-24-calibration-拒绝恢复离线续核)。这些仍是本机 synthetic/loopback 测试，不证明真实 API route 或资格。
 - `qualification config` credential-free builder 已在 ignored scratch 创建并冻结 schema v3 route/profile snapshot，strict dry-run 通过；本机 proxy TCP/TLS 对两条 configured origins 成功。profile schema v14、JYQF approximate tokenizer、JOJO unknown tokenizer 及实际 API behavior/quality 未验证；digest 与完整限制见[API L2 样本计划](evaluation/api-l2-qualification-sample-plan-v1.md#verification-and-remaining-gates)。这不是 qualification receipt 或新批次发送批准。
 - `API L2` v4 calibration 已完成 generation、whole-packet audit 和 blind key；4 个 reviewer case 中 3 个 sidecar 通过严格校验，1 个 response 被拒且未保存。具体不匹配字段未知。9 个 run2 intents 均已消耗且不得重放；没有完整 reviewer aggregate、qualification score 或 route receipt。
 - `仍未完成` 足量独立 held-out materials、完整 reviewer results、AI-blind one-shot qualification、production workflow issuer caller、bundle-bound reviewed full-book Knowledge、真实翻译与 AI/reader/EPUB 验收。qualification config v3 本地 artifact 已冻结，但不证明 route 已 qualified；新批次仍需单独授权。生产 content/reviewer/qualification/publication gates 保持 fail-closed。

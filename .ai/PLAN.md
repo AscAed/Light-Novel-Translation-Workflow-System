@@ -2,7 +2,7 @@
 
 ## 当前规划快照（2026-12-24）
 
-- `Git 基线` HEAD `9a6f4f3a65a47a0bd666ae3d1381a6163e18f805`、本地 tracking ref ahead 7（未 fetch）；当前工作树含审计/状态文档、route-manifest inventory 修正及 calibration CLI preflight 代码和测试，均未提交。
+- `Git 基线` 已验证代码提交 `ae9cd9cb7392cb2cdd409b950842368d6ceca35a`；该提交时工作树干净、相对本地 tracking ref ahead 8（未 fetch）。route-manifest inventory 修正及 calibration CLI preflight 代码/测试均已提交；本轮随后只同步活动文档状态。
 - `阶段判断` local v2 S4 的本地合成续跑已验证；API-only S3 qualification 尚未完成。下一里程碑是 route qualification evidence，不是扩大真实内容试点。
 - `当前阻塞` 本地 qualification config v3 已绑定当前保存的 profile/routes、严格校验并冻结；本机 proxy TCP/TLS 两条已配置 origin 通过。profile schema v14 旧于当前 v15，JYQF tokenizer approximate、JOJO tokenizer unknown；实际 API 能力/质量和 usage/价格未验证。新批次 held-out materials、完整 reviewer results、AI-blind one-shot qualification、production issuer caller 和 bundle-bound reviewed full-book Knowledge 均缺失；任何新的 API batch 仍需单独授权。
 - `校准边界` v4 run2 的 9 个旧 intents 已消耗且不得重放。另一次用户明确批准的 synthetic run 已完成 generation/audit/adjudication/key，但 reviewer 1/4 sidecars 有效、下一响应被拒且具体字段未知；该 run 的 7 个 intents 也已消耗且不得重放。当前 run 与前次 run 分开记录于[交接](HANDOFF.md)和[开发验证](../docs/development.md#2026-12-24-一次性-api-synthetic-calibration)。
@@ -69,7 +69,7 @@
 
 ## 续办顺序
 
-**2026-12-24 当前推进状态**：P0 已在 HEAD `9a6f4f3` 加 route-manifest 与 calibration CLI preflight 改动的工作树完成：2,016 unit tests（11 skipped）、8 loopback E2E、100 项定向测试、相关 `py_compile` 与 `pip check` 均通过。P1 已冻结 config v3 route/profile snapshot（canonical config digest `399ec9a6c5588588bee2886bf0c611aac0a18140f7d197340971967fe6190cff`），strict dry-run 返回 `validated_only`；本机 proxy TCP/TLS 连接成功。profile schema v14、JYQF approximate tokenizer、JOJO unknown tokenizer 和实际 API 能力作为限制记录。下一步 P2 held-out generation 需单独批次授权；不重放旧 intents，不读凭据或本地跑 AI。长期路线和停止条件见下文路线图引用。
+**2026-12-24 当前推进状态**：route-manifest 与 calibration CLI preflight 已提交于 `ae9cd9c`；该代码基线全量单测 2,016 项（11 skipped）、loopback E2E 8 项、定向测试 100 项通过，相关 `py_compile` 与 `pip check` 均通过。P1 已冻结 config v3 route/profile snapshot（canonical config digest `399ec9a6c5588588bee2886bf0c611aac0a18140f7d197340971967fe6190cff`），strict dry-run 返回 `validated_only`；本机 proxy TCP/TLS 连接成功。profile schema v14、JYQF approximate tokenizer、JOJO unknown tokenizer 和实际 API 能力作为限制记录。下一步 P2 held-out generation 需单独批次授权；不重放旧 intents，不读凭据或本地跑 AI。长期路线和停止条件见下文路线图引用。
 
 当前执行顺序以[路线图 S0–S6](../docs/roadmap.md#下一步小批次推进)及[API L2 评测契约](../docs/model-provider-configuration-plan.md#api-l2-资格评测契约计划)为准。S3a taxonomy/development evaluator、packet v3 API generator、packet-bound review context、whole-packet independence audit、held-out scorer 与 route report/receipt 已实现；development report 仍禁止资格声明。S2 permit A、Receipt A 与 provenance 合同 A 均已选择。2026-12-23 当前十模块 synthetic/loopback regression 为 391 项通过（39.961 秒）；这是定向回归，不是完整 mixed-diff 或全量测试。用户已批准沿用 API Pool 授权、AI adjudication 与 API 发送/reviewer 门禁方向。v4 run2 的 9 个 `sent_unknown` intents 不重放。route-bound sample-plan v1 与 credential-free planning snapshot 已创建；足量 held-out 数据、完整 reviewer results 与一次性 qualification 尚不存在。真实模型执行 seeded targets 的效果未验证。沿用现有 routes，不扩大 grants、不使用本地 AI、不调查中转内部上游或旧账务。真实 held-out 资格完成前不接 production caller、不签发真实 receipt；所有 production gates fail-closed。旧本地状态 rollback 不在 S2 A 威胁范围内。
 

@@ -1,5 +1,12 @@
 # 开发与验证
 
+## 2026-12-24 提交与文档基线复核
+
+- `Git` 当前代码基线 `ae9cd9cb7392cb2cdd409b950842368d6ceca35a` 已包含 calibration CLI 发送前置和 Provider route inventory 修正；该提交时工作树干净、相对本地 tracking ref ahead 8（未 fetch）。本记录所述代码验证针对该提交；后续活动文档同步不改变代码验证范围。
+- `文档修正` README、project-status、roadmap、PLAN 与 HANDOFF 中仍将 `9a6f4f3` mixed worktree 描述为当前状态；现已对齐到 `ae9cd9c` 代码基线。既有历史审计不改写。
+- `PR` GitHub 当前显示 PR #71 为 `MERGED`，合并时间 `2026-12-07T16:29:20Z`；`reviewDecision` 为空。正式审批不能在合并后补记为合并前审查。本轮未创建 PR 或推送本地 ahead commits。
+- `配置事故边界` `C:\Users\AscAed\serena_config.yml` 不存在；`C:\Users\AscAed\.serena\serena_config.yml` 存在，但只检查其长度、属性及最后写入时间元数据，未读取、复制、修改或恢复。没有可信备份可用于还原误指路径的原内容。
+
 ## 2026-12-24 calibration 拒绝/恢复离线续核
 
 - `范围` 仅审阅当前 reviewer runner、拒绝/恢复测试、calibration CLI preflight 与活动状态摘要；没有加载 API Pool profile/credentials、调用 API、运行本地 AI 或读取失败 response。

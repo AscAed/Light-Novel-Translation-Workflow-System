@@ -5,7 +5,7 @@
 ## 2026-12-24 当前路线图判断
 
 - `当前阶段` local v2 S4 的受限续跑已有合成/loopback 验证；API-only 质量路线尚未通过 S3 route qualification。项目级下一门槛是 **S3 资格证据闭环**，不是扩大真实作品试点。
-- `S0` checkout 基线 HEAD `9a6f4f3a65a47a0bd666ae3d1381a6163e18f805`、相对未 fetch 的本地 tracking ref ahead 7。提交后复验已运行当前代码及 route-manifest 修正：全量单测 2,012 项、11 skip、0 fail；loopback E2E 8 项通过。此前 `d418ec7` 结果仍是独立历史快照。
+- `S0` 本页状态同步前的代码基线为 HEAD `ae9cd9cb7392cb2cdd409b950842368d6ceca35a`，相对未 fetch 的本地 tracking ref ahead 8。route-manifest 修正及 calibration CLI preflight 均已提交；全量单测 2,016 项、11 skip、0 fail，loopback E2E 8 项通过，结果针对该代码基线。此后仅同步活动文档状态；此前 `d418ec7` 结果仍是独立历史快照。
 - `S1–S2` 现有 API Pool route/grants 和 permit/receipt 核心已有实现；非秘密能力声明不证明实际 route、模型身份、账户额度或服务质量。production workflow issuer 无 caller，生产发送仍 fail-closed。
 - `S3` packet/config/scorer/reviewer/adjudicator 工具链及 synthetic/loopback 回归已实现；获批 v4 calibration 只有 3/4 reviewer sidecars 通过，最后一个 response 被拒且具体字段未知。9 个 intents 已消耗，不重放；没有完整 reviewer aggregate、one-shot qualification 或 route receipt。
 - `2026-12-24 synthetic calibration` 用户随后另行批准一次小型 synthetic API run。新 run 完成 generation 2 units、whole-packet independence audit、2-unit adjudication/key；reviewer 1/4 sidecars 有效，第二个 reviewer response 被拒，剩余 2 cases 未发送。7 个新 intents 均为 `sent_unknown` 并消耗，不重放；无 aggregate、score 或 qualification receipt。见[开发记录](development.md#2026-12-24-一次性-api-synthetic-calibration)。
